@@ -11,9 +11,9 @@
 The hard-fail run beside this proves an unpinned stack aborts, but compose stops at the FIRST missing variable, so it says nothing about the images behind it. These cases pin the shapes instead: which references the reader accepts, which it refuses, and that the committed file is clean.
 """
 
-from __future__ import annotations
-
 from pathlib import Path
+
+import pytest
 
 import check_hardfail
 
@@ -103,17 +103,29 @@ def test_a_prerelease_pin_fails_before_the_compose_checks(capsys, monkeypatch) -
     assert "prerelease" in captured.out + captured.err
 
 
+@pytest.mark.parametrize(
+    ("pin", "expected"),
+    [
+        ("2.2.2", "the stack pin is 2.2.2\n"),
+        ("2.2.2-fix.1", "the stack pin is 2.2.2-fix.1\n"),
+        (
+            "2.2.2-rc.5",
+            "the stack pin is 2.2.2-rc.5 (prerelease allowed for this branch)",
+        ),
+    ],
+    ids=["release", "fix-recut", "rc-opted-in"],
+)
 def test_a_release_pin_is_reported_before_the_compose_checks(
-    capsys, monkeypatch
+    capsys, monkeypatch, pin: str, expected: str
 ) -> None:
     def no_required_vars() -> list[str]:
         return []
 
     def pinned() -> str:
-        return "2.2.2"
+        return pin
 
     monkeypatch.setattr(check_hardfail, "release_pin", pinned)
     monkeypatch.setattr(check_hardfail, "_required_compose_vars", no_required_vars)
     assert check_hardfail.main() == 1
     captured = capsys.readouterr()
-    assert "the stack pin is 2.2.2" in captured.out + captured.err
+    assert expected in captured.out + captured.err

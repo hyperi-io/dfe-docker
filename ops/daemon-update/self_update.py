@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
 #  Project:      dfe-docker
 #  File:         ops/daemon-update/self_update.py
-#  Purpose:      Move a dfe-docker VM to the newest published stack when one ships
+#  Purpose:      Move a dfe-docker VM toward the newest published stack, one upgrade edge per run
 #  Language:     Python
 #
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 
-"""Move a dfe-docker VM to the newest published stack when one ships."""
+"""Move a dfe-docker VM toward the newest published stack, one upgrade edge per run."""
 
 import argparse
+import heapq
+import json
 import os
 import subprocess
 import sys
+import tempfile
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -24,18 +28,32 @@ sys.path.insert(0, str(_REPO_ROOT / "scripts"))
 sys.pycache_prefix = str(_REPO_ROOT / ".tmp" / "pycache")
 
 import _stack_lock  # noqa: E402
+import proof  # noqa: E402
 import stack  # noqa: E402
+from _common import DOTENV_FILE, _parse_dotenv  # noqa: E402
 from _registry import (  # noqa: E402
+    _SEMVER,
     DISCOVERY_WORDS,
+    IMAGES_INFIX,
+    OUT_DIR,
     RegistryError,
+    _is_stable,
+    _run,
     _sort_key,
+    _tag_order,
     images_version,
     latest_tag,
+    list_tags,
     manifest_repo,
+    oras_command,
+    resolve_digest,
 )
 
 # Gitignored, so it survives a fast-forward of the checkout
 STATE_FILENAME = ".dfe-stack-applied"
+# The stack-manifest member naming every stack and the upgrade edges between them
+GRAPH_MEMBER = "dfe-upgrade-graph.json"
+REQUIRE_PROOF_ENV = "DFE_UPDATE_REQUIRE_PROOF"
 _STATUS_ARGS = ("status", "--porcelain", "--untracked-files=no")
 _TRUE_VALUES = {"1", "true", "yes"}
 
@@ -44,11 +62,59 @@ class UpdateError(Exception):
     """Raised when discovery or the update run fails."""
 
 
-def _applied_version(*, state_path: Path) -> str | None:
-    """Return the version this VM last applied, None when it has applied nothing."""
-    if not (state_path.is_file()):
-        return None
-    return state_path.read_text(encoding="utf-8", errors="replace").strip() or None
+@dataclass(frozen=True, slots=True)
+class Edge:
+    """One upgrade edge: `target` declares `source` in its stack.previous.
+
+    Attributes:
+        source: The stack the edge leaves.
+        target: The stack the edge reaches.
+        tested: Whether a passing upgrade gate ran the edge on the target's pinned digests.
+        run: The run that gate names, empty when there is none.
+    """
+
+    source: str
+    target: str
+    tested: bool
+    run: str
+
+    @property
+    def label(self) -> str:
+        """Return TESTED with its run, or DECLARED for an edge no upgrade gate has run."""
+        if not (self.tested):
+            return "DECLARED"
+        return f"TESTED (run {self.run})" if self.run else "TESTED"
+
+
+@dataclass(frozen=True, slots=True)
+class Graph:
+    """The upgrade graph a stack manifest publishes.
+
+    Attributes:
+        edges: Every declared edge, in the order the graph lists them.
+        nodes: Every stack, withdrawn ones included.
+        withdrawn: Stacks pulled after their tag was cut, never an edge's target.
+    """
+
+    edges: tuple[Edge, ...]
+    nodes: tuple[str, ...]
+    withdrawn: frozenset[str]
+
+
+def _applied_version(*, repo_dir: Path) -> str | None:
+    """Return the stack this box runs, None on a first install.
+
+    That is the DFE_STACK_VERSION `make stack` last wrote to .env, by this updater or by hand, the value the proof records its pass against. A discovery word names no stack, so a box with one, or with no .env, falls back to the state file.
+    """
+    dotenv = repo_dir / DOTENV_FILE.name
+    if dotenv.is_file():
+        values = _parse_dotenv(
+            text=dotenv.read_text(encoding="utf-8", errors="replace")
+        )
+        pinned = values.get(stack.STACK_VERSION_KEY, "").strip()
+        if pinned and pinned not in DISCOVERY_WORDS:
+            return pinned
+    return _recorded_version(path=repo_dir / STATE_FILENAME)
 
 
 def _apply(*, repo_dir: Path, version: str) -> None:
@@ -96,6 +162,37 @@ def _git(*, args: Sequence[str], repo_dir: Path) -> subprocess.CompletedProcess:
     )
 
 
+def _health_check(*, applied: str, dry_run: bool, hop: str, repo_dir: Path) -> bool:
+    """Return whether the stack on `applied` may be left for `hop`.
+
+    With DFE_UPDATE_REQUIRE_PROOF set, the proof's pass record must name `applied`. A missing pass returns False, so the tick exits 0 and a proof started on the update's success runs again. Then `make post` must pass, which a dry run only reports.
+
+    Raises:
+        UpdateError: When the self test fails.
+    """
+    if _flag_set(name=REQUIRE_PROOF_ENV):
+        marker = proof.PROVEN_MARKER.name
+        proven = _recorded_version(path=repo_dir / marker)
+        if proven != applied:
+            recorded = (
+                f"{marker} names {proven!r}" if proven else f"there is no {marker}"
+            )
+            _log(
+                message=f"holding {applied!r}: {recorded}, so {applied!r} -> {hop!r} waits for the proof to pass on {applied!r}, the next tick retries"
+            )
+            return False
+    if dry_run:
+        _log(message=f"dry-run: would run make post on {applied!r} before leaving it")
+        return True
+    try:
+        _make(repo_dir=repo_dir, target=["post"])
+    except UpdateError as error:
+        raise UpdateError(
+            f"holding {applied!r}: its self test failed, so {applied!r} -> {hop!r} waits: {error}"
+        ) from error
+    return True
+
+
 def _identities(*, image: str) -> set[str]:
     """Return the names one image reference answers to, so `x:1` and `x:1@sha256:a` match.
 
@@ -119,14 +216,55 @@ def _images_in_use(*, repo_dir: Path) -> set[str]:
 
 
 def _is_downgrade(*, applied: str, target: str) -> bool:
-    """Return whether the target ranks below the applied version.
+    """Return whether the target ranks below the applied version, an image mix ranked by the stack under it.
 
     A pair that cannot be ranked, such as a hand-written state file, is not a downgrade because there is no order to refuse on.
     """
     try:
-        return _sort_key(version=target) < _sort_key(version=applied)
+        return _sort_key(version=target.partition(IMAGES_INFIX)[0]) < _sort_key(
+            version=applied.partition(IMAGES_INFIX)[0]
+        )
     except RegistryError:
         return False
+
+
+def _is_string_list(*, value: object) -> bool:
+    """Return whether a parsed JSON value is a list of strings."""
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def _landing(
+    *, allow_prerelease: bool, graph: Graph, latest: str, repo: str
+) -> str | None:
+    """Return the newest stack this box may land on, None when every candidate is withdrawn.
+
+    That is `latest` unless the graph lists the stack under it as withdrawn. A box following image releases always takes the newest stack, so a withdrawn one is refused there.
+    """
+    newest = _norm(version=latest.partition(IMAGES_INFIX)[0])
+    if newest not in graph.withdrawn:
+        return latest
+    if stack._repin_requested():
+        _log(
+            message=f"refusing {latest!r}: {newest!r} is withdrawn, and following image releases always takes the newest stack"
+        )
+        return None
+    published = [tag for tag in list_tags(repo=repo) if _SEMVER.match(tag)]
+    allowed = [
+        tag
+        for tag in published
+        if (allow_prerelease or _is_stable(version=tag))
+        and _norm(version=tag) not in graph.withdrawn
+    ]
+    if not (allowed):
+        _log(
+            message=f"refusing {latest!r}: it is withdrawn, and so is every other stack this box may take"
+        )
+        return None
+    landing = max(allowed, key=_tag_order)
+    _log(
+        message=f"{latest!r} is withdrawn, so the target is {landing!r}, the newest stack that is not"
+    )
+    return landing
 
 
 def _log(*, message: str) -> None:
@@ -141,6 +279,117 @@ def _make(*, repo_dir: Path, target: Sequence[str]) -> None:
     result = subprocess.run(["make", *target], check=False, cwd=repo_dir)
     if result.returncode != 0:
         raise UpdateError(f"{command!r} failed (exit {result.returncode})")
+
+
+def _next_hop(
+    *, allow_prerelease: bool, applied: str, graph: Graph, target: str
+) -> str | None:
+    """Return the stack this run moves to on the way from `applied` to `target`, None when no route is allowed.
+
+    Every edge is logged TESTED or DECLARED and only the first is taken. A box on an image mix walks from the stack under it.
+    """
+    source = applied.partition(IMAGES_INFIX)[0]
+    route = _route(
+        allow_prerelease=allow_prerelease, graph=graph, source=source, target=target
+    )
+    if route is None:
+        reason = _no_route_reason(
+            allow_prerelease=allow_prerelease, graph=graph, source=source, target=target
+        )
+        _log(message=f"refusing {applied!r} -> {target!r}: {reason}")
+        return None
+    if not (route):
+        _log(
+            message=f"{applied!r} is an image mix over {target!r}, so this run pins {target!r} itself"
+        )
+        return target
+    first = route[0]
+    untested = sum(1 for edge in route if not edge.tested)
+    _log(
+        message=f"route {source!r} -> {target!r}: {len(route)} edge(s), {untested} untested, this run takes {first.source!r} -> {first.target!r}"
+    )
+    for edge in route:
+        _log(message=f"  {edge.source} -> {edge.target}: {edge.label}")
+    if not (first.tested):
+        _log(
+            message=f"warning: {first.source!r} -> {first.target!r} is DECLARED, no upgrade gate has run it"
+        )
+    # The graph's names carry no `v`, so the target keeps the tag's own spelling for the pin
+    return target if first.target == _norm(version=target) else first.target
+
+
+def _no_route_reason(
+    *, allow_prerelease: bool, graph: Graph, source: str, target: str
+) -> str:
+    """Return why no allowed route joins `source` to `target`, for the refusal line."""
+    listed = {_norm(version=node) for node in graph.nodes}
+    if _norm(version=source) not in listed:
+        return f"{source!r} is not a stack in the upgrade graph {target!r} publishes"
+    if _norm(version=target) not in listed:
+        return f"{target!r} is not a stack in its own upgrade graph"
+    if _norm(version=target) in {_norm(version=name) for name in graph.withdrawn}:
+        return f"{target!r} is withdrawn, so nothing upgrades onto it"
+    if not (allow_prerelease):
+        stops = _route(allow_prerelease=True, graph=graph, source=source, target=target)
+        if stops:
+            return f"every route stops at a pre-release stack, the fewest being {_route_text(route=stops)}, and this box takes release stacks only (DFE_UPDATE_ALLOW_PRERELEASE is off)"
+    return "no chain of declared upgrade edges joins them"
+
+
+def _norm(*, version: str) -> str:
+    """Return a stack version without its leading `v`, so a tag and a stack name compare equal."""
+    return version.removeprefix("v")
+
+
+def _parse_graph(*, text: str, where: str) -> Graph:
+    """Return the graph a manifest's graph member holds, every name without its leading `v`.
+
+    A graph published before edges carried `tested` reads every edge as DECLARED.
+
+    Raises:
+        UpdateError: When the member is not the graph's shape.
+    """
+    try:
+        raw = json.loads(text)
+    except json.JSONDecodeError as error:
+        raise UpdateError(
+            f"{where} carries an unreadable {GRAPH_MEMBER}: {error}"
+        ) from error
+    if not (isinstance(raw, dict)):
+        raise UpdateError(f"{where} carries a {GRAPH_MEMBER} that is not an object")
+    nodes, edges = raw.get("nodes"), raw.get("edges")
+    withdrawn = raw.get("withdrawn", [])
+    lists = (
+        _is_string_list(value=nodes)
+        and isinstance(edges, list)
+        and _is_string_list(value=withdrawn)
+    )
+    if not (lists):
+        raise UpdateError(f"{where} carries a {GRAPH_MEMBER} with no node or edge list")
+    parsed = []
+    for edge in edges:
+        named = isinstance(edge, dict) and _is_string_list(
+            value=[edge.get("from"), edge.get("to")]
+        )
+        if not (named):
+            raise UpdateError(
+                f"{where} carries a {GRAPH_MEMBER} edge with no from or to: {edge!r}"
+            )
+        run = edge.get("run")
+        parsed.append(
+            Edge(
+                run=run if isinstance(run, str) else "",
+                source=_norm(version=edge["from"]),
+                target=_norm(version=edge["to"]),
+                tested=edge.get("tested") is True,
+            )
+        )
+    names = tuple(dict.fromkeys(_norm(version=node) for node in nodes))
+    return Graph(
+        edges=tuple(parsed),
+        nodes=names,
+        withdrawn=frozenset(_norm(version=name) for name in withdrawn),
+    )
 
 
 def _previous_images(*, repo_dir: Path) -> set[str]:
@@ -183,6 +432,13 @@ def _prune_images(*, previous: set[str], repo_dir: Path) -> None:
     _log(message=f"removed {removed} image(s) the previous pin used")
 
 
+def _recorded_version(*, path: Path) -> str | None:
+    """Return the version a one-line record file names, None when there is none."""
+    if not (path.is_file()):
+        return None
+    return path.read_text(encoding="utf-8", errors="replace").strip() or None
+
+
 def _refresh_checkout(*, repo_dir: Path) -> None:
     """Fast-forward the checkout, refusing uncommitted changes to tracked files."""
     if not ((repo_dir / ".git").exists()):
@@ -217,6 +473,61 @@ def _refresh_plan(*, repo_dir: Path) -> str:
     return "run git pull --ff-only"
 
 
+def _route(
+    *, allow_prerelease: bool, graph: Graph, source: str, target: str
+) -> tuple[Edge, ...] | None:
+    """Return the edges from `source` to `target`, fewest pre-release stops and then fewest hops.
+
+    The cost is dfe-stack route's, so both name the same route. A withdrawn stack can start a route but never be a stop, and without `allow_prerelease` every stop is a release. Returns an empty route when both name one stack, None when no allowed chain joins them.
+    """
+    names = {_norm(version=node): node for node in graph.nodes}
+    start = names.get(_norm(version=source))
+    goal = names.get(_norm(version=target))
+    withdrawn = {names.get(_norm(version=name), name) for name in graph.withdrawn}
+    if start is None or goal is None or goal in withdrawn:
+        return None
+    if start == goal:
+        return ()
+    forward: dict[str, list[Edge]] = {}
+    for edge in graph.edges:
+        frm = names.get(_norm(version=edge.source))
+        to = names.get(_norm(version=edge.target))
+        if frm is None or to is None or to in withdrawn:
+            continue
+        if not (allow_prerelease) and not (_is_stable(version=to)):
+            continue
+        forward.setdefault(frm, []).append(
+            Edge(run=edge.run, source=frm, target=to, tested=edge.tested)
+        )
+    best = {start: (0, 0)}
+    came_by: dict[str, Edge] = {}
+    heap = [(0, 0, start)]
+    while heap:
+        stops, hops, node = heapq.heappop(heap)
+        if node == goal:
+            break
+        if (stops, hops) > best[node]:
+            continue
+        for edge in forward.get(node, []):
+            stop = edge.target != goal and not (_is_stable(version=edge.target))
+            cost = (stops + stop, hops + 1)
+            if edge.target not in best or cost < best[edge.target]:
+                best[edge.target] = cost
+                came_by[edge.target] = edge
+                heapq.heappush(heap, (*cost, edge.target))
+    if goal not in came_by:
+        return None
+    route = [came_by[goal]]
+    while route[-1].source != start:
+        route.append(came_by[route[-1].source])
+    return tuple(reversed(route))
+
+
+def _route_text(*, route: Sequence[Edge]) -> str:
+    """Return a route as its stacks joined by arrows."""
+    return " -> ".join([route[0].source, *(edge.target for edge in route)])
+
+
 def _stack_images(*, repo_dir: Path) -> set[str]:
     """Return every image the checkout's compose file resolves to under the current pins, across all profiles."""
     resolved = _docker(
@@ -234,6 +545,16 @@ def _stack_images(*, repo_dir: Path) -> set[str]:
     if resolved.returncode != 0:
         raise UpdateError(f"docker compose config failed: {resolved.stderr.strip()!r}")
     return {line.strip() for line in resolved.stdout.splitlines() if line.strip()}
+
+
+def _stay(*, dry_run: bool, repo_dir: Path) -> None:
+    """Keep the stack this box runs, fast-forwarding the checkout unless it is a dry run."""
+    if dry_run:
+        plan = _refresh_plan(repo_dir=repo_dir)
+        _log(message=f"dry-run: already current, checkout refresh would {plan}")
+        return
+    _refresh_checkout(repo_dir=repo_dir)
+    _log(message="already current, checkout refreshed")
 
 
 def _target(*, allow_prerelease: bool, repo: str) -> tuple[str, str]:
@@ -254,29 +575,54 @@ def _target(*, allow_prerelease: bool, repo: str) -> tuple[str, str]:
 
 
 def _tick(*, dry_run: bool, repo_dir: Path) -> None:
-    """Discover the newest version and apply it when it differs."""
+    """Discover the newest stack this box may land on and take the next upgrade edge toward it."""
     allow_prerelease = _flag_set(name="DFE_UPDATE_ALLOW_PRERELEASE")
     repo = manifest_repo()
     latest, pin = _target(allow_prerelease=allow_prerelease, repo=repo)
     state_path = repo_dir / STATE_FILENAME
-    applied = _applied_version(state_path=state_path)
+    applied = _applied_version(repo_dir=repo_dir)
     _log(message=f"repo={repo!r} latest={latest!r} applied={applied!r}")
 
     if applied == latest:
-        if dry_run:
-            plan = _refresh_plan(repo_dir=repo_dir)
-            _log(message=f"dry-run: already current, checkout refresh would {plan}")
-            return
-        _refresh_checkout(repo_dir=repo_dir)
-        _log(message="already current, checkout refreshed")
+        _stay(dry_run=dry_run, repo_dir=repo_dir)
         return
+    # A stack's own graph was cut before any withdrawal of it, so the newest graph of any kind is the one that can name one
+    graph = _upgrade_graph(
+        repo=repo, version=latest_tag(prereleases="include", repo=repo)
+    )
+    landing = _landing(
+        allow_prerelease=allow_prerelease, graph=graph, latest=latest, repo=repo
+    )
+    if landing is None:
+        return
+    if landing != latest:
+        latest = pin = landing
+        if applied == latest:
+            _stay(dry_run=dry_run, repo_dir=repo_dir)
+            return
     if applied and _is_downgrade(applied=applied, target=latest):
         _log(
-            message=f"refusing {applied!r} -> {latest!r}: the newest published stack is older than the one this VM applied"
+            message=f"refusing {applied!r} -> {latest!r}: the newest stack this VM may take is older than the one it runs"
         )
         return
+    hop = latest
+    # A first install, and a box following image releases, take that stack directly
+    if applied and not (stack._repin_requested()):
+        hop = _next_hop(
+            allow_prerelease=allow_prerelease,
+            applied=applied,
+            graph=graph,
+            target=latest,
+        )
+        if hop is None:
+            return
+        if not (
+            _health_check(applied=applied, dry_run=dry_run, hop=hop, repo_dir=repo_dir)
+        ):
+            return
+        pin = hop
     if dry_run:
-        _log(message=f"dry-run: would update {applied!r} -> {latest!r}")
+        _log(message=f"dry-run: would update {applied!r} -> {hop!r}")
         _log(
             message=f"dry-run: checkout refresh would {_refresh_plan(repo_dir=repo_dir)}"
         )
@@ -286,12 +632,40 @@ def _tick(*, dry_run: bool, repo_dir: Path) -> None:
             )
         return
 
-    _log(message=f"updating {applied!r} -> {latest!r}")
+    _log(message=f"updating {applied!r} -> {hop!r}")
     previous = _previous_images(repo_dir=repo_dir)
     _apply(repo_dir=repo_dir, version=pin)
-    state_path.write_text(f"{latest}\n", encoding="utf-8", newline="\n")
-    _log(message=f"updated to {latest!r}")
+    state_path.write_text(f"{hop}\n", encoding="utf-8", newline="\n")
+    _log(message=f"updated to {hop!r}")
     _prune_images(previous=previous, repo_dir=repo_dir)
+
+
+def _upgrade_graph(*, repo: str, version: str) -> Graph:
+    """Return the upgrade graph stack `version`'s manifest carries, pulled by digest once its signature checks as `make stack` does.
+
+    Raises:
+        UpdateError: When the signature check, the pull or the member fails.
+    """
+    pinned = f"{repo}@{resolve_digest(reference=f'{repo}:{version}')}"
+    try:
+        stack._verify_signature(pinned)
+    except stack.StackError as error:
+        raise UpdateError(str(error)) from error
+    with tempfile.TemporaryDirectory(prefix="dfe-graph-") as tmp:
+        oras = oras_command(mount=Path(tmp))
+        # Under docker the image writes to its own mount point, not the host path
+        target = OUT_DIR if oras[0] == "docker" else tmp
+        pulled = _run(cmd=[*oras, "pull", "--output", target, pinned])
+        if pulled.returncode != 0:
+            detail = pulled.stderr.strip() or pulled.stdout.strip()
+            raise UpdateError(f"oras pull {pinned} failed: {detail}")
+        member = Path(tmp) / GRAPH_MEMBER
+        if not (member.is_file()):
+            raise UpdateError(
+                f"{pinned} carries no {GRAPH_MEMBER}, so no route to {version!r} can be checked"
+            )
+        text = member.read_text(encoding="utf-8", errors="replace")
+    return _parse_graph(text=text, where=pinned)
 
 
 def main() -> int:

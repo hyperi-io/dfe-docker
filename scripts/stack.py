@@ -74,6 +74,7 @@ from _registry import (  # noqa: E402
     DISCOVERY_WORDS,
     OUT_DIR,
     RegistryError,
+    _is_stable,
     latest_release,
     latest_tag,
     manifest_repo,
@@ -104,8 +105,6 @@ STACK_VERSION_KEY = "DFE_STACK_VERSION"
 REPIN_ENV = "DFE_STACK_REPIN_IMAGES"
 _TRUTHY = {"1", "true", "yes", "on"}
 
-# A `-` after the three numbers marks a prerelease (2.2.2-rc.5)
-_PRERELEASE = re.compile(r"^\d+\.\d+\.\d+-")
 # A development branch that pins an rc sets this to 1
 PRERELEASE_PIN_VAR = "DFE_DOCKER_PRERELEASE_PIN"
 
@@ -428,15 +427,15 @@ def _stack_version(*, requested: str) -> str:
 
 
 def release_pin() -> str:
-    """Return the pinned stack, refusing a prerelease unless the branch opts in.
+    """Return the pinned stack, refusing anything but a release or its -fix.N re-cut unless the branch opts in.
 
     A release builds its image and compose artefacts from this pin, so an rc here puts a candidate stack in front of everyone who runs the hero install.
     """
     pin = _dial_pin()
-    if _PRERELEASE.match(pin) and os.environ.get(PRERELEASE_PIN_VAR) != "1":
+    if not (_is_stable(version=pin)) and os.environ.get(PRERELEASE_PIN_VAR) != "1":
         raise StackError(
-            f"{_rel_path(path=DEPLOYMENT_DIAL_TEMPLATE)!r} pins {pin}, a prerelease. "
-            f"A release ships a GA stack only, and CI refuses this pin on any branch. "
+            f"{_rel_path(path=DEPLOYMENT_DIAL_TEMPLATE)!r} pins {pin}, which is no release or -fix.N re-cut of one. "
+            f"A release ships a GA stack only, and CI refuses a prerelease pin on any branch. "
             f"A development branch sets {PRERELEASE_PIN_VAR}=1 to run the checks locally."
         )
     return pin

@@ -451,11 +451,22 @@ def test_the_committed_dial_pins_a_release(monkeypatch: pytest.MonkeyPatch) -> N
     ("pin", "opt_in", "outcome"),
     [
         ("2.2.2", "", "2.2.2"),
+        ("2.2.2-fix.1", "", "2.2.2-fix.1"),
         ("2.2.2-rc.5", "", None),
         ("2.2.2-rc.5", "1", "2.2.2-rc.5"),
         ("2.3.0-beta.1", "", None),
+        ("2.3.0-alpha.1", "", None),
+        ("latest", "", None),
     ],
-    ids=["release", "rc-refused", "rc-opted-in", "beta-refused"],
+    ids=[
+        "release",
+        "fix-recut",
+        "rc-refused",
+        "rc-opted-in",
+        "beta-refused",
+        "alpha-refused",
+        "word-refused",
+    ],
 )
 def test_a_release_reads_only_a_ga_pin(
     monkeypatch: pytest.MonkeyPatch,

@@ -20,6 +20,7 @@ which one a box is on should never have to be guessed:
   TRACK-LATEST (opt-in daemon) -- `ops/daemon-update/install.sh` installs a
     systemd timer that DISCOVERS the newest certified stack tag and runs the
     SAME `make stack` + `make ci`, but only when something newer has shipped.
+    Each run moves one upgrade edge, so a box two stacks behind takes two runs.
     It never pulls `latest`; -rc builds join in with DFE_UPDATE_ALLOW_PRERELEASE=1.
     DFE_STACK_REPIN_IMAGES=1 on its service follows every DFE image release
     instead, a combination nobody certified, still digest-pinned.

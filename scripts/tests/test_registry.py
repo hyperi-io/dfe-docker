@@ -201,6 +201,20 @@ def test_a_prerelease_is_skipped_unless_asked_for(
     assert _registry.latest_tag(prereleases="include", repo=_MANIFEST) == "2.3.0-rc.2"
 
 
+def test_a_recut_is_a_release_that_outranks_the_one_it_recuts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fixed_tags(["2.2.2", "2.2.2-fix.2", "2.2.2-fix.1", "2.2.3-rc.1"], monkeypatch)
+    assert _registry.latest_tag(repo=_MANIFEST) == "2.2.2-fix.2"
+    assert _registry.latest_tag(prereleases="include", repo=_MANIFEST) == "2.2.3-rc.1"
+
+    _fixed_tags(["2.2.2-fix.1", "2.2.3"], monkeypatch)
+    assert _registry.latest_tag(repo=_MANIFEST) == "2.2.3"
+
+    _fixed_tags(["2.2.2-fix.1"], monkeypatch)
+    assert _registry.latest_tag(repo=_MANIFEST) == "2.2.2-fix.1"
+
+
 def test_a_release_outranks_its_own_prereleases(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
