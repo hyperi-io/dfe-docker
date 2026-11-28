@@ -1,6 +1,6 @@
 # Project:   dfe-docker
 # File:      .github/workflows/ci.yml
-# Purpose:   Validate the compose stack, lint the Dockerfiles, validate the proxy configs, prove the dfe-docker image starts the stack with only Docker and cut releases
+# Purpose:   Validate the compose stack, lint the Dockerfiles, validate the proxy configs, prove the dfe-docker image starts the stack with only Docker, upgrade a stack in place and cut releases
 #
 # License:   BUSL-1.1 - HYPERI PTY LIMITED
 # Copyright: (c) 2026 HYPERI PTY LIMITED
@@ -30,6 +30,16 @@ on:
       tag:
         default: ""
         description: "Existing tag to publish a GitHub release for when it has none."
+        required: false
+        type: string
+      upgrade-from:
+        default: ""
+        description: "Stack the Upgrade job starts on. Empty takes the newest release below upgrade-to."
+        required: false
+        type: string
+      upgrade-to:
+        default: ""
+        description: "Stack the Upgrade job moves to. Empty takes the newest published stack, pre-releases included."
         required: false
         type: string
 
@@ -450,6 +460,215 @@ jobs:
             exit 1
           }
           Write-Output "Windows compose starts the same services: $got"
+
+  # One stack moved to the next over its own volumes, then a source made after the move
+  upgrade:
+    name: Upgrade
+    runs-on: ubuntu-26.04
+    # Over the sum of the step caps below, so a slow step fails on its own timeout
+    timeout-minutes: 95
+    env:
+      # The core path over gRPC, the lightest profile whose engine renders source routing
+      DFE_PROFILE: slim
+      UPGRADE_FROM: ${{ inputs.upgrade-from }}
+      UPGRADE_TO: ${{ inputs.upgrade-to }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      # scripts/stack.py lists the stack tags and reads their pins through oras
+      - name: Install oras
+        uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+
+      # The candidate is the newest release, or on a dispatch the newest stack of any kind, and the start the newest release below it, both run by this commit's compose
+      - name: Pick the two stacks
+        timeout-minutes: 5
+        run: |
+          python3 - <<'PY'
+          import os
+          import sys
+          sys.path.insert(0, "scripts")
+          import _registry
+          repo = _registry.manifest_repo()
+          published = {tag for tag in _registry.list_tags(repo=repo) if _registry._SEMVER.match(tag)}
+          dispatched = os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch"
+          to = os.environ.get("UPGRADE_TO") or _registry.latest_tag(prereleases="include" if dispatched else "exclude", repo=repo)
+          start = os.environ.get("UPGRADE_FROM")
+          for name, value in (("upgrade-from", start), ("upgrade-to", to)):
+              if value and value not in published:
+                  sys.exit(f"{name} {value!r} is not a stack {repo} publishes")
+          if not start:
+              below = _registry._sort_key(version=to)
+              releases = [tag for tag in published if _registry._is_stable(version=tag) and _registry._sort_key(version=tag) < below]
+              if not releases:
+                  sys.exit(f"no release stack below {to} to upgrade from")
+              start = max(releases, key=_registry._tag_order)
+          if _registry._sort_key(version=start) >= _registry._sort_key(version=to):
+              sys.exit(f"upgrade-from {start} does not rank below upgrade-to {to}")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write(f"UPGRADE_FROM={start}\nUPGRADE_TO={to}\n")
+          print(f"upgrading {start} -> {to}")
+          PY
+
+      # make ci ends with the self test, which posts marked events through the stack
+      - name: Start the older stack and post through it
+        timeout-minutes: 25
+        run: |
+          make init
+          make stack VERSION="$UPGRADE_FROM"
+          make ci
+
+      # No make clean, so the engine re-seeds its schemas over the older stack's tree
+      - name: Move to the newer stack over the same volumes
+        timeout-minutes: 25
+        run: |
+          make stack VERSION="$UPGRADE_TO"
+          make ci
+
+      # The header an unauthored source inherits must be the one the engine image seeds, and that header must put @timestamp in _timestamp
+      - name: A source made after the move takes the newer header
+        timeout-minutes: 10
+        run: |
+          python3 - <<'PY'
+          import http.client
+          import os
+          import subprocess
+          import sys
+
+          sys.path.insert(0, "scripts")
+          import post
+          from _pipeline import MARKER_EXPRESSIONS, ch_int, ch_marker_count, ch_query, escape_literal, http_post, marked_event, poll_until
+
+          # A time no clock on the runner gives, sent as the record's only time
+          EVENT_TIME = "2021-03-04T05:06:07.000Z"
+          EVENT_EPOCH = 1614834367
+          # The image's own seed, which start-up copies from and never writes, so the expected header owes nothing to the volume the server read
+          ORACLE = """
+          import os
+          from pathlib import Path
+          import yaml
+          from dfe_engine.schema.schema_loader import DEFAULT_SCHEMAS_SEED_DIR, SEED_DIR_ENV_VAR
+          from dfe_engine.source.models import DEFAULT_HEADER_TYPE
+          seed = Path(os.environ.get(SEED_DIR_ENV_VAR, DEFAULT_SCHEMAS_SEED_DIR)) / "common-header" / f"{DEFAULT_HEADER_TYPE}.yaml"
+          profile = yaml.safe_load(seed.read_text(encoding="utf-8"))
+          version = str(profile["current"])
+          expr = next(column.get("expr", "") for column in profile["versions"][version]["columns"] if column["name"] == "_timestamp")
+          print(version, "@timestamp" in expr)
+          """
+
+
+          def unchecked(what):
+              sys.exit(f"FAIL  could not check {what}")
+
+
+          def api(call, url, *args, **kwargs):
+              try:
+                  return call(url, *args, **kwargs)
+              except post.ApiUnreachable as error:
+                  unchecked(f"{url}: {error}")
+
+
+          post._load_env_file(component=post.ENGINE_COMPONENT, keys=(post.ADMIN_NAME_KEY, post.ADMIN_PASSWORD_KEY))
+          post._load_dotenv()
+          oracle = subprocess.run(["docker", "exec", post.api_container(), "python", "-c", ORACLE], capture_output=True, check=False, text=True)
+          if oracle.returncode != 0 or len(oracle.stdout.split()) != 2:
+              unchecked(f"the header the engine image seeds: {oracle.stderr.strip() or oracle.stdout.strip()!r}")
+          seeded, reads_event_time = oracle.stdout.split()
+          base = post._engine_base()
+          login = post.login(base=base)
+          if login.fault:
+              unchecked(f"anything, as the console login failed: {login.fault}")
+          failed = 0
+
+          status, defaults = api(post._api_get_json, f"{base}/system/defaults", token=login.token)
+          inherited = ((defaults or {}).get("common_header_version") or {}).get("effective") if status == 200 else None
+          if inherited is None:
+              unchecked(f"the inherited header: GET /system/defaults answered {status} with {defaults!r}")
+          if inherited == seeded:
+              print(f"PASS  a new source inherits header {inherited}, the version the engine image seeds")
+          else:
+              print(f"FAIL  a new source inherits header {inherited!r}, but the engine image seeds {seeded}")
+              failed = 1
+
+          name = f"upgrade{os.urandom(4).hex()}"
+          table = f"{post.TARGET_DB}.{name}"
+          request = {
+              "display_name": "Upgrade lane",
+              "match": {"field": "_source", "operator": "equals", "value": name},
+              "schema": {"meta_schema": "meta/syslog", "meta_schema_version": "1.0.0"},
+              "source": name,
+          }
+          status, body = api(post._api_post_json, f"{base}/sources", request, token=login.token)
+          if status != 201:
+              sys.exit(f"FAIL  POST /sources returned HTTP {status}: {body}")
+          status, body = api(post._api_post_json, f"{base}/sources/{name}/deploy", {}, token=login.token)
+          if status != 200:
+              sys.exit(f"FAIL  POST /sources/{name}/deploy returned HTTP {status}: {body}")
+          try:
+              service, ingest_url = post._ingest_target(table=name)
+              bearer = post.ingest_token(base=base, ingest_url=ingest_url, token=login.token)
+          except (post.ApiUnreachable, post.IngestCredentialError, post.IngestNotReady, post.NoIngestComponent) as error:
+              unchecked(f"{table}, as the ingest edge is not usable: {error}")
+          marker = f"upgrade-{os.urandom(6).hex()}"
+          record = marked_event(extra={"@timestamp": EVENT_TIME}, marker=marker, source=name)
+          answered = []
+
+          # Posted every attempt, because until the receiver re-reads its rules the record takes the catch-all
+          def landed():
+              try:
+                  answered.append(http_post(body=record, token=bearer, url=ingest_url))
+              except (http.client.HTTPException, OSError) as error:
+                  answered.append(repr(error))
+                  return None
+              return ch_marker_count(post.TARGET_DB, name, marker)
+
+          timeout = post._routing_timeout_seconds(bus=post._tier_has_bus())
+          rows = poll_until(landed, done=bool, interval=post.ROUTING_INTERVAL_SECONDS, timeout=timeout)
+          if not rows:
+              # The marker count is None both on an empty table and on one it cannot read, so the plain count tells them apart
+              total = ch_int(f"SELECT count() FROM {table}")
+              if total is None:
+                  unchecked(f"{table}: ClickHouse did not answer a count of it")
+              if total:
+                  unchecked(f"{table}: {total} row(s) landed but none of this run's marker could be read")
+              sys.exit(f"FAIL  nothing reached {table} through {service} within {timeout:.0f}s, the receiver last answered {answered[-1:]}")
+          if reads_event_time != "True":
+              sys.exit(f"FAIL  header {seeded}'s _timestamp no longer reads @timestamp, so this event-time check needs updating")
+          answers = [ch_query(f"SELECT count(), countIf(toUnixTimestamp(_timestamp) = {EVENT_EPOCH}) FROM {table} WHERE {expression} = '{escape_literal(marker)}' FORMAT TabSeparated") for expression in MARKER_EXPRESSIONS]
+          counts = [tuple(int(cell) for cell in answer.split()) for answer in answers if len(answer.split()) == 2 and all(cell.isdigit() for cell in answer.split())]
+          if not counts or max(counts)[0] == 0:
+              unchecked(f"the event time in {table}: ClickHouse answered {answers!r}")
+          total, matched = max(counts)
+          if total == matched:
+              print(f"PASS  all {total} row(s) in {table} carry the sent @timestamp in _timestamp")
+          else:
+              print(f"FAIL  {matched} of {total} row(s) in {table} carry the sent @timestamp {EVENT_TIME} in _timestamp, the rest the time they were received")
+              failed = 1
+          sys.exit(failed)
+          PY
+
+      - name: Show what did not come up
+        if: failure()
+        timeout-minutes: 5
+        run: |
+          docker compose -f docker-compose.yml --profile '*' ps --all || true
+          docker compose -f docker-compose.yml --profile '*' logs --no-color --tail 100 dfe-engine dfe-receiver dfe-loader || true
+          df -h "$(docker info --format '{{.DockerRootDir}}')" || true
+
+      - name: Tear the stack down
+        if: always()
+        timeout-minutes: 10
+        run: |
+          if [ -f .env ]; then
+            docker compose -f docker-compose.yml --profile '*' down --volumes --remove-orphans
+          fi
 
   # Tags and publishes on `Release: true` or a dispatch
   release:
