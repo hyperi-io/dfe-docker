@@ -1,6 +1,6 @@
 #  Project:      dfe-docker
 #  File:         tests/test_self_update.py
-#  Purpose:      Assert the VM updater's update order, version floor, checkout refresh and lock
+#  Purpose:      Assert the VM updater's update order, version floor, upgrade walk, checkout refresh and lock
 #  Language:     Python
 #
 #  License:      BUSL-1.1
@@ -8,15 +8,17 @@
 
 """The checks on the daemon updater that need no stack and no registry."""
 
+import json
 import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 import pytest
 
 import _stack_lock
+import proof
 import stack
 from _registry import RegistryError, images_version
 
@@ -29,6 +31,45 @@ import self_update  # noqa: E402
 _IMAGE_PINS = {"DFE_ENGINE_VERSION": "DFE_ENGINE_VERSION=v2@sha256:b"}
 _IMAGE_TARGET = images_version(pins=_IMAGE_PINS.values(), version="2.2.1")
 _OLD_IMAGE_TARGET = "2.2.1+images.000000000000"
+
+
+def _graph(*edges: tuple[str, str, bool], withdrawn: Sequence[str] = ()) -> str:
+    """Return an upgrade graph member, each edge (from, to, tested), a tested edge naming run 7."""
+    nodes = sorted({name for edge in edges for name in edge[:2]} | set(withdrawn))
+    rows = [
+        {"from": source, "run": "7", "tested": True, "to": target}
+        if tested
+        else {"from": source, "to": target}
+        for source, target, tested in edges
+    ]
+    graph = {"edges": rows, "nodes": nodes}
+    if withdrawn:
+        graph["withdrawn"] = list(withdrawn)
+    return json.dumps(graph)
+
+
+# The step every older case takes, from a graph published before edges carried `tested`
+_RC_STEP = json.dumps(
+    {
+        "edges": [{"from": "2.2.0-rc.13", "to": "2.2.0-rc.14"}],
+        "nodes": ["2.2.0-rc.13", "2.2.0-rc.14"],
+    }
+)
+_TWO_HOPS = _graph(("2.2.3", "2.2.4", True), ("2.2.4", "2.2.5", False))
+_RC_DETOUR = _graph(("2.2.3", "2.2.4-rc.1", False), ("2.2.4-rc.1", "2.2.4", False))
+_RELEASE_DETOUR = _graph(
+    ("2.2.3", "2.2.4-rc.1", True),
+    ("2.2.4-rc.1", "2.2.5", True),
+    ("2.2.3", "2.2.4", False),
+    ("2.2.4", "2.2.4-fix.1", False),
+    ("2.2.4-fix.1", "2.2.5", False),
+)
+_THROUGH_WITHDRAWN = _graph(
+    ("2.2.3", "2.2.4", True), ("2.2.4", "2.2.5", True), withdrawn=["2.2.4"]
+)
+_WITHDRAWN_NEWEST = _graph(
+    ("2.2.3", "2.2.4", True), ("2.2.4", "2.2.5", True), withdrawn=["2.2.5"]
+)
 
 
 class ApplyCase(TypedDict):
@@ -71,6 +112,13 @@ class MainCase(TypedDict):
     latest: str
 
 
+class ParseGraphCase(TypedDict):
+    """A graph member that is not the graph's shape and the words its refusal uses."""
+
+    expected: str
+    text: str
+
+
 class PruneCase(TypedDict):
     """The previous and new stacks' images, the images containers use and what is removed."""
 
@@ -87,6 +135,29 @@ class RefreshPlanCase(TypedDict):
 
     dirty: bool
     expected: str
+
+
+class WalkCase(TypedDict):
+    """A published upgrade graph, the applied and newest stacks, and what one tick does about them.
+
+    `applied` is the state file and `pinned` the .env DFE_STACK_VERSION, each absent when empty.
+    """
+
+    allow_prerelease: str
+    applied: str
+    dry_run: bool
+    expected_applied: list[str]
+    expected_code: int
+    expected_graphs: list[str]
+    expected_log: list[str]
+    expected_posts: int
+    expected_state: str
+    graph: str
+    latest: str
+    pinned: NotRequired[str]
+    post_fails: bool
+    proven: str
+    require_proof: str
 
 
 APPLY_CASES = [
@@ -106,7 +177,7 @@ IMAGE_RELEASES_CASES = [
         dry_run=False,
         expected_applied=["latest"],
         expected_log=f"updated to {_IMAGE_TARGET!r}",
-        expected_prereleases=["fallback", "fallback"],
+        expected_prereleases=["fallback", "fallback", "include"],
         expected_refreshed=False,
         expected_state=_IMAGE_TARGET,
     ),
@@ -116,7 +187,7 @@ IMAGE_RELEASES_CASES = [
         dry_run=False,
         expected_applied=["latest"],
         expected_log=f"updated to {_IMAGE_TARGET!r}",
-        expected_prereleases=["fallback", "fallback"],
+        expected_prereleases=["fallback", "fallback", "include"],
         expected_refreshed=False,
         expected_state=_IMAGE_TARGET,
     ),
@@ -126,7 +197,7 @@ IMAGE_RELEASES_CASES = [
         dry_run=False,
         expected_applied=["latest"],
         expected_log=f"updated to {_IMAGE_TARGET!r}",
-        expected_prereleases=["fallback", "fallback"],
+        expected_prereleases=["fallback", "fallback", "include"],
         expected_refreshed=False,
         expected_state=_IMAGE_TARGET,
     ),
@@ -136,7 +207,7 @@ IMAGE_RELEASES_CASES = [
         dry_run=False,
         expected_applied=["rc"],
         expected_log=f"updated to {_IMAGE_TARGET!r}",
-        expected_prereleases=["include", "include"],
+        expected_prereleases=["include", "include", "include"],
         expected_refreshed=False,
         expected_state=_IMAGE_TARGET,
     ),
@@ -156,7 +227,7 @@ IMAGE_RELEASES_CASES = [
         dry_run=True,
         expected_applied=[],
         expected_log="dry-run: would update",
-        expected_prereleases=["fallback", "fallback"],
+        expected_prereleases=["fallback", "fallback", "include"],
         expected_refreshed=False,
         expected_state=_OLD_IMAGE_TARGET,
     ),
@@ -170,6 +241,10 @@ IS_DOWNGRADE_CASES = [
     IsDowngradeCase(applied="2.2.0", expected=True, target="2.2.0-rc.14"),
     IsDowngradeCase(applied="2.2.0-rc.14", expected=False, target="2.2.0"),
     IsDowngradeCase(applied="2.3.0", expected=True, target="2.2.9"),
+    IsDowngradeCase(applied="2.2.2", expected=False, target="2.2.2-fix.1"),
+    IsDowngradeCase(applied="2.2.2-fix.1", expected=True, target="2.2.2"),
+    IsDowngradeCase(applied="2.2.2-fix.2", expected=True, target="2.2.2-fix.1"),
+    IsDowngradeCase(applied="2.2.2-fix.1", expected=False, target="2.2.3-rc.1"),
     IsDowngradeCase(applied="hand-edited", expected=False, target="2.2.0-rc.12"),
     IsDowngradeCase(applied="2.2.0-rc.13", expected=False, target="not-a-version"),
 ]
@@ -227,6 +302,19 @@ MAIN_CASES = [
         expected_refreshed=False,
         expected_state="2.2.0-rc.13",
         latest="2.2.0-rc.14",
+    ),
+]
+PARSE_GRAPH_CASES = [
+    ParseGraphCase(expected="unreadable", text="{"),
+    ParseGraphCase(expected="not an object", text="[]"),
+    ParseGraphCase(expected="no node or edge list", text='{"edges": []}'),
+    ParseGraphCase(
+        expected="no node or edge list",
+        text='{"edges": [], "nodes": ["2.2.3", 4]}',
+    ),
+    ParseGraphCase(
+        expected="no from or to",
+        text='{"edges": [{"from": "2.2.3"}], "nodes": ["2.2.3"]}',
     ),
 ]
 PRUNE_CASES = [
@@ -291,19 +379,577 @@ REFRESH_PLAN_CASES = [
     RefreshPlanCase(dirty=False, expected="run git pull --ff-only"),
     RefreshPlanCase(dirty=True, expected="refuse"),
 ]
+WALK_CASES = [
+    WalkCase(
+        allow_prerelease="",
+        applied="2.1.9",
+        dry_run=False,
+        expected_applied=[],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "refusing '2.1.9' -> '2.2.5': '2.1.9' is not a stack in the upgrade graph '2.2.5' publishes"
+        ],
+        expected_posts=0,
+        expected_state="2.1.9",
+        graph=_TWO_HOPS,
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.3",
+        dry_run=False,
+        expected_applied=["2.2.4"],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "route '2.2.3' -> '2.2.5': 2 edge(s), 1 untested, this run takes '2.2.3' -> '2.2.4'",
+            "  2.2.3 -> 2.2.4: TESTED (run 7)",
+            "  2.2.4 -> 2.2.5: DECLARED",
+            "updated to '2.2.4'",
+        ],
+        expected_posts=1,
+        expected_state="2.2.4",
+        graph=_TWO_HOPS,
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.4",
+        dry_run=False,
+        expected_applied=["2.2.5"],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "route '2.2.4' -> '2.2.5': 1 edge(s), 1 untested, this run takes '2.2.4' -> '2.2.5'",
+            "warning: '2.2.4' -> '2.2.5' is DECLARED, no upgrade gate has run it",
+            "updated to '2.2.5'",
+        ],
+        expected_posts=1,
+        expected_state="2.2.5",
+        graph=_TWO_HOPS,
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.3",
+        dry_run=True,
+        expected_applied=[],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "route '2.2.3' -> '2.2.5': 2 edge(s), 1 untested, this run takes '2.2.3' -> '2.2.4'",
+            "dry-run: would run make post on '2.2.3' before leaving it",
+            "dry-run: would update '2.2.3' -> '2.2.4'",
+        ],
+        expected_posts=0,
+        expected_state="2.2.3",
+        graph=_TWO_HOPS,
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="",
+        dry_run=False,
+        expected_applied=["2.2.5"],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=["updated to '2.2.5'"],
+        expected_posts=0,
+        expected_state="2.2.5",
+        graph=_TWO_HOPS,
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.3",
+        dry_run=False,
+        expected_applied=[],
+        expected_code=0,
+        expected_graphs=["2.2.4"],
+        expected_log=[
+            "refusing '2.2.3' -> '2.2.4': every route stops at a pre-release stack, the fewest being 2.2.3 -> 2.2.4-rc.1 -> 2.2.4, and this box takes release stacks only (DFE_UPDATE_ALLOW_PRERELEASE is off)"
+        ],
+        expected_posts=0,
+        expected_state="2.2.3",
+        graph=_RC_DETOUR,
+        latest="2.2.4",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="1",
+        applied="2.2.3",
+        dry_run=False,
+        expected_applied=["2.2.4-rc.1"],
+        expected_code=0,
+        expected_graphs=["2.2.4"],
+        expected_log=[
+            "route '2.2.3' -> '2.2.4': 2 edge(s), 2 untested, this run takes '2.2.3' -> '2.2.4-rc.1'"
+        ],
+        expected_posts=1,
+        expected_state="2.2.4-rc.1",
+        graph=_RC_DETOUR,
+        latest="2.2.4",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="1",
+        applied="2.2.3",
+        dry_run=False,
+        expected_applied=["2.2.4"],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "route '2.2.3' -> '2.2.5': 3 edge(s), 3 untested, this run takes '2.2.3' -> '2.2.4'"
+        ],
+        expected_posts=1,
+        expected_state="2.2.4",
+        graph=_RELEASE_DETOUR,
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.4",
+        dry_run=False,
+        expected_applied=["2.2.4-fix.1"],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "route '2.2.4' -> '2.2.5': 2 edge(s), 2 untested, this run takes '2.2.4' -> '2.2.4-fix.1'"
+        ],
+        expected_posts=1,
+        expected_state="2.2.4-fix.1",
+        graph=_RELEASE_DETOUR,
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.3",
+        dry_run=False,
+        expected_applied=["2.2.4"],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "route '2.2.3' -> '2.2.5': 3 edge(s), 3 untested, this run takes '2.2.3' -> '2.2.4'",
+            "  2.2.4 -> 2.2.4-fix.1: DECLARED",
+        ],
+        expected_posts=1,
+        expected_state="2.2.4",
+        graph=_RELEASE_DETOUR,
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.2",
+        dry_run=False,
+        expected_applied=["2.2.2-fix.1"],
+        expected_code=0,
+        expected_graphs=["2.2.2-fix.1"],
+        expected_log=[
+            "route '2.2.2' -> '2.2.2-fix.1': 1 edge(s), 0 untested, this run takes '2.2.2' -> '2.2.2-fix.1'",
+            "updated to '2.2.2-fix.1'",
+        ],
+        expected_posts=1,
+        expected_state="2.2.2-fix.1",
+        graph=_graph(("2.2.2", "2.2.2-fix.1", True)),
+        latest="2.2.2-fix.1",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.3",
+        dry_run=False,
+        expected_applied=[],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "refusing '2.2.3' -> '2.2.5': no chain of declared upgrade edges joins them"
+        ],
+        expected_posts=0,
+        expected_state="2.2.3",
+        graph=_THROUGH_WITHDRAWN,
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.4",
+        dry_run=False,
+        expected_applied=["2.2.5"],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "route '2.2.4' -> '2.2.5': 1 edge(s), 0 untested, this run takes '2.2.4' -> '2.2.5'",
+            "  2.2.4 -> 2.2.5: TESTED (run 7)",
+        ],
+        expected_posts=1,
+        expected_state="2.2.5",
+        graph=_THROUGH_WITHDRAWN,
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.4",
+        dry_run=False,
+        expected_applied=[],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "'2.2.5' is withdrawn, so the target is '2.2.4', the newest stack that is not",
+            "already current, checkout refreshed",
+        ],
+        expected_posts=0,
+        expected_state="2.2.4",
+        graph=_graph(("2.2.4", "2.2.5", True), withdrawn=["2.2.5"]),
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.3",
+        dry_run=False,
+        expected_applied=[],
+        expected_code=1,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "error: holding '2.2.3': its self test failed, so '2.2.3' -> '2.2.4' waits: 'make post' failed (exit 1)"
+        ],
+        expected_posts=1,
+        expected_state="2.2.3",
+        graph=_TWO_HOPS,
+        latest="2.2.5",
+        post_fails=True,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.4",
+        dry_run=False,
+        expected_applied=[],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "holding '2.2.4': .dfe-proof-passed names '2.2.3', so '2.2.4' -> '2.2.5' waits for the proof to pass on '2.2.4', the next tick retries"
+        ],
+        expected_posts=0,
+        expected_state="2.2.4",
+        graph=_TWO_HOPS,
+        latest="2.2.5",
+        post_fails=False,
+        proven="2.2.3",
+        require_proof="1",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.4",
+        dry_run=False,
+        expected_applied=[],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "holding '2.2.4': there is no .dfe-proof-passed, so '2.2.4' -> '2.2.5' waits for the proof to pass on '2.2.4', the next tick retries"
+        ],
+        expected_posts=0,
+        expected_state="2.2.4",
+        graph=_TWO_HOPS,
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="1",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.4",
+        dry_run=False,
+        expected_applied=["2.2.5"],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=["updated to '2.2.5'"],
+        expected_posts=1,
+        expected_state="2.2.5",
+        graph=_TWO_HOPS,
+        latest="2.2.5",
+        post_fails=False,
+        proven="2.2.4",
+        require_proof="1",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.4+images.1a2b3c4d5e6f",
+        dry_run=False,
+        expected_applied=["2.2.5"],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "route '2.2.4' -> '2.2.5': 1 edge(s), 1 untested, this run takes '2.2.4' -> '2.2.5'"
+        ],
+        expected_posts=1,
+        expected_state="2.2.5",
+        graph=_TWO_HOPS,
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.5+images.1a2b3c4d5e6f",
+        dry_run=False,
+        expected_applied=["2.2.5"],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "'2.2.5+images.1a2b3c4d5e6f' is an image mix over '2.2.5', so this run pins '2.2.5' itself"
+        ],
+        expected_posts=1,
+        expected_state="2.2.5",
+        graph=_TWO_HOPS,
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.3",
+        dry_run=False,
+        expected_applied=[],
+        expected_code=1,
+        expected_graphs=["2.2.5"],
+        expected_log=["error: 2.2.5 carries an unreadable dfe-upgrade-graph.json"],
+        expected_posts=0,
+        expected_state="2.2.3",
+        graph="{",
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="",
+        dry_run=False,
+        expected_applied=["2.2.4"],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "latest='2.2.5' applied='2.2.3'",
+            "route '2.2.3' -> '2.2.5': 2 edge(s), 1 untested, this run takes '2.2.3' -> '2.2.4'",
+        ],
+        expected_posts=1,
+        expected_state="2.2.4",
+        graph=_TWO_HOPS,
+        latest="2.2.5",
+        pinned="2.2.3",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="",
+        dry_run=False,
+        expected_applied=["2.2.5"],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=["updated to '2.2.5'"],
+        expected_posts=1,
+        expected_state="2.2.5",
+        graph=_TWO_HOPS,
+        latest="2.2.5",
+        pinned="2.2.4",
+        post_fails=False,
+        proven="2.2.4",
+        require_proof="1",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.3",
+        dry_run=False,
+        expected_applied=["2.2.5"],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "route '2.2.4' -> '2.2.5': 1 edge(s), 1 untested, this run takes '2.2.4' -> '2.2.5'"
+        ],
+        expected_posts=1,
+        expected_state="2.2.5",
+        graph=_TWO_HOPS,
+        latest="2.2.5",
+        pinned="2.2.4",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.3",
+        dry_run=False,
+        expected_applied=["2.2.4"],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "route '2.2.3' -> '2.2.5': 2 edge(s), 1 untested, this run takes '2.2.3' -> '2.2.4'"
+        ],
+        expected_posts=1,
+        expected_state="2.2.4",
+        graph=_TWO_HOPS,
+        latest="2.2.5",
+        pinned="latest",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="",
+        dry_run=False,
+        expected_applied=["2.2.4"],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "'2.2.5' is withdrawn, so the target is '2.2.4', the newest stack that is not",
+            "updated to '2.2.4'",
+        ],
+        expected_posts=0,
+        expected_state="2.2.4",
+        graph=_WITHDRAWN_NEWEST,
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="",
+        dry_run=False,
+        expected_applied=[],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "refusing '2.2.5': it is withdrawn, and so is every other stack this box may take"
+        ],
+        expected_posts=0,
+        expected_state="",
+        graph=_graph(("2.2.4", "2.2.5", True), withdrawn=["2.2.4", "2.2.5"]),
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.5+images.1a2b3c4d5e6f",
+        dry_run=False,
+        expected_applied=[],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "'2.2.5' is withdrawn, so the target is '2.2.4', the newest stack that is not",
+            "refusing '2.2.5+images.1a2b3c4d5e6f' -> '2.2.4': the newest stack this VM may take is older than the one it runs",
+        ],
+        expected_posts=0,
+        expected_state="2.2.5+images.1a2b3c4d5e6f",
+        graph=_WITHDRAWN_NEWEST,
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.4",
+        dry_run=False,
+        expected_applied=["2.2.5"],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "route '2.2.4' -> '2.2.5': 1 edge(s), 0 untested, this run takes '2.2.4' -> '2.2.5'"
+        ],
+        expected_posts=1,
+        expected_state="2.2.5",
+        graph=_graph(("v2.2.4", "2.2.5", True), ("2.2.3", "2.2.4", True)),
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.4",
+        dry_run=False,
+        expected_applied=["v2.2.5"],
+        expected_code=0,
+        expected_graphs=["v2.2.5"],
+        expected_log=["updated to 'v2.2.5'"],
+        expected_posts=1,
+        expected_state="v2.2.5",
+        graph=_graph(("2.2.4", "2.2.5", True)),
+        latest="v2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+]
 
 
-def _checkout(*, applied: str, tmp_path: Path) -> Path:
-    """Make a directory the updater accepts, with a state file when there is a version."""
+def _checkout(*, applied: str, pinned: str = "", tmp_path: Path) -> Path:
+    """Make a directory the updater accepts, with a state file when there is a version and an .env when there is a pin."""
     (tmp_path / "Makefile").write_text("", encoding="utf-8")
     if applied:
         state = tmp_path / self_update.STATE_FILENAME
         state.write_text(f"{applied}\n", encoding="utf-8")
+    if pinned:
+        dotenv = tmp_path / ".env"
+        dotenv.write_text(f"{stack.STACK_VERSION_KEY}={pinned}\n", encoding="utf-8")
     return tmp_path
 
 
-def _discover(*, latest: str, monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """Stand in for the registry and the apply, returning the versions applied."""
+def _discover(
+    *, graph: str = _RC_STEP, latest: str, monkeypatch: pytest.MonkeyPatch
+) -> list[str]:
+    """Stand in for the registry, the apply and the self test, returning the versions applied.
+
+    `graph` is the upgrade graph member the newest stack's manifest carries, and the registry publishes a tag for each stack it names.
+    """
 
     def apply(*, repo_dir: Path, version: str) -> None:
         applied.append(version)
@@ -311,15 +957,26 @@ def _discover(*, latest: str, monkeypatch: pytest.MonkeyPatch) -> list[str]:
     def latest_tag(*, prereleases: str, repo: str) -> str:
         return latest
 
+    def list_tags(*, repo: str) -> list[str]:
+        return json.loads(graph)["nodes"]
+
     def manifest_repo() -> str:
         return "ghcr.io/test/manifest"
 
+    def upgrade_graph(*, repo: str, version: str) -> self_update.Graph:
+        return self_update._parse_graph(text=graph, where=version)
+
     applied = []
     _fake_docker(monkeypatch=monkeypatch)
+    _fake_post(monkeypatch=monkeypatch)
     monkeypatch.delenv(name=stack.REPIN_ENV, raising=False)
-    monkeypatch.delenv(name="DFE_UPDATE_ALLOW_PRERELEASE", raising=False)
+    monkeypatch.delenv(name=self_update.REQUIRE_PROOF_ENV, raising=False)
+    # The older cases step between release candidates
+    monkeypatch.setenv(name="DFE_UPDATE_ALLOW_PRERELEASE", value="1")
     monkeypatch.setattr(name="_apply", target=self_update, value=apply)
+    monkeypatch.setattr(name="_upgrade_graph", target=self_update, value=upgrade_graph)
     monkeypatch.setattr(name="latest_tag", target=self_update, value=latest_tag)
+    monkeypatch.setattr(name="list_tags", target=self_update, value=list_tags)
     monkeypatch.setattr(name="manifest_repo", target=self_update, value=manifest_repo)
     return applied
 
@@ -356,6 +1013,19 @@ def _fake_docker(
     return removed
 
 
+def _fake_post(*, failing: bool = False, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Stand in for the make targets the tick runs itself, returning each target run."""
+
+    def make(*, repo_dir: Path, target: Sequence[str]) -> None:
+        ran.append(" ".join(target))
+        if failing:
+            raise self_update.UpdateError(f"'make {' '.join(target)}' failed (exit 1)")
+
+    ran = []
+    monkeypatch.setattr(name="_make", target=self_update, value=make)
+    return ran
+
+
 def _git(*args: str, cwd: Path) -> None:
     """Run git with a throwaway identity."""
     subprocess.run(
@@ -377,8 +1047,9 @@ def _main(*, dry_run: bool, monkeypatch: pytest.MonkeyPatch, repo: Path) -> int:
 
 
 def _state(*, repo: Path) -> str:
-    """Return the version the state file records."""
-    return (repo / self_update.STATE_FILENAME).read_text(encoding="utf-8").strip()
+    """Return the version the state file records, empty when there is none."""
+    state = repo / self_update.STATE_FILENAME
+    return state.read_text(encoding="utf-8").strip() if state.is_file() else ""
 
 
 @pytest.fixture
@@ -615,6 +1286,19 @@ class TestMake:
             self_update._make(repo_dir=tmp_path, target=["fail"])
 
 
+class TestParseGraph:
+    @pytest.mark.parametrize("case", PARSE_GRAPH_CASES)
+    def test_a_malformed_member_is_refused(self, case: ParseGraphCase) -> None:
+        with pytest.raises(self_update.UpdateError, match=case["expected"]):
+            self_update._parse_graph(text=case["text"], where="2.2.5")
+
+    def test_an_edge_with_no_tested_field_is_declared(self) -> None:
+        graph = self_update._parse_graph(text=_RC_STEP, where="2.2.0-rc.14")
+
+        assert [edge.label for edge in graph.edges] == ["DECLARED"]
+        assert graph.withdrawn == frozenset()
+
+
 class TestRefreshCheckout:
     def test_a_clean_checkout_fast_forwards(self, clone: Path, tmp_path: Path) -> None:
         seed = tmp_path / "seed"
@@ -748,3 +1432,101 @@ class TestMain:
             assert _main(dry_run=True, monkeypatch=monkeypatch, repo=repo) == 0
 
         assert "dry-run: would update" in capsys.readouterr().out
+
+
+class TestWalk:
+    @pytest.mark.parametrize("case", WALK_CASES)
+    def test_matches_expected(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        clone: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        case: WalkCase,
+    ) -> None:
+        def upgrade_graph(*, repo: str, version: str) -> self_update.Graph:
+            read.append(version)
+            return self_update._parse_graph(text=case["graph"], where=version)
+
+        read = []
+        repo = _checkout(
+            applied=case["applied"], pinned=case.get("pinned", ""), tmp_path=clone
+        )
+        if case["proven"]:
+            marker = repo / proof.PROVEN_MARKER.name
+            marker.write_text(f"{case['proven']}\n", encoding="utf-8")
+        applied = _discover(
+            graph=case["graph"], latest=case["latest"], monkeypatch=monkeypatch
+        )
+        posts = _fake_post(failing=case["post_fails"], monkeypatch=monkeypatch)
+        monkeypatch.setenv(
+            name="DFE_UPDATE_ALLOW_PRERELEASE", value=case["allow_prerelease"]
+        )
+        monkeypatch.setenv(
+            name=self_update.REQUIRE_PROOF_ENV, value=case["require_proof"]
+        )
+        monkeypatch.setattr(
+            name="_upgrade_graph", target=self_update, value=upgrade_graph
+        )
+
+        code = _main(dry_run=case["dry_run"], monkeypatch=monkeypatch, repo=repo)
+
+        out = capsys.readouterr().out
+        assert code == case["expected_code"]
+        assert applied == case["expected_applied"]
+        assert len(posts) == case["expected_posts"]
+        assert read == case["expected_graphs"]
+        for line in case["expected_log"]:
+            assert line in out
+        assert _state(repo=repo) == case["expected_state"]
+
+    def test_a_two_hop_gap_takes_two_runs(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        repo = _checkout(applied="2.2.3", tmp_path=tmp_path)
+        applied = _discover(graph=_TWO_HOPS, latest="2.2.5", monkeypatch=monkeypatch)
+        monkeypatch.delenv(name="DFE_UPDATE_ALLOW_PRERELEASE")
+
+        codes = [
+            _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) for _ in range(3)
+        ]
+
+        assert codes == [0, 0, 0]
+        assert applied == ["2.2.4", "2.2.5"]
+        assert _state(repo=repo) == "2.2.5"
+        assert "already current" in capsys.readouterr().out
+
+    def test_a_withdrawn_target_has_no_route_even_from_itself(self) -> None:
+        graph = self_update._parse_graph(text=_WITHDRAWN_NEWEST, where="2.2.5")
+
+        route = self_update._route(
+            allow_prerelease=False, graph=graph, source="2.2.5", target="v2.2.5"
+        )
+
+        assert route is None
+
+    def test_following_image_releases_refuses_a_withdrawn_newest_stack(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        def pins(*, prereleases: str) -> dict[str, str]:
+            return _IMAGE_PINS
+
+        repo = _checkout(applied=_OLD_IMAGE_TARGET, tmp_path=tmp_path)
+        withdrawn = _graph(("2.2.0", "2.2.1", True), withdrawn=["2.2.1"])
+        applied = _discover(graph=withdrawn, latest="2.2.1", monkeypatch=monkeypatch)
+        monkeypatch.setenv(name=stack.REPIN_ENV, value="1")
+        monkeypatch.setattr(name="_latest_image_pins", target=stack, value=pins)
+
+        assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 0
+
+        assert applied == []
+        assert _state(repo=repo) == _OLD_IMAGE_TARGET
+        assert (
+            f"refusing {_IMAGE_TARGET!r}: '2.2.1' is withdrawn, and following image releases always takes the newest stack"
+            in capsys.readouterr().out
+        )

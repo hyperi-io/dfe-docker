@@ -1,6 +1,6 @@
 # dfe-docker self-update daemon
 
-A systemd timer that keeps a single-VM deployment on the newest published stack, so nobody has to log in to move it. It is opt-in: a box stays where `make stack VERSION=X.Y.Z && make ci` put it unless this is installed. It moves between whole signed stacks, where watchtower would bump container tags one at a time.
+A systemd timer that keeps a single-VM deployment on the newest published stack, so nobody has to log in to move it. It is opt-in: a box stays where `make stack VERSION=X.Y.Z && make ci` put it unless this is installed. It moves between whole signed stacks, one upgrade edge per tick, where watchtower would bump container tags one at a time.
 
 ## What a tick does
 
@@ -8,20 +8,26 @@ A tick runs 10 minutes after boot, then every hour:
 
 1. Takes `.dfe-stack.lock`, the lock `make proof` holds. If it is held the tick logs `skipping this tick` and exits 0, because `make ci` would take down the stack the proof is testing.
 2. Lists the stack-manifest tags with `oras repo tags` and picks the highest stable version.
-3. Compares it to `.dfe-stack-applied`. The same version only fast-forwards the checkout and restarts nothing. A lower version is refused, because a box installed from a cut branch can sit ahead of the newest published stack.
-4. A higher version runs `git pull --ff-only`, `make init`, `make stack VERSION=<new>` and `make ci`, then records the version.
-
-5. After `make ci` and its self test pass, removes the images the previous pin used. Before the re-pin the tick lists every image `docker compose config --images` resolves to across all profiles. Once the update succeeds it runs `docker image rm` on each that the new stack no longer names and no container, running or stopped, still uses. Images pulled by hand are never touched and a failed or refused update removes nothing. A removal that errors logs a `warning:` line and the update still counts as succeeded.
+3. Compares it to `DFE_STACK_VERSION` in `.env`, else `.dfe-stack-applied`. The same version only fast-forwards the checkout and restarts nothing. A lower version is refused, because a box installed from a cut branch can sit ahead of the newest published stack.
+4. A higher version is reached one upgrade edge per tick, after a health check on the running stack. See [Walking the upgrade graph](#walking-the-upgrade-graph).
+5. The tick runs `git pull --ff-only`, `make init`, `make stack VERSION=<next>` and `make ci`, then records the version it reached.
+6. After `make ci` and its self test pass, removes the images the previous pin used. Before the re-pin the tick lists every image `docker compose config --images` resolves to across all profiles. Once the update succeeds it runs `docker image rm` on each that the new stack no longer names and no container, running or stopped, still uses. Images pulled by hand are never touched and a failed or refused update removes nothing. A removal that errors logs a `warning:` line and the update still counts as succeeded.
 
 A failure exits non-zero, so systemd marks the unit failed and the next tick retries. `make ci` pulls the images before it stops the stack, so a failed pull leaves the running stack up. Output reaches the journal as it happens: `journalctl -u dfe-docker-update -f`.
-
-## The checkout moves with the pins
 
 A stack is images plus the compose that runs them, so the tick fast-forwards the checkout before pinning. It pulls the branch the checkout is on, which is the newest compose on that branch and not one tied to the stack version.
 
 A tree with uncommitted changes to tracked files is refused rather than pulled over. `.env`, `env/`, `deployment.yaml` and the state file are gitignored, so a deployed box should be clean. The pull needs a credential for the remote and fails the tick without one.
 
 `make init` adds any generated secret the new version needs and never overwrites a value, so an existing `.env` and `env/` carry over as they are.
+
+## Walking the upgrade graph
+
+Each stack's signed manifest carries `dfe-upgrade-graph.json`, an edge into every stack from each one its `stack.previous` names. The tick reads the newest stack's graph, picks the route with the fewest pre-release stops and then the fewest hops, as `dfe-stack route` does, and applies its first edge only. So a gap of two stacks takes two ticks. The log lists every edge as TESTED, where an upgrade gate ran it, or DECLARED, and a DECLARED edge is taken with a `warning:` line.
+
+Without `DFE_UPDATE_ALLOW_PRERELEASE=1` every stop is a release or a re-cut such as `2.2.2-fix.1`. A withdrawn stack can start a route but is never a stop or a target, so the tick aims at the newest stack the newest graph doesn't list as withdrawn. No route, or an applied version the graph doesn't list, logs one `refusing` line and exits 0 with nothing changed. Only a box with no `.env` pin and no state file takes the target directly.
+
+Before leaving a stack the tick runs `make post`, and a failure exits non-zero with nothing changed. `DFE_UPDATE_REQUIRE_PROOF=1` also waits for `.dfe-proof-passed` to name the applied stack. That wait exits 0, so a proof the update starts with `OnSuccess=` runs again.
 
 ## Settings
 
@@ -30,12 +36,13 @@ Set these in a drop-in on `dfe-docker-update.service`:
 | Variable                        | Effect                                                            |
 |---------------------------------|-------------------------------------------------------------------|
 | `DFE_STACK_REPIN_IMAGES=1`      | Follows every DFE image release, not only stacks. See below       |
-| `DFE_UPDATE_ALLOW_PRERELEASE=1` | Also takes `-rc` stacks                                           |
+| `DFE_UPDATE_ALLOW_PRERELEASE=1` | Also takes `-rc` stacks, as a target and as a stop on the route  |
+| `DFE_UPDATE_REQUIRE_PROOF=1`    | Waits for `make proof` to pass on a stack before leaving it       |
 | `DFE_UPDATE_WIPE_STATE=1`       | Runs `make clean` before `make ci`, once per new stack. See below |
 
 ## Following image releases
 
-`DFE_STACK_REPIN_IMAGES=1` moves the box on every DFE image release, not only when a stack ships. A tick takes the newest stack, overlays each image's newest GitHub release by digest and records the result as `2.2.1+images.1a2b3c4d5e6f`. Nobody certified this mix, so a bug found here may never reach a cut stack.
+`DFE_STACK_REPIN_IMAGES=1` moves the box on every DFE image release, not only when a stack ships. A tick takes the newest stack with no route or health check, refusing it if withdrawn, overlays each image's newest GitHub release by digest and records the result as `2.2.1+images.1a2b3c4d5e6f`. Nobody certified this mix, so a bug found here may never reach a cut stack. With the setting removed, the next tick walks from the stack under the mix.
 
 A new digest runs `make stack VERSION=latest` (`rc` with `DFE_UPDATE_ALLOW_PRERELEASE=1`) and `make ci`. The same digest restarts nothing. A failed `make ci` records nothing, so the next tick retries, and nothing rolls back: the box stays on the image that failed until a newer release ships.
 
@@ -73,7 +80,7 @@ systemctl status dfe-docker-update.timer
 sudo -u dfe python3 /opt/dfe-docker/ops/daemon-update/self_update.py --dry-run
 ```
 
-The first real run adopts the newest stable stack and records it. Later ticks do nothing but fast-forward until a newer one ships.
+The first real run adopts the newest stable stack and records it. Later ticks do nothing but fast-forward until a newer one ships, then walk to it an edge at a time.
 
 ## Operating without sudo
 
@@ -85,7 +92,7 @@ systemctl start --no-block dfe-docker-update.service && journalctl -u dfe-docker
 git -C /opt/dfe-docker pull --ff-only          # and make stack, make ci, make post
 ```
 
-A tick follows the newest tag in the stack-manifest repository. Any other version goes through `make stack VERSION=X.Y.Z && make ci` as the operator. The conversion of an existing install is in [docs/deploying.md](../../docs/deploying.md#updating-a-daemon-vm-without-sudo).
+A tick walks toward the newest tag in the stack-manifest repository. Any other version goes through `make stack VERSION=X.Y.Z && make ci` as the operator. The conversion of an existing install is in [docs/deploying.md](../../docs/deploying.md#updating-a-daemon-vm-without-sudo).
 
 ## Files
 

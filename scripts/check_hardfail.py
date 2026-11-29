@@ -59,6 +59,7 @@ from pathlib import Path
 sys.pycache_prefix = str(Path(__file__).resolve().parent.parent / ".tmp" / "pycache")
 
 from _common import COMPOSE_FILE, REPO_ROOT, _print, _required_compose_vars  # noqa: E402
+from _registry import _is_stable  # noqa: E402
 from stack import StackError, release_pin  # noqa: E402
 
 # What compose says when a `${VAR:?}` is unset. Matching on this rather than the
@@ -111,7 +112,7 @@ def main() -> int:
     except StackError as error:
         _print(msg=f"FAIL {error}")
         return 1
-    allowed = " (prerelease allowed for this branch)" if "-" in pin else ""
+    allowed = "" if _is_stable(version=pin) else " (prerelease allowed for this branch)"
     _print(msg=f"OK   the stack pin is {pin}{allowed}")
 
     required = _required_compose_vars()
