@@ -1,12 +1,15 @@
 {
   "hunts": {
     "demo-cyber-anonymous-link": {
+      "min_detections": 9,
       "max_alerts": 126
     },
     "demo-cyber-bad-network-sign-in": {
+      "min_detections": 21,
       "max_alerts": 126
     },
     "demo-cyber-ransomware": {
+      "min_detections": 20,
       "max_alerts": 126
     }
   },

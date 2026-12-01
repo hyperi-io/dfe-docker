@@ -1,12 +1,15 @@
 {
   "hunts": {
     "demo-telco-hss-too-busy": {
+      "min_detections": 21,
       "max_alerts": 126
     },
     "demo-telco-peer-withdrawals": {
+      "min_detections": 21,
       "max_alerts": 126
     },
     "demo-telco-weak-signal": {
+      "min_detections": 21,
       "max_alerts": 126
     }
   },

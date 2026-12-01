@@ -1,9 +1,11 @@
 {
   "hunts": {
     "demo-asa-logon-failed": {
+      "min_detections": 21,
       "max_alerts": 126
     },
     "demo-fortinet-ssh-denied": {
+      "min_detections": 21,
       "max_alerts": 126
     }
   },

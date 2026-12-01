@@ -1,9 +1,11 @@
 {
   "hunts": {
     "demo-theatre-aircraft-low": {
+      "min_detections": 1,
       "max_alerts": 126
     },
     "demo-theatre-vessel-silent": {
+      "min_detections": 1,
       "max_alerts": 126
     }
   },
