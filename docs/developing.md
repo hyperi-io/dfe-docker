@@ -107,6 +107,7 @@ config:
     fontSize: 15px
     lineColor: "#64748B"
     primaryTextColor: "#0F172A"
+    nodeBorder: "#334155"
     clusterBorder: "#0072B2"
     edgeLabelBackground: "#FFFFFF"
   themeCSS: >-
@@ -126,6 +127,8 @@ config:
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
+    .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
+    .icon-shape p{background:transparent!important;color:#0F172A}
     .ingest .label-icon{color:#0E8A7D}
     .xform .label-icon{color:#7B4FB0}
     .load .label-icon{color:#0072B2}
@@ -168,7 +171,7 @@ flowchart TB
   style pack fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
 ```
 
-*Figure 1. L4 Detail - Dev image build. Green boxes are files and images, grey boxes are build steps.* Up: [dfe-docker documentation](README.md).
+*Figure 1. L4 Detail - Dev image build. Component source, Compiled binary and service:local are files and images, and the two Dockerfile boxes are build steps.* Up: [dfe-docker documentation](README.md).
 
 This repo owns the build and the component owns the runtime. The builder image holds the toolchain, the pinned Rust version and hyperi-ci's static C library prefix (librdkafka, OpenSSL, zstd, zlib), so no runtime image installs those libraries and the runtime image you test is the one the component ships. `dfe-engine`, `dfe-ui` and `dfe-hyperdx` build straight from their own Dockerfile. ClickHouse, the broker and `kafka-ui` are skipped with a message.
 
@@ -201,7 +204,7 @@ Source comes via git, never an assumed directory layout:
 checkout only when `DFE_INFRA_DIR` names one, and otherwise pulls the signed OCI
 stack manifest.
 
-`make dev LIVE_UI=1` runs the console as `next dev` over your checkout, so an edit reaches the browser without a rebuild. [live-console.md](live-console.md) covers it.
+`make dev LIVE_UI=1` runs the console as `next dev` over your checkout, so an edit reaches the browser without a rebuild. `LIVE_ENGINE=1` does the same for the engine, restarting it on each change. [live-console.md](live-console.md) covers both.
 
 ## Picking a profile
 

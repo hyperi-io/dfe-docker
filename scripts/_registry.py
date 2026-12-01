@@ -10,7 +10,7 @@
 
 Internal support module - imported by the runnable scripts, not executed directly. Two callers ask "what is the newest thing published here", and they ask two different sources.
 
-The track-latest daemon and `make stack VERSION=latest` ask the signed stack-manifest repo for its newest TAG, through `oras` or its pinned image when the host has docker and no `oras`. Only semver tags are ranked, so the `sha-<commit>` build tags and the floating `latest` are ignored rather than compared. An optional leading `v` is carried through verbatim, because the tag itself is what goes into the pin. A release ranks above its own pre-releases. What happens when a repo has published only pre-releases is the caller's `prereleases` choice.
+The track-latest daemon and `make stack VERSION=latest` ask the signed stack-manifest repo for its newest TAG, through `oras` or its pinned image when the host has docker and no `oras`. Only semver tags are ranked, so the `sha-<commit>` build tags and the floating `latest` are ignored rather than compared. An optional leading `v` is carried through verbatim, because the tag itself is what goes into the pin. A release ranks above its own pre-releases, and a `-fix.N` re-cut counts as a release that ranks above the one it re-cuts. What happens when a repo has published only pre-releases is the caller's `prereleases` choice.
 
 With `DFE_STACK_REPIN_IMAGES=1`, `make stack VERSION=latest` then asks each DFE component for its newest GitHub RELEASE, through `gh`, and pins that release's image. That is the only call here that leaves the public OCI registry, and `gh` needs read access to every component repo. Without `gh` the releases are read anonymously, which covers public repos within GitHub's limit of 60 requests an hour per IP. Version order is not release order: a fork can carry a release tagged above its own line, and a version ranking pins that one ahead of every later release. GitHub's own `releases/latest` answer is the authority -- the one the repo page labels Latest, ranked by creation date.
 """
@@ -54,6 +54,8 @@ _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _SEMVER = re.compile(
     r"^v?(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)(?:-(?P<pre>[0-9A-Za-z.-]+))?$"
 )
+# The suffix of a re-cut (2.2.2-fix.1), which ships at release maturity and supersedes the release it re-cuts
+_RECUT = re.compile(r"fix\.(?P<number>\d+)")
 
 # How `gh api` reports a resource that is not there.
 _GH_NOT_FOUND = "(HTTP 404)"
@@ -108,9 +110,11 @@ def _github_releases(*, repo: str) -> list[dict]:
 
 
 def _is_stable(*, version: str) -> bool:
-    """Whether a tag is a release rather than a pre-release."""
+    """Whether a tag is a release or a re-cut of one, rather than a pre-release."""
     match = _SEMVER.match(version)
-    return match is not None and match["pre"] is None
+    if match is None:
+        return False
+    return match["pre"] is None or _RECUT.fullmatch(match["pre"]) is not None
 
 
 def _pre_key(*, pre: str) -> tuple:
@@ -138,14 +142,17 @@ def _run(*, cmd: list[str]) -> subprocess.CompletedProcess:
 
 
 def _sort_key(*, version: str) -> tuple:
-    """Semver sort key. A release ranks ABOVE its own pre-releases."""
+    """Semver sort key. A release ranks ABOVE its own pre-releases, and a re-cut above the release it re-cuts."""
     match = _SEMVER.match(version)
     if match is None:
         raise RegistryError(f"not a semver tag: {version!r}")
     core = (int(match["major"]), int(match["minor"]), int(match["patch"]))
-    return (
-        (*core, 1) if match["pre"] is None else (*core, 0, _pre_key(pre=match["pre"]))
-    )
+    if match["pre"] is None:
+        return (*core, 1)
+    recut = _RECUT.fullmatch(match["pre"])
+    if recut is not None:
+        return (*core, 2, int(recut["number"]))
+    return (*core, 0, _pre_key(pre=match["pre"]))
 
 
 def _tag_order(tag: str) -> tuple:
