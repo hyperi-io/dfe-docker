@@ -119,7 +119,7 @@ def _pack(**changes: object) -> dv.Pack:
         "searches": ["demo-t-live"],
         "hunts": {"demo-hunt": ["demo-rule"]},
         "parsed": {"okta": {"fields": ["event_action", "_json.a.b"], "min_ratio": 0.9}},
-        "hunt_limits": {"demo-hunt": {"max_alerts": 10}},
+        "hunt_limits": {"demo-hunt": {"min_detections": 3, "max_alerts": 10}},
         "zero_ok": set(),
     }
     base.update(changes)
@@ -435,48 +435,48 @@ def test_sources_fails_when_the_engine_does_not_answer() -> None:
     assert "GET /api/v1/sources answered HTTP 500" in result.failures[0].detail
 
 
+BOTH = {"min_detections": 3, "max_alerts": 10}
+
+
 @pytest.mark.parametrize(
     ("detections", "limits", "needle", "retry"),
     [
-        (
-            [("demo-hunt", "demo-rule", 3)],
-            {"demo-hunt": {"max_alerts": 10}},
-            None,
-            None,
-        ),
-        (
-            [("demo-hunt", "demo-rule", 10)],
-            {"demo-hunt": {"max_alerts": 10}},
-            None,
-            None,
-        ),
-        (
-            [],
-            {"demo-hunt": {"max_alerts": 10}},
-            "rule demo-rule wrote no detection yet",
-            True,
-        ),
+        ([("demo-hunt", "demo-rule", 3)], BOTH, None, None),
+        ([("demo-hunt", "demo-rule", 10)], BOTH, None, None),
+        ([], BOTH, "rule demo-rule wrote no detection yet", True),
         (
             [("demo-hunt", "demo-rule", 11)],
-            {"demo-hunt": {"max_alerts": 10}},
+            BOTH,
             "wrote 11 detections, over its ceiling of 10",
             False,
         ),
         (
+            [("demo-hunt", "demo-rule", 2)],
+            BOTH,
+            "hunt demo-hunt wrote 2 detections, under its floor of 3",
+            True,
+        ),
+        (
             [("demo-hunt", "demo-rule", 3)],
-            {},
+            {"min_detections": 3},
             "names no max_alerts for hunt demo-hunt",
             False,
         ),
         (
+            [("demo-hunt", "demo-rule", 3)],
+            {"max_alerts": 10},
+            "names no min_detections for hunt demo-hunt",
+            False,
+        ),
+        (
             [("demo-hunt", "other-rule", 3)],
-            {"demo-hunt": {"max_alerts": 10}},
+            BOTH,
             "rule demo-rule wrote no detection yet",
             True,
         ),
     ],
 )
-def test_hunts_must_fire_every_rule_and_stay_under_the_ceiling(
+def test_hunts_fire_every_rule_and_stay_between_the_floor_and_the_ceiling(
     detections: list[tuple], limits: dict, needle: str | None, retry: bool | None
 ) -> None:
     def answer(request: dv.Request) -> dv.Reply:
@@ -485,14 +485,29 @@ def test_hunts_must_fire_every_rule_and_stay_under_the_ceiling(
     result = _only(
         check="hunts",
         clock=_clock_of(step=1000),
-        pack=_pack(hunt_limits=limits),
+        pack=_pack(hunt_limits={"demo-hunt": limits}),
         stack=Answers(answer=answer),
     )
     if needle is None:
         assert not (result.failures)
-    else:
-        assert any(needle in failure.detail for failure in result.failures)
-        assert all(failure.retry is retry for failure in result.failures)
+        return
+    matching = [failure for failure in result.failures if needle in failure.detail]
+    assert matching
+    assert all(failure.retry is retry for failure in matching)
+
+
+def test_a_hunt_under_its_floor_is_waited_on_until_it_reaches_it() -> None:
+    answers = iter([[("demo-hunt", "demo-rule", 1)], [("demo-hunt", "demo-rule", 3)]])
+
+    def answer(request: dv.Request) -> dv.Reply:
+        return _table(*next(answers))
+
+    sleeps = []
+    results = dv.verify(
+        only=["hunts"], pack=_pack(), sleep=sleeps.append, stack=Answers(answer=answer)
+    )
+    assert not (results[0].failures)
+    assert len(sleeps) == 1
 
 
 def test_a_hunt_over_its_ceiling_is_not_waited_on() -> None:
@@ -501,10 +516,7 @@ def test_a_hunt_over_its_ceiling_is_not_waited_on() -> None:
 
     sleeps = []
     dv.verify(
-        only=["hunts"],
-        pack=_pack(),
-        sleep=sleeps.append,
-        stack=Answers(answer=answer),
+        only=["hunts"], pack=_pack(), sleep=sleeps.append, stack=Answers(answer=answer)
     )
     assert sleeps == []
 
@@ -788,6 +800,10 @@ def test_a_real_pack_reads_and_declares_what_it_expects(name: str) -> None:
     ceiling = 6 * (publish_compose.DEMO_MAX_DETECTIONS + 1)
     assert all(
         spec.get("max_alerts") == ceiling for spec in loaded.hunt_limits.values()
+    )
+    assert all(
+        1 <= spec.get("min_detections") <= publish_compose.DEMO_MAX_DETECTIONS + 1
+        for spec in loaded.hunt_limits.values()
     )
     assert set(loaded.parsed) <= set(loaded.sources)
     for source in [*loaded.replayed, *loaded.polled]:

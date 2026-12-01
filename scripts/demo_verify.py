@@ -20,7 +20,7 @@ Every call into the stack goes through one `docker compose exec` into dfe-engine
   parsed     no row carries `error.message` or a `pipeline_error` tag and each field the pack's verify.json names is set on at least its `min_ratio` of rows
   unclaimed  the intake's own table and the default table hold nothing
   sources    every pack source is deployed and in the state its file declares
-  hunts      each rule of each hunt the pack ships wrote detections and the hunt wrote no more than its `max_alerts`
+  hunts      each rule of each hunt the pack ships wrote detections and the hunt wrote at least its `min_detections` and no more than its `max_alerts`
   console    every dashboard and saved search the pack names is installed and its queries return rows
   search     a saved search's query, written as the console sends it, runs through the engine's query API as the console login and returns rows unless zero_ok names it
   dlq        dfe.dlq and each dead-letter topic exist and hold nothing
@@ -28,7 +28,7 @@ Every call into the stack goes through one `docker compose exec` into dfe-engine
 What a pack expects is data in resources/<pack>/verify.json:
 
   parsed   {<source>: {"fields": [<column or _json.path>, ...], "min_ratio": 0.95}}
-  hunts    {<hunt>: {"max_alerts": <ceiling over the run>}}, which is six five-minute runs of the stack's cap (publish_compose.DEMO_MAX_DETECTIONS) plus the summary row each run writes past it
+  hunts    {<hunt>: {"min_detections": <floor>, "max_alerts": <ceiling over the run>}}, where the floor is the smaller of the rows its rules match in the pack's replayed events and one run's cap (publish_compose.DEMO_MAX_DETECTIONS) plus the summary row, or 1 for a hunt over a live feed whose volume varies, and the ceiling is six five-minute runs of that
   waiting  {"reason": <text>, "sources": [<source>, ...]} sources that cannot land in their own table until a fix ships, which the landing, fetcher, parsed and unclaimed checks leave out and say so
   zero_ok  ["<dashboard>/<tile id>" or "<saved search>", ...] queries that return no rows or read 0 on purpose
 
@@ -537,7 +537,7 @@ def _check_fetchers(*, pack: Pack, stack: Stack) -> Result:
 
 
 def _check_hunts(*, pack: Pack, stack: Stack) -> Result:
-    """Each rule of each hunt wrote detections and each hunt stayed under its ceiling."""
+    """Each rule of each hunt wrote detections and each hunt stayed between its floor and its ceiling."""
     if not (pack.hunts):
         return Result(check="hunts", detail=f"{pack.name} ships no hunt", skipped=True)
     names = ", ".join(f"'{name}'" for name in pack.hunts)
@@ -574,16 +574,26 @@ def _check_hunts(*, pack: Pack, stack: Stack) -> Result:
                         detail=f"hunt {hunt}: rule {rule} wrote no detection yet. Query: {sql}",
                     )
                 )
-        ceiling = pack.hunt_limits.get(hunt, {}).get("max_alerts")
-        if not (isinstance(ceiling, int)):
+        limits = pack.hunt_limits.get(hunt, {})
+        for key in ("min_detections", "max_alerts"):
+            if not (isinstance(limits.get(key), int)):
+                failures.append(
+                    Failure(
+                        check="hunts",
+                        detail=f"{VERIFY_FILE} names no {key} for hunt {hunt}",
+                        retry=False,
+                    )
+                )
+        floor = limits.get("min_detections")
+        ceiling = limits.get("max_alerts")
+        if isinstance(floor, int) and total < floor:
             failures.append(
                 Failure(
                     check="hunts",
-                    detail=f"{VERIFY_FILE} names no max_alerts for hunt {hunt}",
-                    retry=False,
+                    detail=f"hunt {hunt} wrote {total} detections, under its floor of {floor}. Query: {sql}",
                 )
             )
-        elif total > ceiling:
+        if isinstance(ceiling, int) and total > ceiling:
             failures.append(
                 Failure(
                     check="hunts",
