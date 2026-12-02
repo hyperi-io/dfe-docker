@@ -268,7 +268,12 @@ def last_load_ms(raw: str) -> int | None:
 
 def _hunt_rows(*, target: str, hunt: str) -> str:
     """The FROM and WHERE that select one hunt's detections in `target`."""
-    return f"FROM {target} WHERE hunt_name = '{escape_literal(hunt)}'"
+    return f"FROM {target} WHERE {hunt_predicate(hunt=hunt)}"
+
+
+def hunt_predicate(*, hunt: str) -> str:
+    """The condition that selects one hunt's detections."""
+    return f"hunt_name = '{escape_literal(hunt)}'"
 
 
 def detection_count_sql(*, target: str, hunt: str) -> str:

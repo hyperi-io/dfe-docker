@@ -941,13 +941,7 @@ def _mutation_failure(database: str, table: str, marker: str) -> str:
 
 
 def _cleanup(database: str, table: str, marker: str) -> None:
-    """Delete this run's synthetic rows, by mutation where a lightweight DELETE is refused.
-
-    A table the engine created before it stopped adding the `_timestamp_optimized`
-    projection still carries it, and ClickHouse refuses a lightweight DELETE there
-    (Code 344) while the table's `lightweight_mutation_projection_mode` is `throw`.
-    A mutation (`ALTER TABLE ... DELETE`) rebuilds the projection with the parts it
-    rewrites, so it is the fallback, and the table's setting is left alone.
+    """Delete this run's synthetic rows from one table.
 
     Tidy-up only: what it could not remove is reported, never failed. Writing to
     the real landing table is deliberate, because a dedicated table would prove a
@@ -956,47 +950,72 @@ def _cleanup(database: str, table: str, marker: str) -> None:
     where = _marker_predicate(database, table, marker)
     if where is None:
         _print(
-            msg=f"      note: no row tagged {marker} in {database}.{table} to remove"
+            msg=f"      note: no row tagged {marker!r} in {database}.{table} to remove"
         )
         return
+    _delete_rows(
+        database=database,
+        marker=marker,
+        table=table,
+        what=f"synthetic row(s) tagged {marker!r}",
+        where=where,
+    )
+
+
+def _delete_rows(
+    *, database: str, marker: str, table: str, what: str, where: str
+) -> None:
+    """Delete the rows `where` selects, by mutation where a lightweight DELETE is refused.
+
+    A table the engine created before it stopped adding the `_timestamp_optimized`
+    projection still carries it, and ClickHouse refuses a lightweight DELETE there
+    (Code 344) while the table's `lightweight_mutation_projection_mode` is `throw`.
+    A mutation (`ALTER TABLE ... DELETE`) rebuilds the projection with the parts it
+    rewrites, so it is the fallback, and the table's setting is left alone.
+
+    `marker` is a value in `where`, which finds an unfinished mutation in `system.mutations`. `what` names the rows in what it prints.
+    """
+
+    def _gone(count: int | None) -> bool:
+        return count == 0
+
+    def _left() -> int | None:
+        return ch_int(sql=f"SELECT count() FROM {database}.{table} WHERE {where}")
 
     how = "lightweight DELETE"
     deleted, answer = ch_execute(
-        f"DELETE FROM {database}.{table} WHERE {where} "
+        sql=f"DELETE FROM {database}.{table} WHERE {where} "
         "SETTINGS lightweight_deletes_sync = 0",
         timeout=CLEANUP_STATEMENT_TIMEOUT_SECONDS,
     )
     if not (deleted) and _refused_for_projections(answer):
         how = "mutation, as the table's projections refuse a lightweight DELETE"
         deleted, answer = ch_execute(
-            f"ALTER TABLE {database}.{table} DELETE WHERE {where} "
+            sql=f"ALTER TABLE {database}.{table} DELETE WHERE {where} "
             "SETTINGS mutations_sync = 0",
             timeout=CLEANUP_STATEMENT_TIMEOUT_SECONDS,
         )
     if not (deleted):
         refusal = answer.splitlines()[0] if answer else "no answer"
         _print(
-            msg=f"      note: {EVENT_COUNT} synthetic row(s) remain in {database}.{table} "
-            f"tagged {marker} -- the {how} was refused: {refusal}"
+            msg=f"      note: the {what} remain in {database}.{table} -- the {how} "
+            f"was refused: {refusal}"
         )
         return
 
     left = poll_until(
-        lambda: ch_int(f"SELECT count() FROM {database}.{table} WHERE {where}"),
-        timeout=CLEANUP_TIMEOUT_SECONDS,
+        done=_gone,
         interval=CLEANUP_INTERVAL_SECONDS,
-        done=lambda count: count == 0,
+        predicate=_left,
+        timeout=CLEANUP_TIMEOUT_SECONDS,
     )
     if left == 0:
-        _print(
-            msg=f"      removed the synthetic rows tagged {marker} from "
-            f"{database}.{table} by {how}"
-        )
+        _print(msg=f"      removed the {what} from {database}.{table} by {how}")
         return
-    failure = _mutation_failure(database, table, marker)
+    failure = _mutation_failure(database=database, marker=marker, table=table)
     _print(
-        msg=f"      note: {left} synthetic row(s) tagged {marker} remain in "
-        f"{database}.{table} {CLEANUP_TIMEOUT_SECONDS:.0f}s after the {how}"
+        msg=f"      note: {left} {what} remain in {database}.{table} "
+        f"{CLEANUP_TIMEOUT_SECONDS:.0f}s after the {how}"
         + (f": {failure}" if failure else " -- system.mutations carries its progress")
     )
 
@@ -1474,12 +1493,14 @@ def _create_routed_source(*, base: str, name: str, token: str) -> tuple[bool, st
     return created, ""
 
 
-def _verify_routing_applied(*, database: str) -> Claim:
+def _verify_routing_applied(*, catch_all: str, database: str) -> Claim:
     """Prove a source created through the API reaches the RUNNING receiver.
 
     The artefact is a row in the new source's own table, not a file on a volume:
     a rendered config the receiver never re-read would satisfy any check that
     looked at the write instead of the landing.
+
+    `catch_all` is the table the loader writes a record to when its source's own table does not exist.
     """
     if not (_profile_mk_value(key=APP_CONFIG_DIR_KEY)):
         _print(
@@ -1517,15 +1538,23 @@ def _verify_routing_applied(*, database: str) -> Claim:
             _remove_routed_source(base=base, database=database, name=name, token=token)
         return Claim(asserted=True, failed=1)
 
+    marker = _run_id()
     try:
         return Claim(
             asserted=True,
             failed=_await_routed_row(
-                base=base, database=database, name=name, token=token
+                base=base,
+                catch_all=catch_all,
+                database=database,
+                marker=marker,
+                name=name,
+                token=token,
             ),
         )
     finally:
         _remove_routed_source(base=base, database=database, name=name, token=token)
+        if ch_marker_count(database=database, marker=marker, table=catch_all):
+            _cleanup(database=database, marker=marker, table=catch_all)
 
 
 def _remove_routed_source(*, base: str, database: str, name: str, token: str) -> None:
@@ -1674,34 +1703,40 @@ def _routing_timeout_seconds(*, bus: bool) -> float:
     return window
 
 
-def _await_routed_row(*, base: str, database: str, name: str, token: str) -> int:
+def _await_routed_row(
+    *, base: str, catch_all: str, database: str, marker: str, name: str, token: str
+) -> int:
     """Post to the receiver until a record lands in the new source's own table."""
-    try:
-        service, ingest_url = _ingest_target(table=name)
-        bearer = ingest_token(base=base, ingest_url=ingest_url, token=token)
-    except (NoIngestComponent, IngestNotReady, IngestCredentialError) as reason:
-        _print(msg=f"FAIL  {reason}")
-        return 1
-    marker = _run_id()
-    bus = _tier_has_bus()
-    timeout = _routing_timeout_seconds(bus=bus)
 
     def _landed():
+        nonlocal accepted
         # Re-posted every attempt: before the receiver has re-read its config the
         # record takes the catch-all, so the early posts are the wait rather than
         # a failure.
         try:
-            http_post(
+            status = http_post(
                 body=marked_event(marker=marker, source=name),
                 token=bearer,
                 url=ingest_url,
             )
         except Exception:  # noqa: BLE001 - a refused post is another attempt
             return 0
-        return ch_marker_count(database, name, marker) or 0
+        if 200 <= status < 300:
+            accepted += 1
+        return ch_marker_count(database=database, marker=marker, table=name) or 0
 
     def _report(attempt, result):
         _print(msg=f"  attempt {attempt}: rows in {database}.{name} = {result}")
+
+    try:
+        service, ingest_url = _ingest_target(table=name)
+        bearer = ingest_token(base=base, ingest_url=ingest_url, token=token)
+    except (NoIngestComponent, IngestNotReady, IngestCredentialError) as reason:
+        _print(msg=f"FAIL  {reason}")
+        return 1
+    accepted = 0
+    bus = _tier_has_bus()
+    timeout = _routing_timeout_seconds(bus=bus)
 
     landed = poll_until(
         _landed,
@@ -1726,7 +1761,45 @@ def _await_routed_row(*, base: str, database: str, name: str, token: str) -> int
     _print(
         msg=f"PASS  the receiver routed {name!r} into {database}.{name} ({landed} row(s))"
     )
+    _await_routing_posts(
+        accepted=accepted,
+        catch_all=catch_all,
+        database=database,
+        marker=marker,
+        name=name,
+    )
     return 0
+
+
+def _await_routing_posts(
+    *, accepted: int, catch_all: str, database: str, marker: str, name: str
+) -> None:
+    """Wait until every post the receiver accepted has landed, so none is in flight when the source goes.
+
+    A batch the loader still holds when the source's table is dropped is written to the catch-all table instead.
+    """
+
+    def _all_in(count: int) -> bool:
+        return count >= accepted
+
+    def _landed() -> int:
+        own = ch_marker_count(database=database, marker=marker, table=name) or 0
+        strays = ch_marker_count(database=database, marker=marker, table=catch_all) or 0
+        return own + strays
+
+    landed = poll_until(
+        done=_all_in,
+        interval=ROUTING_INTERVAL_SECONDS,
+        predicate=_landed,
+        timeout=LAND_TIMEOUT_SECONDS,
+    )
+    if landed < accepted:
+        _print(
+            msg=f"      note: {landed} of the {accepted} accepted post(s) reached "
+            f"{database}.{name} or {database}.{catch_all} within "
+            f"{LAND_TIMEOUT_SECONDS:.0f}s, so a late one can still land in "
+            f"{database}.{catch_all}"
+        )
 
 
 def _hyperdx_base() -> str:
@@ -2500,6 +2573,22 @@ def _create_and_judge_hunt(
         )
     finally:
         _remove(f"{base}/rules/{rule_name}", kind="rule", name=rule_name, token=token)
+        _remove_hunt_rows(database=database, hunt=hunt_name, table=table)
+
+
+def _remove_hunt_rows(*, database: str, hunt: str, table: str) -> None:
+    """Delete the hunt's events and the detections its runs wrote."""
+    _cleanup(database=database, marker=hunt, table=table)
+    target = f"{database}.{HUNT_TARGET_TABLE}"
+    if not (ch_int(sql=_detection.detection_count_sql(hunt=hunt, target=target))):
+        return
+    _delete_rows(
+        database=database,
+        marker=hunt,
+        table=HUNT_TARGET_TABLE,
+        what=f"detection(s) of hunt {hunt!r}",
+        where=_detection.hunt_predicate(hunt=hunt),
+    )
 
 
 def _await_hunt(
@@ -2712,10 +2801,6 @@ def _verify_hunt_detections(
         msg=f"PASS  {target} holds exactly the {len(matching)} matching event(s) and "
         f"none of the {len(other)} near miss(es), under rule {rule!r} at severity "
         f"{_detection.SEVERITY}"
-    )
-    _print(
-        msg=f"      note: the hunt's events and its detections remain, tagged {hunt} -- "
-        "the hunt and its rule are removed"
     )
     return 0
 
@@ -3135,7 +3220,7 @@ def main() -> int:
             "self-monitoring": _verify_self_monitoring(),
             "observability": _verify_hyperdx(),
             "console": _verify_ui_query(database=database, marker=marker, table=table),
-            "routing": _verify_routing_applied(database=database),
+            "routing": _verify_routing_applied(catch_all=table, database=database),
         }
         # After the console claim, which reads these same rows back.
         _cleanup(database, table, marker)

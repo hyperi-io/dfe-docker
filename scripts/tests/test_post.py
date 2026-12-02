@@ -483,8 +483,19 @@ class _Clock:
 def _routed_row_at(
     monkeypatch: pytest.MonkeyPatch, *, bus: bool, lands_at: float | None
 ) -> _Clock:
-    """Make the new source's row land `lands_at` seconds into the wait, or never."""
+    """Make every post land in the new source's table from `lands_at` seconds into the wait, or never."""
+
+    def _post(**kwargs) -> int:
+        posts.append(clock.now)
+        return 200
+
+    def _rows(*, database: str, marker: str, table: str) -> int:
+        if (lands_at is None) or (table != _ROUTED) or (clock.now < lands_at):
+            return 0
+        return len(posts)
+
     clock = _Clock()
+    posts = []
     monkeypatch.setattr(_pipeline, "time", clock)
     monkeypatch.setattr(post, "_tier_has_bus", lambda: bus)
     monkeypatch.setattr(
@@ -492,13 +503,20 @@ def _routed_row_at(
         "_ingest_target",
         lambda *, table: ("dfe-receiver", "http://ingest/ingest"),
     )
-    monkeypatch.setattr(post, "http_post", lambda *args, **kwargs: 200)
-
-    def _rows(*args) -> int:
-        return int(lands_at is not None and clock.now >= lands_at)
-
+    monkeypatch.setattr(post, "http_post", _post)
     monkeypatch.setattr(post, "ch_marker_count", _rows)
     return clock
+
+
+def _await_routed_name() -> int:
+    return post._await_routed_row(
+        base="http://engine.invalid",
+        catch_all="main",
+        database="dfe",
+        marker="m",
+        name=_ROUTED,
+        token="t",
+    )
 
 
 @pytest.mark.parametrize(
@@ -515,15 +533,7 @@ def test_the_routing_wait_outlasts_the_loaders_next_topic_refresh(
 ) -> None:
     _routed_row_at(monkeypatch, bus=True, lands_at=lands_at)
 
-    assert (
-        post._await_routed_row(
-            base="http://engine.invalid",
-            database="dfe",
-            name="postroutetest",
-            token="t",
-        )
-        == 0
-    )
+    assert _await_routed_name() == 0
 
 
 def test_a_loader_that_never_subscribes_fails_the_claim_and_is_named(
@@ -531,15 +541,7 @@ def test_a_loader_that_never_subscribes_fails_the_claim_and_is_named(
 ) -> None:
     clock = _routed_row_at(monkeypatch, bus=True, lands_at=None)
 
-    assert (
-        post._await_routed_row(
-            base="http://engine.invalid",
-            database="dfe",
-            name="postroutetest",
-            token="t",
-        )
-        == 1
-    )
+    assert _await_routed_name() == 1
     window = post._routing_timeout_seconds(bus=True)
     assert window <= clock.now < window + post.ROUTING_INTERVAL_SECONDS
     assert "never subscribed to its landing topic" in capsys.readouterr().err
@@ -553,21 +555,77 @@ def test_only_a_tier_with_a_bus_waits_out_a_topic_refresh(
     for bus in (True, False):
         clock = _routed_row_at(monkeypatch, bus=bus, lands_at=None)
         capsys.readouterr()
-        assert (
-            post._await_routed_row(
-                base="http://engine.invalid",
-                database="dfe",
-                name="postroutetest",
-                token="t",
-            )
-            == 1
-        )
+        assert _await_routed_name() == 1
         gave_up_at[bus] = clock.now
 
     assert "subscribed" not in capsys.readouterr().err
     assert gave_up_at[True] - gave_up_at[False] >= (
         post.LOADER_TOPIC_REFRESH_SECONDS - post.ROUTING_INTERVAL_SECONDS
     )
+
+
+@pytest.mark.parametrize(
+    ("own", "strays", "late"),
+    [
+        pytest.param(3, 0, False, id="all-in-its-own-table"),
+        pytest.param(2, 1, False, id="one-in-the-catch-all"),
+        pytest.param(4, 0, False, id="one-delivered-twice"),
+        pytest.param(2, 0, True, id="one-never-lands"),
+    ],
+)
+def test_the_routing_claim_waits_for_every_accepted_post(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    own: int,
+    strays: int,
+    late: bool,
+) -> None:
+    def _rows(*, database: str, marker: str, table: str) -> int:
+        return own if table == _ROUTED else strays
+
+    clock = _Clock()
+    monkeypatch.setattr(_pipeline, "time", clock)
+    monkeypatch.setattr(post, "ch_marker_count", _rows)
+
+    post._await_routing_posts(
+        accepted=3, catch_all="main", database="dfe", marker="m", name=_ROUTED
+    )
+
+    assert ("2 of the 3 accepted post(s)" in capsys.readouterr().err) == late
+    assert (clock.now >= post.LAND_TIMEOUT_SECONDS) == late
+
+
+def test_a_routing_pass_waits_on_only_the_posts_the_receiver_accepted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _post(**kwargs) -> int:
+        statuses.append(503 if len(statuses) % 2 else 200)
+        return statuses[-1]
+
+    def _record(**kwargs) -> None:
+        waits.append(kwargs)
+
+    def _rows(*, database: str, marker: str, table: str) -> int:
+        return int(clock.now >= 50.0)
+
+    statuses = []
+    waits = []
+    clock = _routed_row_at(monkeypatch, bus=True, lands_at=50.0)
+    monkeypatch.setattr(post, "_await_routing_posts", _record)
+    monkeypatch.setattr(post, "ch_marker_count", _rows)
+    monkeypatch.setattr(post, "http_post", _post)
+
+    assert _await_routed_name() == 0
+    assert 503 in statuses
+    assert waits == [
+        {
+            "accepted": statuses.count(200),
+            "catch_all": "main",
+            "database": "dfe",
+            "marker": "m",
+            "name": _ROUTED,
+        }
+    ]
 
 
 @pytest.mark.parametrize(
@@ -968,6 +1026,7 @@ class _HuntStack:
         self.rules: list[dict] = []
         self.sent: list[dict] = []
         self.queued: list[int] = []
+        self.statements: list[str] = []
 
     def _last_run(self, name: str) -> int | None:
         last_run = self.hunts[name]
@@ -1047,7 +1106,24 @@ class _HuntStack:
         return "".join(f"{uuid}\t{label}\n" for label, uuid in _HUNT_UUIDS.items())
 
     def count(self, sql: str) -> int:
-        return len(self.detected)
+        """Count the detections or the hunt's events, until a delete of that table lands."""
+        table = sql.split(" FROM ", 1)[1].split()[0]
+        if any(
+            statement.startswith(f"DELETE FROM {table} ")
+            for statement in self.statements
+        ):
+            return 0
+        if table == f"dfe.{post.HUNT_TARGET_TABLE}":
+            return len(self.detected)
+        return len(self.sent)
+
+    def execute(self, sql: str, *, timeout: int) -> tuple[bool, str]:
+        self.statements.append(sql)
+        return True, ""
+
+    def deleted_from(self) -> list[str]:
+        """The table each DELETE named, in order."""
+        return [sql.split()[2] for sql in self.statements if sql.startswith("DELETE")]
 
 
 def _hunt_stack(monkeypatch: pytest.MonkeyPatch, **kwargs) -> _HuntStack:
@@ -1064,6 +1140,7 @@ def _hunt_stack(monkeypatch: pytest.MonkeyPatch, **kwargs) -> _HuntStack:
     monkeypatch.setattr(post, "http_post", stack.ingest)
     monkeypatch.setattr(post, "ch_query", stack.query)
     monkeypatch.setattr(post, "ch_int", stack.count)
+    monkeypatch.setattr(post, "ch_execute", stack.execute)
     monkeypatch.setenv(post.ADMIN_PASSWORD_KEY, "a-password")
     return stack
 
@@ -1082,6 +1159,9 @@ def test_the_hunt_claim_holds_on_exactly_the_matching_event(
     assert _hunt_claim() == post.HELD
     assert len(stack.queued) == 1
     assert stack.hunts == {}
+    assert stack.deleted_from() == ["dfe.main", f"dfe.{post.HUNT_TARGET_TABLE}"]
+    assert "'m-hunt'" in stack.statements[0]
+    assert "hunt_name = 'm-hunt'" in stack.statements[1]
     assert "set by the queued run" in capsys.readouterr().err
 
 
@@ -1146,13 +1226,14 @@ def test_a_detected_near_miss_fails_the_hunt_claim(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """An over-broad rule: every failed login, root or not."""
-    _hunt_stack(monkeypatch, detected=["matching-000", "other-000"])
+    stack = _hunt_stack(monkeypatch, detected=["matching-000", "other-000"])
 
     assert _hunt_claim() == post.Claim(asserted=True, failed=1)
     assert (
         "events the rule must not match were detected: other-000"
         in capsys.readouterr().err
     )
+    assert stack.deleted_from() == ["dfe.main", f"dfe.{post.HUNT_TARGET_TABLE}"]
 
 
 def test_a_missed_matching_event_fails_the_hunt_claim(
@@ -1185,6 +1266,7 @@ def test_a_hunt_the_runner_never_takes_up_fails_the_claim(
     assert "the runner committed no window for 'm-hunt'" in capsys.readouterr().err
     assert stack.sent == []
     assert stack.hunts == {}
+    assert stack.statements == []
 
 
 def test_no_live_runner_fails_the_claim_before_anything_is_created(
@@ -1428,7 +1510,7 @@ def test_rows_still_there_at_the_deadline_are_reported(
 
     post._cleanup("dfe", "main", "post-1-abcd")
 
-    assert "3 synthetic row(s) tagged post-1-abcd remain" in capsys.readouterr().err
+    assert "3 synthetic row(s) tagged 'post-1-abcd' remain" in capsys.readouterr().err
 
 
 def test_no_marked_row_means_nothing_is_deleted(
@@ -1608,14 +1690,25 @@ class _RoutingEngine:
         *,
         create_status: int,
         sources: dict[str, float | None] | None = None,
+        strays: int = 0,
         tables: dict[str, float] | None = None,
     ) -> None:
         self.create_status = create_status
         self.sources = {"postroute": _ago(7200)} if sources is None else dict(sources)
+        self.strays = strays
         self.tables = dict(tables or {})
+        self.cleaned: list[tuple[str, list[str]]] = []
         self.created: list[str] = []
         self.deleted: list[str] = []
         self.statements: list[str] = []
+
+    def cleanup(self, database: str, table: str, marker: str) -> None:
+        """Record the table cleaned and the sources already deleted by then."""
+        self.cleaned.append((table, list(self.deleted)))
+
+    def marker_count(self, *, database: str, marker: str, table: str) -> int:
+        """The routing posts the loader wrote to the catch-all table."""
+        return self.strays if table == "main" else 0
 
     def get_json(self, url: str, token: str = "", timeout: int = 30):
         items = [
@@ -1662,13 +1755,17 @@ def _routing_engine(
     def app_config_dir(*, key: str) -> str:
         return "/etc/dfe/apps"
 
-    def landed(*, base: str, database: str, name: str, token: str) -> int:
+    def landed(
+        *, base: str, catch_all: str, database: str, marker: str, name: str, token: str
+    ) -> int:
         return 0
 
     def routing_services() -> list[str]:
         return list(post.ROUTING_SERVICES)
 
     engine = _RoutingEngine(create_status=create_status, **state)
+    monkeypatch.setattr(post, "_cleanup", engine.cleanup)
+    monkeypatch.setattr(post, "ch_marker_count", engine.marker_count)
     monkeypatch.setattr(post, "_api_get_json", engine.get_json)
     monkeypatch.setattr(post, "ch_query", engine.query)
     monkeypatch.setattr(post, "_profile_mk_value", app_config_dir)
@@ -1694,7 +1791,7 @@ def test_the_routing_claim_removes_only_the_source_it_created(
 ) -> None:
     engine = _routing_engine(monkeypatch, create_status=create_status)
 
-    claim = post._verify_routing_applied(database="dfe")
+    claim = post._verify_routing_applied(catch_all="main", database="dfe")
 
     assert claim.failed == failed
     assert "postroute" in engine.sources
@@ -1708,11 +1805,28 @@ def test_each_routing_run_makes_a_source_of_its_own(
 ) -> None:
     engine = _routing_engine(monkeypatch)
 
-    post._verify_routing_applied(database="dfe")
-    post._verify_routing_applied(database="dfe")
+    post._verify_routing_applied(catch_all="main", database="dfe")
+    post._verify_routing_applied(catch_all="main", database="dfe")
 
     assert len(set(engine.created)) == 2
     assert all(post.ROUTING_SOURCE_PATTERN.fullmatch(n) for n in engine.created)
+
+
+@pytest.mark.parametrize(
+    ("strays", "cleaned"),
+    [
+        pytest.param(0, False, id="none-in-the-catch-all"),
+        pytest.param(1, True, id="one-in-the-catch-all"),
+    ],
+)
+def test_routing_posts_in_the_catch_all_go_once_the_source_has(
+    monkeypatch: pytest.MonkeyPatch, strays: int, cleaned: bool
+) -> None:
+    engine = _routing_engine(monkeypatch, strays=strays)
+
+    post._verify_routing_applied(catch_all="main", database="dfe")
+
+    assert engine.cleaned == ([("main", engine.created)] if cleaned else [])
 
 
 @pytest.mark.parametrize(
@@ -1730,7 +1844,7 @@ def test_a_routing_run_sweeps_only_stale_sources_of_its_own_shape(
 ) -> None:
     engine = _routing_engine(monkeypatch, sources={source: written})
 
-    post._verify_routing_applied(database="dfe")
+    post._verify_routing_applied(catch_all="main", database="dfe")
 
     assert (source not in engine.sources) == swept
     assert (f"dfe.{source} SYNC" in " ".join(engine.statements)) == swept
@@ -1749,7 +1863,7 @@ def test_a_routing_run_drops_only_stale_tables_no_source_holds(
 ) -> None:
     engine = _routing_engine(monkeypatch, sources={}, tables={table: written})
 
-    post._verify_routing_applied(database="dfe")
+    post._verify_routing_applied(catch_all="main", database="dfe")
 
     assert (f"dfe.{table} SYNC" in " ".join(engine.statements)) == swept
 
