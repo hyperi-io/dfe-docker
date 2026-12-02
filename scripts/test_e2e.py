@@ -3693,15 +3693,12 @@ def send_detection_events(ctx, test, ingest_url, events, tenant):
 # - Asks for a run now, once the requested fire is past the last row's load
 #   time, so the queued window covers every event
 # ------------------------------------------------------------------------------
-def queue_detection_run(ctx, test, token, hunt, last_load_ms, trigger=None, by=None):
+def queue_detection_run(ctx, test, token, hunt, last_load_ms):
     time.sleep(_detection.queue_delay(last_load_ms=last_load_ms, now=time.time()))
-    if trigger is None:
-        status, body = engine_call(
-            method="POST", path=f"/hunts/{quote(hunt)}/run", token=token
-        )
-    else:
-        status, body = trigger()
-    by = by or f"POST /hunts/{hunt}/run"
+    status, body = engine_call(
+        method="POST", path=f"/hunts/{quote(hunt)}/run", token=token
+    )
+    by = f"POST /hunts/{hunt}/run"
     fire = _detection.queued_fire(status=status, body=body)
     if fire is None:
         mark_fail(
@@ -4240,19 +4237,8 @@ def run_search_detection(ctx, test, ingest_url, token):
                 ctx, f"[{test.name}] the landed rows' _timestamp_load could not be read"
             )
             return
-        try:
-            queued = queue_detection_run(
-                ctx,
-                test,
-                token,
-                hunt,
-                last_load_ms,
-                trigger=lambda: console.trigger_hunt(hunt),
-                by="the console's Trigger On-Demand",
-            )
-        except _search_rule.ConsoleError as error:
-            mark_fail(ctx, f"[{test.name}] {error}")
-            return
+        # The console has no on-demand trigger, so the run goes through the engine API.
+        queued = queue_detection_run(ctx, test, token, hunt, last_load_ms)
         if not (await_detection_coverage(ctx, test, token, hunt, last_load_ms, queued)):
             return
         print()
