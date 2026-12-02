@@ -86,7 +86,7 @@
 #
 # A `from_search` block inside `detection` replaces `where`: the rule comes from a
 # HyperDX search in the console, `search` in the search bar and `filter` picked in
-# the side panel, and the hunt is added and triggered from the console. It adds
+# the side panel, and the hunt is added from the console. It adds
 # HyperDX to the stack and needs Playwright and Chrome.
 #
 # A `sources` block makes each source through the dfe-engine API the way the console does, once the stack is healthy: a create, a deploy and an upload of each fixture its `files` lists by file set, from tests/e2e/ only. A source is created on the meta/syslog schema unless its `schema` names the settings its transform's output needs. The instance dfe-engine then declares for it, `dfe-transform-<engine>-<name>`, starts in the test's own compose project. The load waits until it is ready, on Kafka until its consumer group has joined as well. The profile has to run each named transform app per source. The receiver reads the config dfe-engine renders, which sends each source's `_source` label to its transform. A record whose label no source matches skips every transform, so `table` and each key of an outage's `sources` must name a source the test makes. On Kafka each source's `<name>_land` and `<name>_load` join `expected_topics` while its instance's consumer group joins the consumer checks. An outage `service` may name a source's instance. A program the table's source uploads sets `_tags.e2e_transform` to its engine's name on every record, which each row the test lands must carry. The sources are deleted after the test. Their tables keep the rows it wrote. Names are lowercase letters and digits, free of the `-` a ClickHouse identifier would need quoted.
@@ -142,8 +142,8 @@ tests:
       other: tests/e2e/data/detection-other.jsonl
 
   # The same detection made in the console: a search for failed logins, the side
-  # panel narrowed to root, Create Rule, then a hunt added and triggered from the
-  # console's form. Each filter alone lets a near miss through.
+  # panel narrowed to root, Create Rule, then a hunt added from the console's
+  # form. Each filter alone lets a near miss through.
   - name: search-rule-hunt
     profile: slim
     config_overrides:

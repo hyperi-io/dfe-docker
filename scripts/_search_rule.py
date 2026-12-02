@@ -15,7 +15,7 @@ so the unit tests and every other e2e test run without it.
 
 The steps are the ones a tester takes: sign in, open Observe search on a source,
 filter from the search bar and from the side panel, press Create Rule, read the
-rule page it opens, add a hunt over the rule and trigger it on demand.
+rule page it opens and add a hunt over the rule.
 """
 
 import functools

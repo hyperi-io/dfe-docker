@@ -63,7 +63,7 @@ make test-e2e E2E_TESTS=search-rule-hunt
 
 A `detection:` block carrying `from_search` makes its rule the way an analyst does, in a browser. It adds dfe-hyperdx to the stack, signs in to the console as the stack's admin and opens Observe search on `main`. The search bar gets the block's `search`, held to the run's marker and the side panel picks its `filter`. Then Create Rule and the rule page it opens.
 
-The stored rule has to scan `dfe.main` with no SQL errors and a WHERE that holds both filters. The hunt over it is added and triggered from the console's own form and the verdict is the rules-and-hunts one: every matching event detected once, no near miss. Each filter alone lets a near miss through, so a filter lost between the search and the rule fails it.
+The stored rule has to scan `dfe.main` with no SQL errors and a WHERE that holds both filters. The hunt over it is added from the console's own form, the run is queued through the engine API, and the verdict is the rules-and-hunts one: every matching event detected once, no near miss. Each filter alone lets a near miss through, so a filter lost between the search and the rule fails it.
 
 The side panel only offers values rows hold, so both event sets are sent once before the search. The hunt's first window can reach those rows, so their near misses are judged and their matches are not.
 

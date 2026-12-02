@@ -313,7 +313,8 @@ INSTANCE_READY_URL = "http://localhost:9090/readyz"
 # Search Rule Tests
 # - A detection test whose `detection:` block carries `from_search` makes its rule
 #   the way an analyst does: a dfe-hyperdx search in the console, a side-panel filter
-#   and Create Rule, then a hunt added and triggered from the console's own form.
+#   and Create Rule, then a hunt added from the console's own form and run
+#   through the engine API.
 #   docs/developing.md#search-to-rule-to-hunt----the-console-path
 # ------------------------------------------------------------------------------
 # resolve_profile.py's dfe-hyperdx footprint, and the engine settings it exports for it.
@@ -3923,7 +3924,7 @@ def run_detection(ctx, test, ingest_url):
 # ==============================================================================
 # Search Rule Tests
 # - The rule made from a dfe-hyperdx search in the console, the hunt added and
-#   triggered from the console's form, and the same exact-detections verdict
+#   added from the console's form, and the same exact-detections verdict
 # ==============================================================================
 
 
@@ -4155,7 +4156,7 @@ def open_console(ctx, test):
 # ------------------------------------------------------------------------------
 # Run Search Detection
 # - Seed, search, Create Rule, the stored rule, the hunt form, the first window,
-#   events, a run triggered from the console, the verdict and the cleanup
+#   events, a run queued through the engine API, the verdict and the cleanup
 # ------------------------------------------------------------------------------
 def run_search_detection(ctx, test, ingest_url, token):
     search = test.detection["from_search"]
