@@ -1181,6 +1181,8 @@ def _install(*, args: argparse.Namespace, manifest: dict) -> int:
             msg=f"WARNING this profile runs no {HYPERDX_SERVICE!r}, so the demo's "
             f"dashboards and saved searches are not created"
         )
+    for line in install_hunts(base=base, root=DEMO_DIR, token=token):
+        _print(msg=f"  {line}")
 
     vendors = [body["source"] for body in demo.vendors]
     # Lines no detector claims land in the intake's own table, while main is shown to prove none went there
