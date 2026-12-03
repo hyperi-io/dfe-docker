@@ -51,6 +51,7 @@ concurrency:
 # Least-privilege GITHUB_TOKEN default for every job.
 permissions:
   contents: read
+  id-token: write
 
 # The house Python floor. The runner's own python3 is older.
 env:
