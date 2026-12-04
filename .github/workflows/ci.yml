@@ -173,7 +173,7 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
 
-      # The demo clones dfe-transform-elastic, which is private, so git reads it through gh.
+      # The demo clones dfe-transform-elastic, which is private, so the demo container gets a read token through DFE_SRC_REMOTE.
       - name: Mint a read token for the demo's transform fetch
         id: demo-token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -183,13 +183,6 @@ jobs:
           owner: ${{ github.repository_owner }}
           repositories: dfe-transform-elastic
           permission-contents: read
-
-      - name: Let git read through the token
-        env:
-          DEMO_TOKEN: ${{ steps.demo-token.outputs.token }}
-        run: |
-          gh auth login --with-token <<< "${DEMO_TOKEN}"
-          gh auth setup-git
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -292,10 +285,12 @@ jobs:
 
       - name: Run the demo and take it out again
         timeout-minutes: 15
+        env:
+          DFE_SRC_REMOTE: https://x-access-token:${{ steps.demo-token.outputs.token }}@github.com/hyperi-io
         run: |
           export PATH="$DOCKER_ONLY"
           cd "$WORK/default"
-          docker run --rm -v "${PWD}:${PWD}" -w "${PWD}" -v /var/run/docker.sock:/var/run/docker.sock "$IMAGE" demo
+          docker run --rm -e DFE_SRC_REMOTE -v "${PWD}:${PWD}" -w "${PWD}" -v /var/run/docker.sock:/var/run/docker.sock "$IMAGE" demo
           docker run --rm -v "${PWD}:${PWD}" -w "${PWD}" -v /var/run/docker.sock:/var/run/docker.sock "$IMAGE" demo-stop
           docker compose config -q
 
@@ -361,24 +356,6 @@ jobs:
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
-
-      # The demo clones dfe-transform-elastic, which is private, so git reads it through gh.
-      - name: Mint a read token for the demo's transform fetch
-        id: demo-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ vars.GH_APP_CLIENT_ID }}
-          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: dfe-transform-elastic
-          permission-contents: read
-
-      - name: Let git read through the token
-        env:
-          DEMO_TOKEN: ${{ steps.demo-token.outputs.token }}
-        run: |
-          gh auth login --with-token <<< "${DEMO_TOKEN}"
-          gh auth setup-git
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -531,24 +508,6 @@ jobs:
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
-
-      # The demo clones dfe-transform-elastic, which is private, so git reads it through gh.
-      - name: Mint a read token for the demo's transform fetch
-        id: demo-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ vars.GH_APP_CLIENT_ID }}
-          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: dfe-transform-elastic
-          permission-contents: read
-
-      - name: Let git read through the token
-        env:
-          DEMO_TOKEN: ${{ steps.demo-token.outputs.token }}
-        run: |
-          gh auth login --with-token <<< "${DEMO_TOKEN}"
-          gh auth setup-git
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
