@@ -102,6 +102,8 @@ SOURCES_DIR = DEMO_DIR / "sources"
 TRANSFORM_APP = "dfe-transform-elastic"
 TRANSFORM_REPO = "dfe-transform-elastic"
 TRANSFORM_VERSION_KEY = "DFE_TRANSFORM_ELASTIC_VERSION"
+# A mirror, or a remote carrying credentials, to fetch the transform from
+SRC_REMOTE_KEY = "DFE_SRC_REMOTE"
 # The org and account the engine's first-run setup asks for
 DEMO_ORG = "demo"
 DEMO_ANALYST = "demo-analyst"
@@ -348,7 +350,11 @@ def _console_files(*, console: Path = CONSOLE_DIR, kind: str) -> list[dict]:
 
 def _console_url(*, path: str) -> str:
     """Where a browser on this host opens a dfe-hyperdx page."""
-    origin = os.environ.get("DFE_HYPERDX_APP_URL", "").strip() or "http://localhost"
+    origin = (
+        os.environ.get("DFE_HYPERDX_APP_URL", "").strip()
+        or os.environ.get("DFE_EXTERNAL_ORIGIN", "").strip()
+        or "http://localhost"
+    )
     port = os.environ.get("DFE_HYPERDX_APP_PORT", "").strip() or "8090"
     return f"{origin.rstrip('/')}:{port}{path}"
 
@@ -805,7 +811,7 @@ def _fetch_generator(*, generator: str, tag: str) -> Path:
         return checkout
     shutil.rmtree(ignore_errors=True, path=checkout)
     checkout.parent.mkdir(exist_ok=True, parents=True)
-    remote = (os.environ.get("DFE_SRC_REMOTE", "").strip()) or (SRC_REMOTE_DEFAULT)
+    remote = (os.environ.get(SRC_REMOTE_KEY, "").strip()) or (SRC_REMOTE_DEFAULT)
     url = f"{remote.rstrip('/')}/{TRANSFORM_REPO}.git"
     _print(msg=f"fetching {TRANSFORM_REPO} {tag!r} into {str(checkout)!r}")
     _run_git(

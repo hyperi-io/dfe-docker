@@ -18,7 +18,7 @@ Each is generated, never edited. The tree the dfe-docker image carries is copied
 - every bind mount of a file in the tree becomes a compose config with the file inline, `$` escaped, at the same target. The engine's env/ directory, which nothing outside a checkout reads, is dropped with the setting that names it. The collector's host /proc goes and it reads its own, which shows the host's CPUs.
 - no secret ships. Every environment value holding one the scratch install minted leaves the file and a secrets-init one-shot (scripts/secrets_init.py) mints it on the host at first start into the stack's own volume. Each service that read one gets a directory of that volume holding only its own, read-only and either a shell that sources its env file before it execs the image's own command or, for the collector, which has no shell, its config's file provider.
 - every published port binds to 127.0.0.1 and no profile, env_file or other interpolation is left, so `-f oci://` has nothing to ask.
-- the admin's issued password is minted like the rest and `docker compose -f oci://... run --rm secrets-init login` prints it. A person may choose the admin's name and password with DFE_ADMIN_NAME and DFE_ADMIN_PASSWORD in the shell that runs `up`. They are the one interpolation the file keeps, on secrets-init alone and nothing else in it reads the shell.
+- the admin's issued password is minted like the rest and `docker compose -f oci://... run --rm secrets-init login` prints it. A person may choose the admin's name and password with DFE_ADMIN_NAME and DFE_ADMIN_PASSWORD in the shell that runs `up`. They and DFE_SRC_REMOTE on demo-feed, a mirror or authenticated remote for its transform fetch, are the only interpolations the file keeps, and nothing else in it reads the shell.
 
 The stack file is project `dfe`. The demo file is that model with the intake's transform instance declared, its own project `dfe-demo` and containers prefixed `demo-`, plus the demo overlay: one-shots that seed its sources and console through scripts/demo_seed.py, the syslog stream `make demo` runs and the archive pruner. dfe-receiver, dfe-fetcher and the instance start once the sources exist. Each file tells the engine which per-source instances it runs (DFE_ENGINE_DEPLOYMENT_HOSTED_INSTANCES), none for the stack file, so a source needing any other is refused at save. secrets-init and the demo's helpers run the dfe-docker image --image names.
 
@@ -138,6 +138,9 @@ CHOSEN_LOGIN = {
     secrets_init.ADMIN_NAME_VAR: f"${{{secrets_init.ADMIN_NAME_VAR}:-}}",
     secrets_init.ADMIN_PASSWORD_VAR: f"${{{secrets_init.ADMIN_PASSWORD_VAR}:-}}",
 }
+# The demo feed's clone remote, unset by default
+DEMO_FEED_SERVICE = "demo-feed"
+CHOSEN_FEED_REMOTE = {demo.SRC_REMOTE_KEY: f"${{{demo.SRC_REMOTE_KEY}:-}}"}
 # A `$` compose would interpolate, where `$$` is the escape
 _DOLLAR = re.compile(r"\$(\$|\{|[A-Za-z_])")
 # A demo source's top-level fetcher mapping (demo.py _role)
@@ -520,6 +523,7 @@ def _replay_services(
             demo.TRANSFORM_VERSION_KEY: contract_image.rsplit("/", 1)[-1].partition(
                 ":"
             )[2],
+            demo.SRC_REMOTE_KEY: CHOSEN_FEED_REMOTE[demo.SRC_REMOTE_KEY],
         },
         "restart": "no",
         "user": ROOT_UID,
@@ -906,6 +910,8 @@ def findings(*, model: Mapping, text: str) -> dict[str, list[str]]:
     """What stops a file publishing or running from `-f oci://` with no questions and nothing off loopback, by kind."""
     secrets_service = (model["services"].get(SECRETS_SERVICE)) or ({})
     secrets_env = (secrets_service.get("environment")) or ({})
+    feed_service = (model["services"].get(DEMO_FEED_SERVICE)) or ({})
+    feed_env = (feed_service.get("environment")) or ({})
     found = {
         "bind mounts": [],
         "env_file": [],
@@ -914,6 +920,11 @@ def findings(*, model: Mapping, text: str) -> dict[str, list[str]]:
                 value
                 for key, value in secrets_env.items()
                 if value and value == CHOSEN_LOGIN.get(key)
+            ]
+            + [
+                value
+                for key, value in feed_env.items()
+                if value and value == CHOSEN_FEED_REMOTE.get(key)
             ],
             text=text,
         ),

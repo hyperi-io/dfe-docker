@@ -26,6 +26,8 @@ Three proxies, one per origin, because oauth2-proxy serves a single listener and
 
 They take those ports over and the UIs stop publishing their own, so nothing moves for anyone using them. All three share one cookie secret and cookies are not port-scoped, so a single sign-in covers the set. Register all three redirect URIs (`<origin>:<port>/oauth2/callback`) with the IdP and make sure it emits a groups claim or every sign-in is refused.
 
+Under [console TLS](configuration.md#console-tls), which is the default, each gate serves https on the port it publishes, from the console's `console.crt` and `console.key`, at TLS 1.3 and above. Their Secure cookie flag is on, and the redirect URIs to register start `https://`. `DFE_PROXY_TLS=false` returns them to plain http.
+
 The infra kill switch still wins: `DFE_INFRA_UIS_EXTERNAL=false` unpublishes the proxies as well as the UIs.
 
 ## Three limits

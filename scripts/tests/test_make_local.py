@@ -107,6 +107,8 @@ def _make(*, args: list[str], cwd: Path) -> subprocess.CompletedProcess:
         for key, value in os.environ.items()
         if not (key.startswith("DFE_")) and key not in dropped
     }
+    # About builds, not TLS, so the plain stack decides what runs and a TLS stack on the host's daemon decides nothing
+    environment["DFE_PROXY_TLS"] = "false"
     return subprocess.run(
         args=["make", "--no-print-directory", *args],
         capture_output=True,
