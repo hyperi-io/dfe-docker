@@ -370,6 +370,30 @@ class TestFindings:
         )
 
     @pytest.mark.parametrize(
+        ("service", "value", "hits"),
+        [
+            ("demo-feed", "${DFE_SRC_REMOTE:-}", 0),
+            ("dfe-engine", "${DFE_SRC_REMOTE:-}", 1),
+            ("demo-feed", "${DFE_SRC_REMOTE:-https://example.test}", 1),
+        ],
+    )
+    def test_only_the_demo_feed_may_read_its_clone_remote_from_the_shell(
+        self, service: str, value: str, hits: int
+    ) -> None:
+        model = {
+            "services": {
+                service: {
+                    "environment": {"DFE_SRC_REMOTE": value},
+                    "image": "x@sha256:" + "0" * 64,
+                }
+            }
+        }
+
+        found = publish_compose.findings(model=model, text=f"DFE_SRC_REMOTE: {value}\n")
+
+        assert len(found["interpolation"]) == hits
+
+    @pytest.mark.parametrize(
         ("where", "refused"),
         [
             ("secrets-init-env", False),
