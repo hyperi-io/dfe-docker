@@ -280,6 +280,9 @@ jobs:
         run: |
           export PATH="$DOCKER_ONLY"
           cd "$WORK/default"
+          # A pull first, so a dropped registry connection gets a second try in `up`.
+          # It ignores failures because the local $IMAGE is in no registry.
+          docker compose pull --quiet --ignore-pull-failures
           docker compose up -d --wait --wait-timeout 900
           curl -fsSL --retry 5 --retry-all-errors -o /dev/null -w 'console answered %{http_code} at %{url_effective}\n' http://localhost:3000/
 
@@ -400,6 +403,7 @@ jobs:
         env:
           DFE_SRC_REMOTE: https://x-access-token:${{ steps.demo-token.outputs.token }}@github.com/hyperi-io
         run: |
+          docker compose -f "$FILE" pull --quiet --ignore-pull-failures
           docker compose -f "$FILE" up -d --wait --wait-timeout 1200
           curl -fsSL --retry 5 --retry-all-errors -o /dev/null -w 'console answered %{http_code} at %{url_effective}\n' http://localhost:3000/
 
