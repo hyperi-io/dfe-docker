@@ -24,13 +24,14 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 # The sentences each guard is recognised by, quoted from the Makefile and scripts/proxy_tls.py.
-_AUTH = "cannot start with the auth profile"
 _BARE_CERT_DIR = "must be a path starting with"
 _CLOSED_CERT_DIR = "exists but this user cannot open it"
 _CRASHED = "precheck failed before it could check the console TLS setup"
 _HTTPS_INGEST = "publishes dfe-proxy's TLS ingest listener"
 _HTTP_HYPERDX = "DFE_HYPERDX_APP_URL must start with https://"
+_HTTP_OAUTH2 = "DFE_OAUTH2_PROXY_EXTERNAL_ORIGIN must start with https://"
 _HTTP_ORIGIN = "DFE_EXTERNAL_ORIGIN must start with https://"
+_MINT_NOTICE = "Trust ./certs/ca.crt once"
 _MISSING_CERT = "needs the certificate ./certs/console.crt"
 _MISSING_KEY = "needs the private key ./certs/console.key"
 _NOT_A_DIR = "is not a directory"
@@ -42,12 +43,12 @@ _SYMLINK = "is a symlink"
 _TYPO = "DFE_PROXY_TLS must be `true` or `false`"
 _UNREADABLE_KEY = "./certs/console.key exists but"
 _GUARDS = (
-    _AUTH,
     _BARE_CERT_DIR,
     _CLOSED_CERT_DIR,
     _CRASHED,
     _HTTPS_INGEST,
     _HTTP_HYPERDX,
+    _HTTP_OAUTH2,
     _HTTP_ORIGIN,
     _MISSING_CERT,
     _MISSING_KEY,
@@ -129,6 +130,10 @@ _PRINT_TLS_ENV = """
 .PHONY: print-tls-env
 print-tls-env:
 \t@echo "$$DFE_PROXY_IP $$DFE_NETWORK_IP_RANGE $$DFE_NETWORK_SUBNET $$DFE_PROXY_CERT_DIR"
+
+.PHONY: print-tls-answer
+print-tls-answer:
+\t@echo "tls=$$DFE_PROXY_TLS origin=$$DFE_EXTERNAL_ORIGIN bundle=$$DFE_PROXY_CA_BUNDLE"
 """
 
 
@@ -335,16 +340,33 @@ def test_a_cert_dir_that_is_no_directory_stops_the_start(
 
 
 @pytest.mark.parametrize("goal", ["ci", *_E2E_GOALS])
-@pytest.mark.parametrize("origin", ["", "http://dfe.example.test"])
-def test_an_origin_that_is_not_https_stops_the_start(
-    goal: str, makefile: Path, origin: str
+def test_an_http_origin_stops_the_start_and_names_the_plain_stack(
+    goal: str, makefile: Path
 ) -> None:
     result = _make(
-        cwd=makefile, goal=goal, **{**_TLS_ON, "DFE_EXTERNAL_ORIGIN": origin}
+        cwd=makefile,
+        goal=goal,
+        **{**_TLS_ON, "DFE_EXTERNAL_ORIGIN": "http://dfe.example.test"},
     )
 
     assert result.returncode != 0
     assert _HTTP_ORIGIN in result.stderr
+    assert "DFE_PROXY_TLS=false to serve plain http" in result.stderr
+
+
+@pytest.mark.parametrize("goal", _TLS_START_GOALS)
+@pytest.mark.parametrize("origin", ["", "  "])
+def test_an_unset_origin_takes_https_localhost_and_starts(
+    goal: str, makefile: Path, origin: str
+) -> None:
+    result = _make(
+        cwd=makefile,
+        goal=goal,
+        **{**_TLS_ON, "DFE_EXTERNAL_ORIGIN": origin},
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert not ([guard for guard in _GUARDS if guard in result.stderr])
 
 
 def test_a_schemeless_origin_under_tls_is_told_to_use_https(makefile: Path) -> None:
@@ -372,27 +394,35 @@ def test_a_hyperdx_url_must_be_https_when_set(
 
 
 @pytest.mark.parametrize("goal", _TLS_START_GOALS)
-def test_the_auth_profile_stops_the_start(goal: str, makefile: Path) -> None:
+def test_the_auth_profile_starts_under_tls(goal: str, makefile: Path) -> None:
     _resolve_auth(auth=True, cwd=makefile)
 
     result = _make(cwd=makefile, goal=goal, **_TLS_ON)
 
-    assert result.returncode != 0
-    assert _AUTH in result.stderr
+    assert result.returncode == 0, result.stderr
+    assert not ([guard for guard in _GUARDS if guard in result.stderr])
+    assert "cannot start with the auth profile" not in result.stderr
 
 
-def test_the_auth_refusal_reads_this_runs_resolution_not_the_last(
-    makefile: Path,
+@pytest.mark.parametrize(
+    ("url", "refused"),
+    [
+        ("http://edge.example.test", True),
+        ("https://edge.example.test", False),
+        ("", False),
+    ],
+)
+def test_an_oauth2_proxy_origin_must_be_https_when_set(
+    makefile: Path, refused: bool, url: str
 ) -> None:
-    (makefile / ".tmp").mkdir()
-    (makefile / ".tmp" / "profile.mk").write_text(
-        "export DFE_AUTH_RESOLVED := true\n", encoding="utf-8", newline="\n"
+    result = _make(
+        cwd=makefile,
+        goal="ci",
+        **{**_TLS_ON, "DFE_OAUTH2_PROXY_EXTERNAL_ORIGIN": url},
     )
 
-    result = _make(cwd=makefile, goal="ci", **_TLS_ON)
-
-    assert result.returncode == 0, result.stderr
-    assert _AUTH not in result.stderr
+    assert (_HTTP_OAUTH2 in result.stderr) == refused
+    assert (result.returncode != 0) == refused
 
 
 @pytest.mark.parametrize(
@@ -500,6 +530,7 @@ def test_the_e2e_suites_keep_their_own_files_with_the_dial_off(
         goal=goal,
         DFE_EXTERNAL_ORIGIN="http://dfe.example.test",
         DFE_INFRA_UIS_EXTERNAL="false",
+        DFE_PROXY_TLS="false",
     )
 
     assert result.returncode == 0, result.stderr
@@ -604,11 +635,137 @@ def test_with_the_dial_off_nothing_is_needed(makefile: Path) -> None:
     _resolve_auth(auth=True, cwd=makefile)
 
     result = _make(
-        cwd=makefile, goal="ci", DFE_EXTERNAL_ORIGIN="http://dfe.example.test"
+        cwd=makefile,
+        goal="ci",
+        DFE_EXTERNAL_ORIGIN="http://dfe.example.test",
+        DFE_PROXY_TLS="false",
     )
 
     assert result.returncode == 0, result.stderr
     assert not ([guard for guard in _GUARDS if guard in result.stderr])
+
+
+@pytest.mark.parametrize("goal", _TLS_START_GOALS)
+def test_a_start_with_no_dial_set_serves_tls(goal: str, makefile: Path) -> None:
+    result = _make(cwd=makefile, goal=goal)
+
+    assert result.returncode == 0, result.stderr
+    assert not ([guard for guard in _GUARDS if guard in result.stderr])
+
+
+def test_with_no_dial_set_make_chains_the_tls_overlay_and_exports_the_answer(
+    makefile: Path,
+) -> None:
+    chain = _make(cwd=makefile, goal="print-compose-file")
+    answer = _make(cwd=makefile, dry_run=False, goal="print-tls-answer")
+
+    assert "compose/tls.yml" in chain.stdout
+    assert answer.returncode == 0, answer.stderr
+    assert answer.stdout.strip() == "tls=true origin=https://localhost bundle="
+
+
+@pytest.mark.parametrize(
+    ("overrides", "want"),
+    [
+        ({"DFE_PROXY_TLS": "false"}, "tls=false origin= bundle="),
+        ({"DFE_PROXY_TLS": ""}, "tls= origin= bundle="),
+        (
+            {"DFE_EXTERNAL_ORIGIN": "https://dfe.example.test"},
+            "tls=true origin=https://dfe.example.test bundle=",
+        ),
+        (
+            {"DFE_PROXY_CA_BUNDLE": "/srv/ca-chain.pem"},
+            "tls=true origin=https://localhost bundle=/srv/ca-chain.pem",
+        ),
+    ],
+    ids=["opt-out", "empty", "named-origin", "operators-bundle"],
+)
+def test_make_exports_what_it_decided_and_adds_no_origin_off_the_dial(
+    makefile: Path, overrides: dict[str, str], want: str
+) -> None:
+    result = _make(cwd=makefile, dry_run=False, goal="print-tls-answer", **overrides)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == want
+
+
+def test_the_ca_make_minted_is_the_e2e_bundle_unless_the_operator_names_one(
+    makefile: Path,
+) -> None:
+    (makefile / "certs" / "ca.crt").write_text("ca\n", encoding="utf-8", newline="\n")
+
+    result = _make(cwd=makefile, dry_run=False, goal="print-tls-answer")
+
+    assert (
+        result.stdout.strip()
+        == "tls=true origin=https://localhost bundle=./certs/ca.crt"
+    )
+
+
+@pytest.mark.parametrize("goal", _TLS_START_GOALS)
+def test_a_start_with_no_pair_mints_one_for_the_origin_host(
+    goal: str, makefile: Path
+) -> None:
+    shutil.rmtree(makefile / "certs")
+
+    result = _make(cwd=makefile, goal=goal, **_TLS_ON)
+    san = subprocess.run(
+        ["openssl", "x509", "-noout", "-ext", "subjectAltName"]
+        + ["-in", str(makefile / "certs" / "console.crt")],
+        capture_output=True,
+        check=False,
+        encoding="utf-8",
+        errors="replace",
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert _MINT_NOTICE in result.stderr
+    assert sorted(path.name for path in (makefile / "certs").iterdir()) == [
+        "ca.crt",
+        "console.crt",
+        "console.key",
+    ]
+    assert proxy_tls.cert_problem(cert_dir=str(makefile / "certs")) == ""
+    assert "DNS:dfe.example.test" in san.stdout
+
+
+@pytest.mark.parametrize("goal", ["ci", "up"])
+def test_a_start_with_a_pair_replaces_nothing_and_says_nothing(
+    goal: str, makefile: Path
+) -> None:
+    before = {path.name: path.read_bytes() for path in (makefile / "certs").iterdir()}
+
+    result = _make(cwd=makefile, goal=goal, **_TLS_ON)
+
+    assert result.returncode == 0, result.stderr
+    assert _MINT_NOTICE not in result.stderr
+    assert {
+        path.name: path.read_bytes() for path in (makefile / "certs").iterdir()
+    } == before
+
+
+@pytest.mark.parametrize(
+    ("present", "said"),
+    [
+        ("ca.crt", "./certs already holds ca.crt"),
+        ("console.crt", _MISSING_KEY),
+        ("console.key", _MISSING_CERT),
+    ],
+)
+def test_a_start_never_completes_a_directory_that_holds_part_of_a_set(
+    makefile: Path, present: str, said: str
+) -> None:
+    shutil.rmtree(makefile / "certs")
+    (makefile / "certs").mkdir()
+    (makefile / "certs" / present).write_text("keep\n", encoding="utf-8", newline="\n")
+
+    result = _make(cwd=makefile, goal="ci", **_TLS_ON)
+
+    assert result.returncode != 0
+    assert said in result.stderr
+    assert [path.name for path in (makefile / "certs").iterdir()] == [present]
+    assert (makefile / "certs" / present).read_text(encoding="utf-8") == "keep\n"
 
 
 @pytest.mark.parametrize(("tls", "chained"), [("true", True), ("false", False)])

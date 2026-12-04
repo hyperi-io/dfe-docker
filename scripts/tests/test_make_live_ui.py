@@ -91,6 +91,8 @@ def _make(
         for key, value in os.environ.items()
         if not (key.startswith("DFE_")) and key not in dropped
     }
+    # About the dev stack's files, not TLS, so a TLS stack on the host's daemon decides nothing
+    environment["DFE_PROXY_TLS"] = "false"
     if home is not None:
         environment["HOME"] = str(home)
     return subprocess.run(

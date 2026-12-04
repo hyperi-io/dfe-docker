@@ -458,6 +458,14 @@ def _external_origin(*, values: typing.Mapping[str, str]) -> str:
     return "" if origin in LOOPBACK_ORIGINS else origin
 
 
+def proxy_tls_on(*, values: typing.Mapping[str, str]) -> bool:
+    """Return whether console TLS is on in values, which holds only on DFE_PROXY_TLS=true.
+
+    The Makefile exports the answer it acted on, so under make the key is always there. Without it nothing chained the TLS fragment, so the answer is off.
+    """
+    return values.get(PROXY_TLS_KEY, "").strip() == "true"
+
+
 def _published_url(
     *,
     default_port: str,
@@ -471,7 +479,7 @@ def _published_url(
     Under console TLS the scheme follows the port rather than the origin: https where dfe-proxy serves it (`proxied`) and http on the engine's own port. The host is then the origin's even at loopback, because that is the name the certificate carries.
     """
     port = (values.get(port_key, "").strip()) or (default_port)
-    if values.get(PROXY_TLS_KEY, "").strip() == "true":
+    if proxy_tls_on(values=values):
         named = (
             values.get(EXTERNAL_ORIGIN_KEY, "").strip().rstrip("/").partition("://")[2]
         )

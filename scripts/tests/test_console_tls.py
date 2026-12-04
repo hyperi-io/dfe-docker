@@ -191,6 +191,12 @@ def _refusal(*, environ: dict[str, str], url: str) -> str:
             {"DFE_PROXY_TLS": "true", "DFE_UI_URL": "https://console.example.test/"},
             "https://console.example.test",
         ),
+        ({"DFE_PROXY_TLS": "true"}, "https://localhost:3000"),
+        (
+            {"DFE_PROXY_TLS": "true", "DFE_EXTERNAL_ORIGIN": "https://localhost"},
+            "https://localhost:3000",
+        ),
+        ({"DFE_PROXY_TLS": ""}, "http://localhost:3000"),
     ],
 )
 def test_the_console_url_follows_the_dial(environ: dict[str, str], url: str) -> None:

@@ -42,9 +42,21 @@ _LISTENERS = [
         True,
     ),
 ]
-# Listeners sharing the console certificate's TLS settings
+# The listener whose TLS settings every other TLS listener of both configs repeats
 _CONSOLE_TLS_LISTENER = "ingress"
-_CONSOLE_TLS_SHARERS = ["hyperdx-embed", "receiver-ingest"]
+# Every listener that terminates TLS, by config
+_TLS_LISTENERS = [
+    ("envoy.tls.yaml", "ingress"),
+    ("envoy.tls.yaml", "hyperdx-embed"),
+    ("envoy.tls.yaml", "receiver-ingest"),
+    ("hyperdx.tls.yaml", "hyperdx-app"),
+    ("hyperdx.tls.yaml", "hyperdx-api"),
+]
+# What every TLS listener takes: TLS 1.3 only, so no suite list, and the hybrid post-quantum groups ahead of P-384
+_CONSOLE_TLS_PARAMS = {
+    "ecdh_curves": ["MLKEM1024", "X25519MLKEM768", "P-384"],
+    "tls_minimum_protocol_version": "TLSv1_3",
+}
 _LISTENER_ITEM = "    - "
 _LISTENER_NAME = re.compile(r"^    [ -] name: (\S+)$")
 # The key a filter chain's network filters sit under, with or without the list dash.
@@ -161,23 +173,30 @@ def test_every_listener_terminates_tls_once_and_only_in_the_tls_config(
             assert "transport_socket:" not in "\n".join(unencrypted[name])
 
 
-def _tls_socket(*, listener: str) -> dict:
-    """Return the downstream TLS settings one listener of envoy.tls.yaml serves, anchors resolved."""
-    loaded = yaml.safe_load((PROXY_DIR / "envoy.tls.yaml").read_text(encoding="utf-8"))
+def _tls_socket(*, listener: str, name: str = "envoy.tls.yaml") -> dict:
+    """Return the downstream TLS settings one listener of a TLS config serves, anchors resolved."""
+    loaded = yaml.safe_load((PROXY_DIR / name).read_text(encoding="utf-8"))
     named = {item["name"]: item for item in loaded["static_resources"]["listeners"]}
     return named[listener]["filter_chains"][0]["transport_socket"]
 
 
-@pytest.mark.parametrize("listener", _CONSOLE_TLS_SHARERS)
+@pytest.mark.parametrize(("name", "listener"), _TLS_LISTENERS)
 def test_a_listener_on_the_console_certificate_serves_the_console_tls_settings(
-    listener: str,
+    listener: str, name: str
 ) -> None:
     settings = _tls_socket(listener=_CONSOLE_TLS_LISTENER)
+
+    assert _tls_socket(listener=listener, name=name) == settings
+
+
+@pytest.mark.parametrize(("name", "listener"), _TLS_LISTENERS)
+def test_every_tls_listener_refuses_anything_below_tls_13(
+    listener: str, name: str
+) -> None:
+    settings = _tls_socket(listener=listener, name=name)
     params = settings["typed_config"]["common_tls_context"]["tls_params"]
 
-    assert _tls_socket(listener=listener) == settings
-    assert params["cipher_suites"]
-    assert params["ecdh_curves"][0] == "X25519MLKEM768"
+    assert params == _CONSOLE_TLS_PARAMS
 
 
 def test_each_tls_chain_repeats_the_plain_filters_after_it() -> None:

@@ -350,7 +350,11 @@ def _console_files(*, console: Path = CONSOLE_DIR, kind: str) -> list[dict]:
 
 def _console_url(*, path: str) -> str:
     """Where a browser on this host opens a dfe-hyperdx page."""
-    origin = os.environ.get("DFE_HYPERDX_APP_URL", "").strip() or "http://localhost"
+    origin = (
+        os.environ.get("DFE_HYPERDX_APP_URL", "").strip()
+        or os.environ.get("DFE_EXTERNAL_ORIGIN", "").strip()
+        or "http://localhost"
+    )
     port = os.environ.get("DFE_HYPERDX_APP_PORT", "").strip() or "8090"
     return f"{origin.rstrip('/')}:{port}{path}"
 

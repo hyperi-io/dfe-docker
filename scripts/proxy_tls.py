@@ -11,7 +11,7 @@
 
 `network SUBNET` prints dfe-proxy's reserved address and the range Docker allocates from. Under DFE_PROXY_TLS=true the engine believes X-Forwarded-Proto from dfe-proxy's address alone, so no other container may take that address: the proxy holds the subnet's last host and Docker allocates everything else, the gateway included, from the first half.
 
-`precheck` prints the first reason a start goal would fail and nothing when it would not. Make turns that line into its `$(error)`, so each reason names what to change.
+`precheck` prints the first reason a start goal would fail and nothing when it would not. Make turns that line into its `$(error)`, so each reason names what to change. With `--mint-host` it first mints the pair a directory holding neither file of it lacks, as `make certs` does.
 
 `mint` writes a private CA and the console certificate it signs, then deletes the CA's key, so trusting ca.crt trusts that one certificate and nothing it could sign later.
 
@@ -358,6 +358,33 @@ def mint(*, cert_dir: str, host: str) -> list[str]:
     return entries
 
 
+def mint_first(*, cert_dir: str, host: str) -> str:
+    """Mint the pair into cert_dir when it holds neither console.crt nor console.key, returning why that failed.
+
+    Returns the empty string when it minted, and also when it left the directory for `cert_problem` to judge. A directory that does not exist yet holds neither. A bare name, a file or a directory this user cannot open is left alone, so `cert_problem` names what is wrong with it.
+    """
+    if _cert_dir_form_problem(cert_dir=cert_dir):
+        return ""
+    directory = Path(cert_dir)
+    if directory.exists() and not (
+        directory.is_dir() and os.access(directory, os.X_OK)
+    ):
+        return ""
+    if any(os.path.lexists(directory / name) for name in (_CERT, _KEY)):
+        return ""
+    try:
+        entries = mint(cert_dir=cert_dir, host=host)
+    except MintError as error:
+        return str(error)
+    shown = cert_dir.rstrip("/")
+    names = ", ".join(entry.partition(":")[2] for entry in entries)
+    print(
+        f"Minted {shown}/{_CERT} and {shown}/{_KEY} for {names}, valid {_DAYS} days. Trust {shown}/{_CA} once in your browser or OS to open the console without a warning.",
+        file=sys.stderr,
+    )
+    return ""
+
+
 def network_problem(
     *,
     networks: list[dict],
@@ -441,6 +468,7 @@ def main() -> int:
     )
     precheck.add_argument("--cert-dir", default="")
     precheck.add_argument("--certs", action="store_true")
+    precheck.add_argument("--mint-host", default="")
     precheck.add_argument("--overlap", action="store_true")
     precheck.add_argument("--project", required=True)
     precheck.add_argument("--subnet", default="")
@@ -479,7 +507,11 @@ def main() -> int:
         print(address, allocation)
         return 0
 
-    problem = cert_problem(cert_dir=args.cert_dir) if args.certs else ""
+    problem = ""
+    if args.certs and args.mint_host:
+        problem = mint_first(cert_dir=args.cert_dir, host=args.mint_host)
+    if args.certs and not problem:
+        problem = cert_problem(cert_dir=args.cert_dir)
     if (not (problem)) and ((args.overlap) or (args.toggle)):
         problem = network_problem(
             networks=_docker_networks(),
