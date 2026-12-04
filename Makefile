@@ -100,6 +100,13 @@ ifneq (,$(filter-out $(BOOTSTRAP_GOALS),$(or $(MAKECMDGOALS),help)))
 endif
 
 # ---------------------------------------------------------------------------
+# Console TLS is on unless DFE_PROXY_TLS=false: docs/configuration.md, "Console TLS".
+# Exported, so every helper a recipe runs reads the answer make acted on and not a key .env may lack.
+# ---------------------------------------------------------------------------
+DFE_PROXY_TLS ?= true
+export DFE_PROXY_TLS
+
+# ---------------------------------------------------------------------------
 # Web UI exposure: docs/operating.md, "Web UIs: one scope dial, one kill switch".
 # Below the profile block, because DFE_AUTH_RESOLVED comes from .tmp/profile.mk.
 # ---------------------------------------------------------------------------
@@ -127,7 +134,7 @@ ifeq ($(strip $(DFE_BIND_SCOPE)),all)
     ifneq (,$(filter $(ORIGIN_GOALS),$(or $(MAKECMDGOALS),help)))
         ORIGIN_UNUSABLE := $(if $(strip $(DFE_EXTERNAL_ORIGIN)),$(filter $(strip $(DFE_EXTERNAL_ORIGIN)),$(LOOPBACK_ORIGINS)),unset)
         ifneq ($(ORIGIN_UNUSABLE),)
-            $(error DFE_BIND_SCOPE=all publishes the UIs beyond loopback, so DFE_EXTERNAL_ORIGIN must name the address browsers use -- it is $(if $(strip $(DFE_EXTERNAL_ORIGIN)),'$(strip $(DFE_EXTERNAL_ORIGIN))',unset). dfe-hyperdx's frame-ancestors policy and every next-auth redirect are built from it, so the console loads with its observability views blocked and sends logins back to the wrong host. Set DFE_EXTERNAL_ORIGIN=http://<the address browsers use> in .env or the environment, or leave DFE_BIND_SCOPE=localhost)
+            $(error DFE_BIND_SCOPE=all publishes the UIs beyond loopback, so DFE_EXTERNAL_ORIGIN must name the address browsers use -- it is $(if $(strip $(DFE_EXTERNAL_ORIGIN)),'$(strip $(DFE_EXTERNAL_ORIGIN))',unset). dfe-hyperdx's frame-ancestors policy and every next-auth redirect are built from it, so the console loads with its observability views blocked and sends logins back to the wrong host. Set DFE_EXTERNAL_ORIGIN=$(if $(filter true,$(strip $(DFE_PROXY_TLS))),https,http)://<the address browsers use> in .env or the environment, or leave DFE_BIND_SCOPE=localhost)
         endif
     endif
 endif
@@ -309,11 +316,10 @@ ifneq ($(strip $(LIVE_ENGINE)),)
 endif
 
 # ---------------------------------------------------------------------------
-# Console TLS (opt-in): docs/configuration.md, "Console TLS (opt-in)".
+# Console TLS: docs/configuration.md, "Console TLS".
 # scripts/proxy_tls.py does the subnet arithmetic make cannot.
 # ---------------------------------------------------------------------------
 # Exactly `true` or `false`, so a `True` or a `1` fails here rather than quietly serving plain http. Empty reads as false.
-DFE_PROXY_TLS ?= false
 ifneq ($(filter-out true false,$(strip $(DFE_PROXY_TLS)))$(word 2,$(DFE_PROXY_TLS)),)
     $(error DFE_PROXY_TLS must be `true` or `false`, got '$(strip $(DFE_PROXY_TLS))')
 endif
@@ -323,6 +329,13 @@ DFE_PROXY_CERT_DIR ?= ./certs
 # The directory goes into a quoted shell argument, so one holding a quote is refused before the shell sees it
 CERT_DIR_REFUSAL = $(if $(findstring ',$(DFE_PROXY_CERT_DIR)),$(error DFE_PROXY_CERT_DIR='$(DFE_PROXY_CERT_DIR)' holds a single quote, which ends the quoted shell argument it is passed in. Set DFE_PROXY_CERT_DIR to a path without one))
 ifeq ($(strip $(DFE_PROXY_TLS)),true)
+    # With no origin set the console is reached on this box, a name the certificate `make` mints holds. Set after the DFE_BIND_SCOPE=all guard, which still stops an unset origin
+    ifeq ($(strip $(DFE_EXTERNAL_ORIGIN)),)
+        export DFE_EXTERNAL_ORIGIN := https://localhost
+    endif
+    # The e2e suites verify the console's certificate against the CA `make certs` minted beside it. A CA-issued pair has no ca.crt, so those verify against the system trust store
+    DFE_PROXY_CA_BUNDLE ?= $(wildcard $(DFE_PROXY_CERT_DIR)/ca.crt)
+    export DFE_PROXY_CA_BUNDLE
     # Private space outside Docker's stock pools (172.17-31/16, 192.168/20) and the fleet's 172.16.0.0/12 pool.
     DFE_NETWORK_SUBNET ?= 10.207.0.0/24
     export DFE_NETWORK_SUBNET
@@ -337,11 +350,16 @@ endif
 PROXY_TLS_START := $(and $(filter true,$(strip $(DFE_PROXY_TLS))),$(filter $(ORIGIN_GOALS),$(or $(MAKECMDGOALS),help)))
 ifneq ($(PROXY_TLS_START),)
     ifeq ($(filter https://%,$(call origin_value,DFE_EXTERNAL_ORIGIN)),)
-        $(error DFE_PROXY_TLS=true serves the console over https only, so DFE_EXTERNAL_ORIGIN must start with https:// and it is $(if $(strip $(DFE_EXTERNAL_ORIGIN)),'$(strip $(DFE_EXTERNAL_ORIGIN))',unset). next-auth builds every redirect from it and the proxy no longer answers plain http. Set DFE_EXTERNAL_ORIGIN=https://<the hostname the certificate names>)
+        $(error DFE_PROXY_TLS=true serves the console over https only, so DFE_EXTERNAL_ORIGIN must start with https:// and it is $(if $(strip $(DFE_EXTERNAL_ORIGIN)),'$(strip $(DFE_EXTERNAL_ORIGIN))',unset). next-auth builds every redirect from it and the proxy no longer answers plain http. Set DFE_EXTERNAL_ORIGIN=https://<the hostname the certificate names>, or DFE_PROXY_TLS=false to serve plain http)
     endif
     ifneq ($(call origin_value,DFE_HYPERDX_APP_URL),)
         ifeq ($(filter https://%,$(call origin_value,DFE_HYPERDX_APP_URL)),)
-            $(error DFE_PROXY_TLS=true serves dfe-hyperdx over https, so DFE_HYPERDX_APP_URL must start with https:// or be unset. It is '$(strip $(DFE_HYPERDX_APP_URL))')
+            $(error DFE_PROXY_TLS=true serves dfe-hyperdx over https, so DFE_HYPERDX_APP_URL must start with https:// or be unset. It is '$(strip $(DFE_HYPERDX_APP_URL))'. Set DFE_PROXY_TLS=false to serve plain http)
+        endif
+    endif
+    ifneq ($(call origin_value,DFE_OAUTH2_PROXY_EXTERNAL_ORIGIN),)
+        ifeq ($(filter https://%,$(call origin_value,DFE_OAUTH2_PROXY_EXTERNAL_ORIGIN)),)
+            $(error DFE_PROXY_TLS=true serves the oauth2-proxy gates over https, so DFE_OAUTH2_PROXY_EXTERNAL_ORIGIN must start with https:// or be unset. It is '$(strip $(DFE_OAUTH2_PROXY_EXTERNAL_ORIGIN))'. Set DFE_PROXY_TLS=false to serve plain http)
         endif
     endif
 endif
@@ -365,7 +383,7 @@ PROXY_PROJECT := $(or $(strip $(COMPOSE_PROJECT_NAME)),$(notdir $(CURDIR)))
 # A helper that exits non-zero printed no problem because it checked nothing, so that exit becomes the problem and the start is refused.
 ifneq ($(PROXY_TLS_START)$(PROXY_NETWORK_REUSE),)
     $(CERT_DIR_REFUSAL)
-    PROXY_TLS_PROBLEM := $(shell python3 scripts/proxy_tls.py precheck $(if $(PROXY_TLS_START),--certs --overlap) $(if $(PROXY_NETWORK_REUSE),--toggle) --cert-dir '$(DFE_PROXY_CERT_DIR)' --project '$(PROXY_PROJECT)' --subnet '$(strip $(DFE_NETWORK_SUBNET))' --tls $(if $(filter true,$(strip $(DFE_PROXY_TLS))),true,false) || echo "scripts/proxy_tls.py precheck failed before it could check the console TLS setup, so the start is refused rather than assumed safe. Its error is printed above")
+    PROXY_TLS_PROBLEM := $(shell python3 scripts/proxy_tls.py precheck $(if $(PROXY_TLS_START),--certs --mint-host '$(or $(call origin_host,DFE_EXTERNAL_ORIGIN),localhost)' --overlap) $(if $(PROXY_NETWORK_REUSE),--toggle) --cert-dir '$(DFE_PROXY_CERT_DIR)' --project '$(PROXY_PROJECT)' --subnet '$(strip $(DFE_NETWORK_SUBNET))' --tls $(if $(filter true,$(strip $(DFE_PROXY_TLS))),true,false) || echo "scripts/proxy_tls.py precheck failed before it could check the console TLS setup, so the start is refused rather than assumed safe. Its error is printed above")
     ifneq ($(strip $(PROXY_TLS_PROBLEM)),)
         $(error $(PROXY_TLS_PROBLEM))
     endif
@@ -385,8 +403,6 @@ endif
 
 # The gated infra UIs go to the resolver, so the engine's admin links name only
 # what the host publishes. The per-source apps built locally go too, because the overlay never reaches an instance's `extends`: what LOCAL names, else every one the profile runs on `make dev`, else what the last dev build recorded on any goal but `make ci`.
-#
-# Console TLS refuses the auth profile here, after the resolver has written this run's answer: the oauth2-proxy ports serve no TLS, so an https origin gives them callbacks they cannot answer.
 ifneq ($(strip $(LOCAL)),)
     RESOLVE_LOCAL_ARGS = $(foreach app,$(LOCAL),--local $(app))
 else ifneq ($(filter dev dev-build,$(MAKECMDGOALS)),)
@@ -398,9 +414,6 @@ endif
 USAGE_GOALS := dev ci up infra apply apply-services print-compose-env
 .tmp/profile.mk: FORCE
 	@python3 scripts/resolve_profile.py $(if $(KAFBAT_GATED),--unpublished kafbat) $(RESOLVE_LOCAL_ARGS) $(if $(filter $(USAGE_GOALS),$(MAKECMDGOALS)),--usage)
-ifneq ($(PROXY_TLS_START),)
-	@if grep -qx 'export DFE_AUTH_RESOLVED := true' $@; then echo "DFE_PROXY_TLS=true cannot start with the auth profile: oauth2-proxy serves no TLS here, so the https callbacks it registers with the IdP never answer. Set DFE_AUTH_ENABLED=false (or drop auth from the profile) to keep TLS. Set DFE_PROXY_TLS=false to keep the auth profile" >&2; exit 1; fi
-endif
 
 .PHONY: FORCE
 FORCE:

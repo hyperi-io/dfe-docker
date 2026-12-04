@@ -450,6 +450,107 @@ def test_a_failed_mint_leaves_no_key_behind(
     assert list(system_temp.iterdir()) == []
 
 
+_FULL_SET = ["ca.crt", "console.crt", "console.key"]
+
+
+@pytest.mark.parametrize(
+    ("present", "said"),
+    [
+        ((), ""),
+        (("console.crt", "console.key"), ""),
+        (("console.crt",), ""),
+        (("console.key",), ""),
+        (("ca.crt",), "already holds ca.crt"),
+    ],
+)
+def test_a_start_mints_only_into_a_directory_holding_neither_half_of_a_pair(
+    present: tuple[str, ...], said: str, tmp_path: Path
+) -> None:
+    directory = tmp_path / "certs"
+    directory.mkdir()
+    for name in present:
+        (directory / name).write_text("keep\n", encoding="utf-8", newline="\n")
+
+    problem = proxy_tls.mint_first(cert_dir=str(directory), host=_HOST)
+
+    assert said in problem
+    assert bool(problem) == bool(said)
+    minted = sorted(path.name for path in directory.iterdir()) == _FULL_SET
+    assert minted == (not (present))
+    for name in present:
+        assert (directory / name).read_text(encoding="utf-8") == "keep\n"
+
+
+def test_a_start_mints_into_a_directory_that_does_not_exist_yet(tmp_path: Path) -> None:
+    directory = tmp_path / "certs"
+
+    assert proxy_tls.mint_first(cert_dir=str(directory), host=_HOST) == ""
+    assert sorted(path.name for path in directory.iterdir()) == _FULL_SET
+    assert proxy_tls.cert_problem(cert_dir=str(directory)) == ""
+
+
+def test_a_start_names_the_host_a_certificate_cannot_carry(tmp_path: Path) -> None:
+    directory = tmp_path / "certs"
+
+    problem = proxy_tls.mint_first(cert_dir=str(directory), host="a b")
+
+    assert "not a hostname or an IP address" in problem
+    assert not (directory.exists())
+
+
+def test_a_start_leaves_a_bare_name_for_the_precheck_to_name(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    assert proxy_tls.mint_first(cert_dir="certs", host=_HOST) == ""
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_start_leaves_a_file_for_the_precheck_to_name(tmp_path: Path) -> None:
+    target = tmp_path / "certs"
+    target.write_text("keep\n", encoding="utf-8", newline="\n")
+
+    assert proxy_tls.mint_first(cert_dir=str(target), host=_HOST) == ""
+    assert target.read_text(encoding="utf-8") == "keep\n"
+
+
+def test_the_precheck_mints_first_and_then_finds_nothing_wrong(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    directory = tmp_path / "certs"
+    monkeypatch.setattr(
+        "sys.argv",
+        ["proxy_tls.py", "precheck", "--certs", "--mint-host", _HOST]
+        + ["--cert-dir", str(directory), "--project", "dfe-docker", "--tls", "true"],
+    )
+
+    assert proxy_tls.main() == 0
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert f"Trust {directory}/ca.crt once" in captured.err
+    assert sorted(path.name for path in directory.iterdir()) == _FULL_SET
+
+
+def test_the_precheck_without_a_mint_host_still_names_the_missing_directory(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(
+        "sys.argv",
+        ["proxy_tls.py", "precheck", "--certs"]
+        + ["--cert-dir", str(tmp_path / "certs"), "--project", "dfe-docker"]
+        + ["--tls", "true"],
+    )
+
+    assert proxy_tls.main() == 0
+    assert "is not a directory" in capsys.readouterr().out
+    assert not ((tmp_path / "certs").exists())
+
+
 def test_a_bare_cert_dir_is_refused() -> None:
     with pytest.raises(proxy_tls.MintError, match="must be a path starting with"):
         proxy_tls.mint(cert_dir="certs", host=_HOST)

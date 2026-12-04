@@ -10,7 +10,7 @@ The whole DFE stack on one host with Docker Compose, from pinned release images 
 - Runs DFE on one box, an edge site, a partner deployment or a developer's test rig. Compose is a supported production target for small environments. Kubernetes stays the primary path, so where both would work, choose Kubernetes.
 - Pins every image by digest from a certified DFE stack release with `make stack`. With a pin unset the stack will not start rather than pull `latest`.
 - Starts from the registry images with `make up` or builds chosen components from source with `make dev`.
-- Runs Kafka or Redpanda as the broker, with opt-in overlays for TLS, storage and an oauth2-proxy `auth` profile.
+- Runs Kafka or Redpanda as the broker, with console TLS on by default, an opt-in storage overlay and an opt-in oauth2-proxy `auth` profile.
 - Checks that the running stack moves data from the ingest edge to a ClickHouse row with `make post`, which fails if an enabled run asserts nothing. `DFE_POST_ENABLED=false` skips it.
 - Loads seed sources, rules and hunts into a running engine with `make sources`, `make rules` and `make hunts`.
 
@@ -48,6 +48,8 @@ make down                        # stop everything, keep the data
 ```
 
 `make up` creates `.env`, mints the secrets, pins the newest published stable stack and prints the console URL and login. `PROFILE=` and `VERSION=` are written to `.env`, so later runs keep them.
+
+The console is at https://localhost:3000, over TLS 1.3 only, with a certificate `make up` mints into `certs/`. Trust `certs/ca.crt` once in your browser, as [console TLS](docs/configuration.md#console-tls) says, or set `DFE_PROXY_TLS=false` for plain http.
 
 ## Configuration
 

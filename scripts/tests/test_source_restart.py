@@ -83,6 +83,8 @@ def _dry_run_environment() -> dict[str, str]:
         if not key.startswith("DFE_") and key not in _DROPPED
     }
     environment["MAKEFLAGS"] = "n"
+    # About the restart command, not TLS, so a TLS stack on the host's daemon decides nothing
+    environment["DFE_PROXY_TLS"] = "false"
     return environment
 
 

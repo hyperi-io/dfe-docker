@@ -205,6 +205,8 @@ demo - PASS every vendor table gained rows and the archiver wrote files, ready t
 | http://localhost:8123 | ClickHouse HTTP |
 | http://localhost:8003 | dfe-engine API |
 
+`make up`, `make ci` and `make dev` serve the console over TLS, so its link there is https://localhost:3000, and `certs/ca.crt` is the certificate authority to trust once ([console TLS](configuration.md#console-tls)). The published compose files serve plain http.
+
 The console asks for a login and its Search views take the same one. Kafbat asks for none and ClickHouse takes the password `make init` generated. `make creds` prints the console login again.
 
 The ingest ports bind all interfaces so anything can push to them. Everything
@@ -218,7 +220,7 @@ It **is** the same image, from the same registry, that a Kubernetes deployment
 would run. There is no separate "demo build" - what you are evaluating is the
 real thing, packaged differently.
 
-It is **not** secured, though it is not open either. `make init` mints two logins - `admin` for the console and the engine API and `breakglass` for recovery - and generates ClickHouse's password with them. `make creds` prints the admin one on a terminal and names the `env/engine.env` key holding the other. `access-summary.md`, written beside `.env` and readable only by you, holds both. Kafbat answers anyone who can reach it. The `auth` profile adds an OIDC sign-in to Kafbat and the console's Search origins. Nothing here serves TLS until you turn [console TLS](configuration.md#console-tls-opt-in) on. That is fine on your machine and on a throwaway demo box. It is not fine on anything reachable by people you have not met.
+It is **not** secured, though it is not open either. `make init` mints two logins - `admin` for the console and the engine API and `breakglass` for recovery - and generates ClickHouse's password with them. `make creds` prints the admin one on a terminal and names the `env/engine.env` key holding the other. `access-summary.md`, written beside `.env` and readable only by you, holds both. Kafbat answers anyone who can reach it. The `auth` profile adds an OIDC sign-in to Kafbat and the console's Search origins. The published compose files serve no TLS. `make up` serves the console over [console TLS](configuration.md#console-tls) with a certificate it mints, which encrypts the link and does not limit who can reach it. Plain http is fine on your machine and on a throwaway demo box. It is not fine on anything reachable by people you have not met.
 
 If the proof of concept goes well and the box becomes something real - even
 something small - read [operating.md](operating.md) before it does. Small is

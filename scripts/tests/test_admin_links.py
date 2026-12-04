@@ -70,6 +70,7 @@ _RESOLUTION_KEYS = (
     "DFE_EXTERNAL_ORIGIN",
     "DFE_OAUTH2_PROXY_EXTERNAL_ORIGIN",
     "DFE_HYPERDX_APP_URL",
+    "DFE_PROXY_TLS",
     "KAFBAT_PORT",
     "DFE_HYPERDX_APP_PORT",
     "DFE_OIDC_ALLOWED_GROUPS",
@@ -234,6 +235,43 @@ def test_behind_the_auth_profile_the_link_takes_the_proxy_origin(
     assert links == [_kafbat(url=f"{_PROXY_ORIGIN}:8081")]
 
 
+@pytest.mark.parametrize(
+    ("tls", "auth", "origin", "url"),
+    [
+        ("false", False, _ORIGIN, f"{_ORIGIN}:8081"),
+        ("true", False, "https://dfe.example.test", f"{_ORIGIN}:8081"),
+        ("true", False, "", "http://localhost:8081"),
+        ("true", True, _PROXY_ORIGIN, f"{_PROXY_ORIGIN}:8081"),
+    ],
+    ids=["tls-off", "tls-open", "tls-open-default-origin", "tls-auth"],
+)
+def test_under_console_tls_only_the_gated_link_is_https(
+    auth: bool,
+    dotenv: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    origin: str,
+    tls: str,
+    tmp_path: Path,
+    url: str,
+) -> None:
+    """Kafbat itself serves plain http, so the link to it is https only where its oauth2-proxy serves it."""
+    environment = {"DFE_PROXY_TLS": tls}
+    if auth:
+        environment.update(_AUTH_SETTINGS)
+        environment["DFE_OAUTH2_PROXY_EXTERNAL_ORIGIN"] = origin
+    elif origin:
+        environment["DFE_EXTERNAL_ORIGIN"] = origin
+
+    links = _links(
+        monkeypatch=monkeypatch,
+        tmp_path=tmp_path,
+        profile="single",
+        **environment,
+    )
+
+    assert links == [_kafbat(url=url)]
+
+
 def test_a_moved_host_port_moves_the_link_and_not_the_probe(
     dotenv: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -382,6 +420,7 @@ def _through_make(*, cwd: Path, **settings: str) -> tuple[str, str]:
     }
     pins = _required_compose_vars(files=(cwd / "docker-compose.yml",))
     environment.update({name: _PLACEHOLDER for name in pins})
+    environment["DFE_PROXY_TLS"] = "false"
     environment.update(settings)
     result = subprocess.run(
         ["make", "--no-print-directory", "-f", "probe.mk", _PROBE_GOAL],
@@ -427,6 +466,19 @@ _KAFBAT_ON_ORIGIN = [_kafbat(url=f"{_ORIGIN}:8081")]
             [_kafbat(url=f"{_PROXY_ORIGIN}:8081")],
         ),
         ({**_SINGLE_ALL, **_AUTH_SETTINGS, "DFE_INFRA_UIS_EXTERNAL": "false"}, []),
+        (
+            {"DFE_PROFILE": "single", "DFE_PROXY_TLS": "true"},
+            [_kafbat(url="http://localhost:8081")],
+        ),
+        (
+            {
+                **_SINGLE_ALL,
+                **_AUTH_SETTINGS,
+                "DFE_EXTERNAL_ORIGIN": _PROXY_ORIGIN,
+                "DFE_PROXY_TLS": "true",
+            },
+            [_kafbat(url=f"{_PROXY_ORIGIN}:8081")],
+        ),
     ],
     ids=[
         "default-single",
@@ -436,6 +488,8 @@ _KAFBAT_ON_ORIGIN = [_kafbat(url=f"{_ORIGIN}:8081")]
         "single-hyperdx-unpublished",
         "single-auth",
         "single-auth-infra-killed",
+        "single-tls-open",
+        "single-tls-auth",
     ],
 )
 def test_the_engine_receives_the_list_make_resolves_intact(

@@ -72,9 +72,9 @@ table and the UI classes.
 
 The scheme and host a browser reaches this box on: scheme and host only, no port and no trailing slash. Compose appends the port itself (`DFE_UI_PORT` for the console), so `make` rejects a value with a port, a path, a query, no scheme or a character no host holds, such as `;`. The same holds for `DFE_HYPERDX_APP_URL` and `DFE_OAUTH2_PROXY_EXTERNAL_ORIGIN`. Four surfaces build absolute URLs from the origin and each is wrong when it says `localhost` and the browser did not: the DFE UI's post-logout redirect, the oauth2-proxy callbacks registered with the IdP, dfe-hyperdx's link-backs into the DFE UI and the `frame-ancestors` policy the proxy serves dfe-hyperdx under. The first three send the browser somewhere it cannot follow. The fourth blocks the console's embedded views outright.
 
-It defaults to `http://localhost` and nothing infers the browser's - so reaching the stack on a hostname without setting this is what sends every logout to `http://localhost:3000`. Set it on any deployment a browser reaches by anything other than `localhost`. `DFE_BIND_SCOPE=all` needs it and `make` stops the start goals until it is set.
+It defaults to `https://localhost`, or `http://localhost` with `DFE_PROXY_TLS=false`, and nothing infers the browser's - so reaching the stack on a hostname without setting this is what sends every logout to `https://localhost:3000`. Set it on any deployment a browser reaches by anything other than `localhost`. `DFE_BIND_SCOPE=all` needs it and `make` stops the start goals until it is set.
 
-With [console TLS](#console-tls-opt-in) on it must start with `https://`.
+[Console TLS](#console-tls) is on by default, so it must start with `https://` unless `DFE_PROXY_TLS=false`.
 
 The ancestors list keeps `http://localhost` and `http://127.0.0.1` at the UI port
 alongside it, so setting an origin never takes the console away from an operator
@@ -82,13 +82,15 @@ working on the box itself.
 
 | Variable                                         | Use                                                                                  | Default                                                             |
 |--------------------------------------------------|--------------------------------------------------------------------------------------|---------------------------------------------------------------------|
-| `DFE_EXTERNAL_ORIGIN`                            | Browser-facing scheme and host only, no port, for every absolute URL the stack builds | `http://localhost`                                                  |
+| `DFE_EXTERNAL_ORIGIN`                            | Browser-facing scheme and host only, no port, for every absolute URL the stack builds | `https://localhost`, `http://localhost` with `DFE_PROXY_TLS=false`  |
 
-### Console TLS (opt-in)
+### Console TLS
 
-`DFE_PROXY_TLS=true` serves the console (`DFE_UI_PORT`), the dfe-hyperdx embed (`DFE_HYPERDX_EMBED_PORT`) and both dfe-hyperdx origins (`DFE_HYPERDX_APP_PORT`, `DFE_HYPERDX_API_PORT`) over TLS 1.2 or 1.3 with one certificate. Key exchange prefers hybrid post-quantum X25519MLKEM768, then P-384. TLS 1.2 offers AEAD suites only, AES-256-GCM first. OIDC sign-in needs it on any hostname but `localhost`: outside a dev environment the engine marks its OIDC state and token cookies `Secure` and a browser drops a `Secure` cookie sent over plain http.
+TLS is on by default. `make up`, `make ci` and `make dev` serve the console (`DFE_UI_PORT`), the dfe-hyperdx embed (`DFE_HYPERDX_EMBED_PORT`) and both dfe-hyperdx origins (`DFE_HYPERDX_APP_PORT`, `DFE_HYPERDX_API_PORT`) over TLS 1.3 only with one certificate, so a TLS 1.2 client is refused. Key exchange prefers the hybrid post-quantum groups MLKEM1024 and X25519MLKEM768, then P-384. The console is at `https://localhost:3000` until `DFE_EXTERNAL_ORIGIN` names another host. OIDC sign-in needs it on any hostname but `localhost`: outside a dev environment the engine marks its OIDC state and token cookies `Secure` and a browser drops a `Secure` cookie sent over plain http.
 
-`make certs` mints the pair into `DFE_PROXY_CERT_DIR`: a P-384 `console.crt` and `0600` `console.key` for the host `DFE_EXTERNAL_ORIGIN` names plus `localhost` and `127.0.0.1`, along with the `ca.crt` that signed them. It deletes the CA's private key once it has signed, so trusting `ca.crt` in the browser or OS trusts that one certificate and nothing else. It never replaces an existing file. To renew or change the hostname, delete the three files, run it again and trust the new `ca.crt`. Both proxies run as the user who runs `make` under TLS, so run it as that user.
+`DFE_PROXY_TLS=false` keeps the stack on plain http, and `DFE_EXTERNAL_ORIGIN` then defaults to `http://localhost`.
+
+A start with no `console.crt` or `console.key` in `DFE_PROXY_CERT_DIR` mints the pair first, as `make certs` does. It is a P-384 `console.crt` and `0600` `console.key` for the host `DFE_EXTERNAL_ORIGIN` names plus `localhost` and `127.0.0.1`, along with the `ca.crt` that signed them. The CA's private key is deleted once it has signed, so trusting `ca.crt` in the browser or OS trusts that one certificate and nothing else. Nothing replaces an existing file. To renew or change the hostname, delete the three files, start again and trust the new `ca.crt`. Both proxies run as the user who runs `make`, so run it as that user.
 
 Each machine that opens the console in a browser trusts `ca.crt` once, as a certificate authority. Copy `ca.crt` there and nothing else: `console.key` stays on the stack's host. The hostname must resolve on that machine, through DNS or `/etc/hosts`.
 
@@ -102,9 +104,9 @@ A CA-issued certificate goes in the same two files instead, with the full chain 
 
 Set `DFE_EXTERNAL_ORIGIN=https://dfe.example.com`  and an `https://` origin in `DFE_HYPERDX_APP_URL` if you set it. Register the engine's callback with the IdP as `https://<hostname>:<DFE_UI_PORT>/api/v1/auth/oidc/<provider>/callback`, without the port when `DFE_UI_PORT` is 443.
 
-`make` will not start the stack until both files are real files the make user can read, `openssl` accepts them as a matching certificate and unencrypted key, both origins start with `https://`, `DFE_NETWORK_SUBNET` overlaps no other Docker network and the `auth` profile is off. oauth2-proxy serves no TLS here, so its callbacks could not answer an `https://` origin. Both Envoy proxies run as the make user, because the image's own uid 101 cannot read the `0600` key.
+`make` will not start the stack until both files are real files the make user can read, `openssl` accepts them as a matching certificate and unencrypted key, every origin you set (`DFE_EXTERNAL_ORIGIN`, `DFE_HYPERDX_APP_URL`, `DFE_OAUTH2_PROXY_EXTERNAL_ORIGIN`) starts with `https://` and `DFE_NETWORK_SUBNET` overlaps no other Docker network. Both Envoy proxies and the oauth2-proxy gates run as the make user, because the images' own users cannot read the `0600` key.
 
-dfe-proxy's two ports serve TLS only. The dfe-hyperdx ports answer TLS and plain HTTP on the same port, because the engine's admin-link probe, `make post` and the oauth2-proxy upstreams dial them over http on the compose network.
+dfe-proxy's two ports serve TLS only. The dfe-hyperdx ports answer TLS and plain HTTP on the same port, because the engine's admin-link probe and `make post` dial them over http on the compose network. The `auth` profile works under TLS: each oauth2-proxy gate serves https on the port it already publishes (`8081`, `8090` and `8000`), from the same pair, at TLS 1.3 and above, and its Secure cookie flag is on. Without the `auth` profile Kafbat serves plain http on `8081`, and the console's admin link to it says so.
 
 The engine builds the callback URL from `X-Forwarded-Proto`, which it believes from dfe-proxy alone. TLS therefore pins the compose network to `DFE_NETWORK_SUBNET`, gives dfe-proxy its last host address and allocates every other container from the first half, so no other container and not the bridge gateway can hold the address the engine trusts. The default `10.207.0.0/24` sits outside Docker's stock address pools and the fleet's `172.16.0.0/12` pool. Move it when a second stack on the same host runs TLS. Move it when `make` reports an overlap or the range clashes with a LAN or VPN route. It must be a private (RFC 1918) network from `/16` to `/24`.
 
@@ -112,14 +114,16 @@ Turning `DFE_PROXY_TLS` on or off on a running stack needs `make down` first, be
 
 `make test-e2e` and `make test-resilience` run under the dial, with the same prechecks as a start. Each test's stack chains the fragments `make ci` does, so the exposure opt-outs and container logs apply to it as well. The suite probes the console at `https://<DFE_EXTERNAL_ORIGIN host>:<DFE_UI_PORT>` and verifies its certificate by chain and by name, never with verification off.
 
-A certificate from a public CA verifies against the system trust store. For a private CA, set `DFE_PROXY_CA_BUNDLE` to a PEM file holding the CA chain that signed `console.crt`, which after `make certs` is its `ca.crt`. Chrome takes no CA bundle, so the browser steps are pinned to the public key of the certificate that check has just verified.
+A certificate from a public CA verifies against the system trust store. For a private CA, `DFE_PROXY_CA_BUNDLE` names a PEM file holding the CA chain that signed `console.crt`. It defaults to `ca.crt` in `DFE_PROXY_CERT_DIR` when that file exists, which a pair `make` minted always has. Chrome takes no CA bundle, so the browser steps are pinned to the public key of the certificate that check has just verified.
+
+To check by hand, give a tool the same file: `curl --cacert certs/ca.crt https://localhost:3000/login` returns the login page, `openssl s_client -connect localhost:3000 -tls1_2` is refused and `-tls1_3 -groups X25519MLKEM768` negotiates the hybrid group on OpenSSL 3.5 or later.
 
 | Variable                                         | Use                                                                                  | Default                                                             |
 |--------------------------------------------------|--------------------------------------------------------------------------------------|---------------------------------------------------------------------|
-| `DFE_PROXY_TLS`                                  | Serve the console and dfe-hyperdx over TLS (`true`\|`false`)                              | `false`                                                             |
+| `DFE_PROXY_TLS`                                  | Serve the console and dfe-hyperdx over TLS 1.3 (`true`\|`false`)                          | `true`                                                              |
 | `DFE_PROXY_CERT_DIR`                             | Directory holding `console.crt` and `console.key`, a path starting `/`, `./` or `../` | `./certs`                                                           |
 | `DFE_NETWORK_SUBNET`                             | Compose network under TLS, private and `/16` to `/24`, dfe-proxy takes its last host  | `10.207.0.0/24`                                                     |
-| `DFE_PROXY_CA_BUNDLE`                            | PEM CA chain the e2e suites verify the console certificate against                   | unset: the system trust store                                       |
+| `DFE_PROXY_CA_BUNDLE`                            | PEM CA chain the e2e suites verify the console certificate against                   | `ca.crt` in `DFE_PROXY_CERT_DIR` when it exists, else the system trust store |
 
 ### Resource limits
 
@@ -454,7 +458,7 @@ Arms an oauth2-proxy per infra-UI origin, see [auth-profile.md](auth-profile.md)
 | `DFE_OIDC_EMAIL_DOMAINS`                         | Extra email-domain restriction on top of the group check                             | `*`                                                                 |
 | `DFE_OAUTH2_PROXY_COOKIE_SECRET`                 | Session cookie key, shared by all three proxies. `make init` generates 32 characters, which oauth2-proxy decodes to a 24-byte key | generated                                                           |
 | `DFE_OAUTH2_PROXY_COOKIE_DOMAIN`                 | Cookie domain. Blank is a host-only cookie, which shares one session across the box  | blank                                                               |
-| `DFE_OAUTH2_PROXY_COOKIE_SECURE`                 | Set the Secure cookie flag. `true` on plain HTTP loops the sign-in and the oauth2-proxies stay plain HTTP under console TLS, so set it only behind TLS of your own | `false`                              |
+| `DFE_OAUTH2_PROXY_COOKIE_SECURE`                 | Set the Secure cookie flag. `true` on plain HTTP loops the sign-in, so set it only where the gates serve https, which console TLS does | `true` under console TLS, else `false` |
 | `DFE_OAUTH2_PROXY_EXTERNAL_ORIGIN`               | Scheme and host only, no port, the OAuth redirect URLs are built from. Overrides `DFE_EXTERNAL_ORIGIN` | follows `DFE_EXTERNAL_ORIGIN`                                       |
 | `DFE_OAUTH2_PROXY_VERSION`                       | Override the oauth2-proxy image pin. Not SSoT-derived, so keep the `tag@sha256` form | pinned in `docker-compose.yml`                                      |
 
