@@ -723,6 +723,10 @@ class TestDemoOverlay:
         assert services["demo-feed"]["environment"][demo.TRANSFORM_VERSION_KEY] == (
             "v1.1.31@sha256:" + "a" * 64
         )
+        # Unset on the host, the feed fetches from github.com as before
+        assert services["demo-feed"]["environment"][demo.SRC_REMOTE_KEY] == (
+            "${DFE_SRC_REMOTE:-}"
+        )
         stream = services["demo-stream"]["entrypoint"]
         assert stream[:3] == ["python3", "-I", "/demo/scripts/replay_syslog.py"]
         assert stream[stream.index("--target") + 1] == "tcp://dfe-receiver:514"

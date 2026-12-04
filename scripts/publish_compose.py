@@ -520,6 +520,7 @@ def _replay_services(
             demo.TRANSFORM_VERSION_KEY: contract_image.rsplit("/", 1)[-1].partition(
                 ":"
             )[2],
+            demo.SRC_REMOTE_KEY: f"${{{demo.SRC_REMOTE_KEY}:-}}",
         },
         "restart": "no",
         "user": ROOT_UID,
