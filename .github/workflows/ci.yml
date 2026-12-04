@@ -280,8 +280,8 @@ jobs:
         run: |
           export PATH="$DOCKER_ONLY"
           cd "$WORK/default"
-          # A pull first, so a dropped registry connection gets a second try in `up`.
-          # It ignores failures because the local $IMAGE is in no registry.
+          # A pull first, so a dropped registry connection gets a second try in
+          # `up`. Failures are ignored so the step reaches that retry.
           docker compose pull --quiet --ignore-pull-failures
           docker compose up -d --wait --wait-timeout 900
           curl -fsSL --retry 5 --retry-all-errors -o /dev/null -w 'console answered %{http_code} at %{url_effective}\n' http://localhost:3000/
