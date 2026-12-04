@@ -370,6 +370,30 @@ class TestFindings:
         )
 
     @pytest.mark.parametrize(
+        ("service", "value", "hits"),
+        [
+            ("demo-feed", "${DFE_SRC_REMOTE:-}", 0),
+            ("dfe-engine", "${DFE_SRC_REMOTE:-}", 1),
+            ("demo-feed", "${DFE_SRC_REMOTE:-https://example.test}", 1),
+        ],
+    )
+    def test_only_the_demo_feed_may_read_its_clone_remote_from_the_shell(
+        self, service: str, value: str, hits: int
+    ) -> None:
+        model = {
+            "services": {
+                service: {
+                    "environment": {"DFE_SRC_REMOTE": value},
+                    "image": "x@sha256:" + "0" * 64,
+                }
+            }
+        }
+
+        found = publish_compose.findings(model=model, text=f"DFE_SRC_REMOTE: {value}\n")
+
+        assert len(found["interpolation"]) == hits
+
+    @pytest.mark.parametrize(
         ("where", "refused"),
         [
             ("secrets-init-env", False),
@@ -722,6 +746,10 @@ class TestDemoOverlay:
         }
         assert services["demo-feed"]["environment"][demo.TRANSFORM_VERSION_KEY] == (
             "v1.1.31@sha256:" + "a" * 64
+        )
+        # Unset on the host, the feed fetches from github.com as before
+        assert services["demo-feed"]["environment"][demo.SRC_REMOTE_KEY] == (
+            "${DFE_SRC_REMOTE:-}"
         )
         stream = services["demo-stream"]["entrypoint"]
         assert stream[:3] == ["python3", "-I", "/demo/scripts/replay_syslog.py"]

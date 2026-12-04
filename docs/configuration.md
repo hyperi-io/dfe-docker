@@ -167,7 +167,7 @@ Compose maps them onto scalo's `version_check.enabled` and `version_check.send_i
 | Variable                                         | Use                                                                                  | Default                                                             |
 |--------------------------------------------------|--------------------------------------------------------------------------------------|---------------------------------------------------------------------|
 | `DFE_SRC_ROOT`                                   | Directory holding your local `dfe-*` checkouts. Set, the build (and `LIVE_UI=1`'s `next dev`) uses those instead of the git cache | unset (git cache)                                 |
-| `DFE_SRC_REMOTE`                                 | Git base URL the managed cache clones component repos from                           | `https://github.com/hyperi-io`                                      |
+| `DFE_SRC_REMOTE`                                 | Git base URL the managed cache and the demo feed clone component repos from. The published demo file passes it to demo-feed, so credentials in it show in `docker compose config` | `https://github.com/hyperi-io`                                      |
 | `DFE_SRC_REF`                                    | Branch, tag or commit the managed cache builds                                       | `main`                                                              |
 | `DFE_SRC_CACHE`                                  | Location of the managed source cache                                                 | `~/.cache/dfe-docker/src`                                           |
 
