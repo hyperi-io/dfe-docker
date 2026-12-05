@@ -810,7 +810,7 @@ DEMO_CONTAINER := $(PROXY_PROJECT)-demo-syslog-stream
 # Keeps the archive to its retention and size cap while the demo runs, one per compose project
 DEMO_PRUNER := $(PROXY_PROJECT)-demo-archive-prune
 # The generator is standard-library Python and dfe-transform-elastic's image has none, so it runs here, pinned like the hadolint image above
-DEMO_PYTHON_IMAGE := python:3.14-slim-trixie@sha256:cd89c30eda26ee911a4611b18680086e0ea42e6f5f8cbe653d07fa7958c9cec8
+DEMO_PYTHON_IMAGE := python:3.15-slim-trixie@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e
 
 # On a clone with no stack this is the whole path: make up, then the stream. A running stack is left as it is and a profile with no dfe-transform-elastic is refused before anything starts. The stream runs under a bare python3: demo.py reads its Sources through the engine's PyYAML and drives docker, make and git
 .PHONY: demo
