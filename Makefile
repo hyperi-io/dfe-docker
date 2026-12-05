@@ -610,7 +610,7 @@ check-python: ## Lint the helper scripts (config in ruff.toml)
 # Pinned like RUFF, and CI sets PYTEST=pytest.
 PYTEST_VERSION := 9.2.0
 # The seed tests parse resources/seed with the PyYAML scripts/seed.py pins. scripts/tests/test_script_locks.py holds the two pins equal
-PYYAML_VERSION := 6.0.3
+PYYAML_VERSION := 6.0.4
 PYTEST ?= uvx --with pyyaml==$(PYYAML_VERSION) pytest@$(PYTEST_VERSION)
 
 .PHONY: print-pytest-version
