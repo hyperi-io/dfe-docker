@@ -71,12 +71,27 @@ def test_the_image_installs_the_seed_scripts_pyyaml_by_its_locked_hashes() -> No
     )
     lock = tomllib.loads((SCRIPTS_DIR / "seed.py.lock").read_text(encoding="utf-8"))
     package = next(entry for entry in lock["package"] if entry["name"] == "pyyaml")
-    locked = {wheel["hash"].removeprefix("sha256:") for wheel in package["wheels"]}
+    locked = {
+        wheel["hash"].removeprefix("sha256:"): wheel["url"].rsplit("/", 1)[-1]
+        for wheel in package["wheels"]
+    }
     pinned = re.findall(r"--hash=sha256:([0-9a-f]{64})", requirements)
 
     assert f"pyyaml=={package['version']}" in requirements
     assert pinned
-    assert set(pinned) <= locked
+    assert set(pinned) <= set(locked)
+
+    # pip runs with --only-binary, so a wheel for another Python fails the image build.
+    dockerfile = (REPO_ROOT / "docker" / "dfe-docker.Dockerfile").read_text(
+        encoding="utf-8"
+    )
+    base = re.search(r"(?m)^ARG BASE_IMAGE=python:(\d+)\.(\d+)", dockerfile)
+    assert base, "docker/dfe-docker.Dockerfile has no python BASE_IMAGE"
+    abi = f"-cp{base.group(1)}{base.group(2)}-"
+    wheels = sorted(locked[digest] for digest in pinned)
+    assert all(abi in wheel and "manylinux" in wheel for wheel in wheels), wheels
+    assert any("x86_64" in wheel for wheel in wheels), wheels
+    assert any("aarch64" in wheel for wheel in wheels), wheels
 
 
 @pytest.mark.parametrize("script", SCRIPTS, ids=lambda path: path.name)
