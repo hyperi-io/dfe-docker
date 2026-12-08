@@ -424,6 +424,52 @@ def test_both_summaries_hand_over_https_console_and_http_engine_under_console_tl
     assert "- Engine API: http://dfe.example.test:8003" in written
 
 
+@pytest.mark.parametrize(
+    ("in_dotenv", "exported", "console"),
+    [
+        (
+            "",
+            {"DFE_PROXY_TLS": "true", "DFE_EXTERNAL_ORIGIN": "https://localhost"},
+            "https://localhost:3000",
+        ),
+        ("", {"DFE_PROXY_TLS": "true"}, "https://127.0.0.1:3000"),
+        ("", {"DFE_PROXY_TLS": "false"}, "http://127.0.0.1:3000"),
+        ("", {}, "http://127.0.0.1:3000"),
+        (
+            "DFE_PROXY_TLS=true\nDFE_EXTERNAL_ORIGIN=https://dfe.example.test\n",
+            {},
+            "https://dfe.example.test:3000",
+        ),
+        ("DFE_PROXY_TLS=true\n", {"DFE_PROXY_TLS": "false"}, "http://127.0.0.1:3000"),
+    ],
+    ids=[
+        "default-origin",
+        "default-dial-no-origin",
+        "opt-out",
+        "no-make",
+        "dotenv-only",
+        "environment-beats-dotenv",
+    ],
+)
+def test_the_summary_follows_the_dial_and_origin_make_exports(
+    dotenv: Path,
+    exported: dict[str, str],
+    in_dotenv: str,
+    console: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stack that took the defaults has neither key in .env, and make exports what it decided."""
+    for key in ("DFE_PROXY_TLS", "DFE_EXTERNAL_ORIGIN"):
+        monkeypatch.delenv(key, raising=False)
+    for key, value in exported.items():
+        monkeypatch.setenv(key, value)
+    dotenv.write_text(in_dotenv, encoding="utf-8", newline="\n")
+
+    printed = "\n".join(creds.summary_lines(values=creds.access_values()))
+
+    assert f"console      {console}" in printed
+
+
 def test_the_summary_hands_over_the_external_origin(dotenv: Path) -> None:
     _deploy(
         dotenv=dotenv,

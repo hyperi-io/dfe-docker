@@ -74,7 +74,7 @@ Beyond resolution, these semantic assertions ride along.
   the collector's ack. See `_log_driver_failures`.
 - The release-check dial must reach every app under that app's own prefix, and
   resolve to `true` when .env sets nothing. See `_version_check_failures`.
-- Console TLS must change nothing until it is dialled on. Once on, it must move both proxies onto their TLS configs and the certificate and pin the network so the engine trusts dfe-proxy's address alone. See `_proxy_tls_mismatches`.
+- Console TLS must change nothing while it is dialled off. On, it must move both proxies and the three oauth2-proxy gates onto the certificate, the proxies onto their TLS configs and the gates onto https, publish the same ports as off, and pin the network so the engine trusts dfe-proxy's address alone. See `_proxy_tls_mismatches`.
 - Every path a pinned image declares as a VOLUME must be mounted from a named volume or a bind, and wherever the daemon holds the image, `_IMAGE_VOLUMES` must list exactly the paths it declares. See `_image_volume_drift`.
 - No committed service may carry a name a generated per-source instance can take.
   See `_instance_name_collisions`.
@@ -259,14 +259,12 @@ _FRAGMENT_DIALS = {
     "DFE_RECEIVER_SYSLOG_UDP_PORT": "1514",
     "DFE_FETCHER_INPUT_DIR": "/srv/compose-check-input",
 }
-# Console TLS refuses to start beside the auth profile, so `make dev` runs once per side, each held to the chain its own dials produce. The TLS run also needs what that refusal and the TLS precheck look for: an https origin and a certificate pair openssl accepts.
+# `make dev` runs once per console TLS side, each held to the chain its own dials produce, because the TLS fragment and the plain-only receiver port key never chain together. The TLS run also needs what the TLS precheck looks for: an https origin and a certificate pair openssl accepts.
 _DEV_PATH_CERT_DIR = REPO_ROOT / ".tmp" / "compose-check-certs"
 _DEV_PATH_BIN_DIR = REPO_ROOT / ".tmp" / "compose-check-bin"
 _DEV_PATH_RUNS = {
-    "auth": {"DFE_PROXY_TLS": "false", "DFE_RECEIVER_HTTPS_PORT": ""},
-    "console TLS": {
-        "DFE_AUTH_ENABLED": "false",
-        "DFE_AUTH_RESOLVED": "false",
+    "console TLS off": {"DFE_PROXY_TLS": "false", "DFE_RECEIVER_HTTPS_PORT": ""},
+    "console TLS on": {
         "DFE_EXTERNAL_ORIGIN": "https://compose-check.invalid",
         "DFE_HYPERDX_APP_URL": "",
         "DFE_PROXY_CERT_DIR": f"./{_DEV_PATH_CERT_DIR.relative_to(REPO_ROOT)}",
@@ -445,6 +443,29 @@ _TLS_PROXY_CONFIGS = {
 _TLS_FORWARDING_PROXY = "dfe-proxy"
 _ENVOY_CONFIG_TARGET = "/etc/envoy/envoy.yaml"
 _ENVOY_CERT_TARGET = "/etc/envoy/certs"
+# The oauth2-proxy gates the fragment gives an https listener on the console's pair, with what each reads on either side of the dial. None is a key the plain side leaves unset.
+_OAUTH2_TLS_PROXIES = (
+    "oauth2-proxy-hyperdx",
+    "oauth2-proxy-hyperdx-api",
+    "oauth2-proxy-kafbat",
+)
+_OAUTH2_CERT_TARGET = "/etc/oauth2-proxy/certs"
+_OAUTH2_PLAIN_ENV = {
+    "OAUTH2_PROXY_COOKIE_SECURE": "false",
+    "OAUTH2_PROXY_HTTP_ADDRESS": "0.0.0.0:4180",
+    "OAUTH2_PROXY_HTTPS_ADDRESS": None,
+    "OAUTH2_PROXY_TLS_CERT_FILE": None,
+    "OAUTH2_PROXY_TLS_KEY_FILE": None,
+    "OAUTH2_PROXY_TLS_MIN_VERSION": None,
+}
+_OAUTH2_TLS_ENV = {
+    "OAUTH2_PROXY_COOKIE_SECURE": "true",
+    "OAUTH2_PROXY_HTTP_ADDRESS": "127.0.0.1:4180",
+    "OAUTH2_PROXY_HTTPS_ADDRESS": "0.0.0.0:4180",
+    "OAUTH2_PROXY_TLS_CERT_FILE": f"{_OAUTH2_CERT_TARGET}/console.crt",
+    "OAUTH2_PROXY_TLS_KEY_FILE": f"{_OAUTH2_CERT_TARGET}/console.key",
+    "OAUTH2_PROXY_TLS_MIN_VERSION": "TLS1.3",
+}
 _TLS_CERT_DIR = "./compose-check-tls-certs"
 _TRUSTED_PROXIES_KEY = "DFE_ENGINE_API_FORWARDED_ALLOW_IPS"
 # None of these is a default, so a render that ignored a dial and used a literal fails.
@@ -1306,6 +1327,40 @@ def _stack_images_mismatches(*, config: dict) -> list[str]:
     return failures
 
 
+def _oauth2_proxy_tls_mismatches(
+    *, name: str, service: dict, tls: dict[str, str] | None
+) -> list[str]:
+    """Return one message per way an oauth2-proxy gate differs from the console TLS side it is on."""
+    failures = []
+    environment = (service.get("environment")) or ({})
+    want_env = _OAUTH2_PLAIN_ENV if tls is None else _OAUTH2_TLS_ENV
+    got_env = {key: environment.get(key) for key in want_env}
+    if got_env != want_env:
+        failures.append(f"{name!r}: reads {got_env}, want {want_env}")
+    mounts = {
+        str(volume.get("target")): volume for volume in (service.get("volumes")) or ([])
+    }
+    certs = mounts.get(_OAUTH2_CERT_TARGET)
+    if tls is None:
+        if certs is not None:
+            failures.append(f"{name!r}: mounts a certificate directory with TLS off")
+    elif certs is None:
+        failures.append(f"{name!r}: mounts nothing at {_OAUTH2_CERT_TARGET}")
+    else:
+        source = Path(str(certs.get("source", ""))).resolve()
+        if source != (REPO_ROOT / tls["DFE_PROXY_CERT_DIR"]).resolve():
+            failures.append(f"{name!r}: mounts {source} for its certificate")
+        if not (certs.get("read_only")):
+            failures.append(f"{name!r}: mounts {_OAUTH2_CERT_TARGET} writable")
+    user = service.get("user")
+    want_user = None if tls is None else f"{tls['DFE_DEV_UID']}:{tls['DFE_DEV_GID']}"
+    if user != want_user:
+        failures.append(
+            f"{name!r}: runs as {user!r}, want {want_user!r}. Under TLS only the user who owns the 0600 key can read it"
+        )
+    return failures
+
+
 def _proxy_tls_mismatches(*, config: dict, tls: dict[str, str] | None) -> list[str]:
     """Return one message per way the proxies, the network and the engine differ from the console TLS side they are on.
 
@@ -1379,13 +1434,20 @@ def _proxy_tls_mismatches(*, config: dict, tls: dict[str, str] | None) -> list[s
             f"The engine must believe X-Forwarded-Proto from {_TLS_FORWARDING_PROXY!r} alone "
             "under TLS and from nothing while TLS is off"
         )
+    for name in _OAUTH2_TLS_PROXIES:
+        if name not in services:
+            failures.append(f"{name!r}: not in the stack")
+            continue
+        failures.extend(
+            _oauth2_proxy_tls_mismatches(name=name, service=services[name], tls=tls)
+        )
     return failures
 
 
 def _proxy_tls_failures(*, env: dict[str, str]) -> tuple[list[str], int]:
     """Return (messages, sides checked) for the registry path with console TLS off and on.
 
-    The on side renders from a subnet and a user that are not the defaults, with the address and range derived the way the Makefile derives them.
+    The on side renders from a subnet and a user that are not the defaults, with the address and range derived the way the Makefile derives them. Both sides arm the auth profile, so its gates are held to the side they are on and the TLS fragment is held to publishing the ports the plain stack does.
     """
     address, allocation = proxy_tls.derive(subnet=_TLS_SUBNET)
     tls = {
@@ -1396,17 +1458,30 @@ def _proxy_tls_failures(*, env: dict[str, str]) -> tuple[list[str], int]:
         "DFE_PROXY_IP": address,
     }
     failures = []
+    published = {}
     for label, files, side in (
         ("TLS off", [COMPOSE_FILE.name], None),
         ("TLS on", [COMPOSE_FILE.name, _TLS_FRAGMENT], tls),
     ):
-        config = _config_json(env={**env, **((side) or ({}))}, files=files)
+        config = _config_json(
+            env={**env, **_AUTH_ENV, **((side) or ({}))},
+            extra_profiles=(_AUTH_PROFILE,),
+            files=files,
+        )
         if config is None:
             failures.append(f"{label}: the registry path did not resolve")
             continue
+        published[label] = {
+            name: _published(config=config, service=name)
+            for name in (*_TLS_PROXY_CONFIGS, *_OAUTH2_TLS_PROXIES)
+        }
         failures.extend(
             f"{label}: {message}"
             for message in _proxy_tls_mismatches(config=config, tls=side)
+        )
+    if len(published) == 2 and published["TLS off"] != published["TLS on"]:
+        failures.append(
+            f"TLS on publishes {published['TLS on']}, TLS off {published['TLS off']}. The fragment must not move a port"
         )
     return failures, 2
 
@@ -2034,7 +2109,7 @@ def _dev_path_fragment_failures() -> tuple[list[str], int]:
     declared set before anything is compared -- a run that chains fewer would
     make this assert nothing.
 
-    `make dev` itself cannot start with every dial on, because console TLS refuses the auth profile. It runs once per side (`_DEV_PATH_RUNS`) against the chain that side resolves; together the runs must compare every declared fragment.
+    `make dev` runs once per console TLS side (`_DEV_PATH_RUNS`) against the chain that side resolves, because the TLS fragment and the plain-only receiver port key never chain together. Together the runs must compare every declared fragment.
     """
     declared = _declared_fragments()
     made = 1
@@ -2211,8 +2286,9 @@ def _checks() -> int:
         return 1
     _print(
         msg="Console TLS changes nothing while off; on, it moves both proxies onto "
-        "their TLS configs and the certificate and trusts dfe-proxy's pinned address "
-        f"alone ({tls_made} sides)"
+        "their TLS configs and the certificate, gives the three oauth2-proxy gates "
+        "the certificate and https, moves no port and trusts dfe-proxy's pinned "
+        f"address alone ({tls_made} sides)"
     )
 
     volume_failures, volume_made = _image_volume_failures(env=env)

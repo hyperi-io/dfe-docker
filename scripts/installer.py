@@ -52,6 +52,7 @@ from _common import (  # noqa: E402
     COMPOSE_FILE,
     DOTENV_FILE,
     PROFILE_MK,
+    PROXY_TLS_KEY,
     REPO_ROOT,
     SERVICE_PROFILES_FILE,
     _dotenv_values,
@@ -381,9 +382,14 @@ def _join_stack() -> dict[str, str]:
 def _make(
     *, args: Sequence[str], capture: bool = False, env: Mapping[str, str] | None = None
 ) -> str:
-    """Run one make goal in the tree and return what it printed when captured."""
+    """Run one make goal in the tree and return what it printed when captured.
+
+    Console TLS stays off here unless the folder's .env turns it on. A plain `docker compose up` chains no TLS fragment and `init` mints no certificate, so make's own default would print a chain the folder cannot start.
+    """
+    environment = dict(os.environ if env is None else env)
+    environment.setdefault(PROXY_TLS_KEY, "false")
     return _run(
-        args=["make", "--no-print-directory", *args], capture=capture, env=env
+        args=["make", "--no-print-directory", *args], capture=capture, env=environment
     ).stdout
 
 

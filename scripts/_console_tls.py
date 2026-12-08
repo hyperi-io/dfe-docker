@@ -82,7 +82,7 @@ def tls_context(
             raise ConsoleTrustError(
                 f"{CA_BUNDLE_VAR}={bundle!r} is not a PEM certificate bundle this user can load: {error}"
             ) from error
-    # Both proxies offer TLS 1.2 and 1.3 only.
+    # The floor this client accepts. The stack's own proxies serve TLS 1.3 only, and DFE_UI_URL may name a proxy of the operator's own.
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     return context
 

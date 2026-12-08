@@ -58,7 +58,9 @@ from _common import (  # noqa: E402
     ACCESS_SUMMARY_FILE,
     DOTENV_FILE,
     ENGINE_COMPONENT,
+    EXTERNAL_ORIGIN_KEY,
     FALSY,
+    PROXY_TLS_KEY,
     SEED_DIR,
     _dotenv_values,
     _env_file,
@@ -225,8 +227,14 @@ def fixture_lines(*, values: dict[str, str]) -> list[str]:
 
 
 def access_values() -> dict[str, str]:
-    """Return .env's values with the admin's name, both logins' and each seed account's password as env/engine.env, the file compose hands the engine, sets them."""
+    """Return .env's values with the admin's name, both logins' and each seed account's password as env/engine.env, the file compose hands the engine, sets them.
+
+    The console TLS dial and the origin come from the environment when it sets them, because make exports what it decided and .env holds neither key on a stack that took the defaults.
+    """
     values = _dotenv_values()
+    for key in (EXTERNAL_ORIGIN_KEY, PROXY_TLS_KEY):
+        if key in os.environ:
+            values[key] = os.environ[key]
     engine = _env_file_values(component=ENGINE_COMPONENT)
     keys = [_ADMIN_NAME_KEY, _ADMIN_PASSWORD_KEY, _BREAKGLASS_PASSWORD_KEY]
     keys += [seed_password_key(username=username) for username in _seed_usernames()]

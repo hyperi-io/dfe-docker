@@ -90,6 +90,8 @@ def _dry_run(*, cwd: Path, args: list[str]) -> list[list[str]]:
         for key, value in os.environ.items()
         if not key.startswith("DFE_") and key not in dropped
     }
+    # About what apply recreates, not TLS, so a TLS stack on the host's daemon decides nothing
+    environment["DFE_PROXY_TLS"] = "false"
     result = subprocess.run(
         ["make", "--no-print-directory", "-n", *args],
         cwd=cwd,
