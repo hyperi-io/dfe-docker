@@ -159,6 +159,13 @@ def dotenv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         )
     # _rel_path resolves REPO_ROOT at call time, so display paths stay renderable.
     monkeypatch.setattr(_common, "REPO_ROOT", tmp_path)
+    # make exports these for every goal and the readers prefer them to .env.
+    for key in (
+        _common.EXTERNAL_ORIGIN_KEY,
+        _common.PROXY_TLS_KEY,
+        "DFE_PROXY_CA_BUNDLE",
+    ):
+        monkeypatch.delenv(key, raising=False)
     return path
 
 

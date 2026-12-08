@@ -60,6 +60,7 @@ from _common import (  # noqa: E402
     _load_dotenv,
     _print,
     _rel_path,
+    proxy_tls_on,
 )
 from build_dev_images import (  # noqa: E402
     buildable_components,
@@ -543,7 +544,9 @@ def _admin_links(
     Each URL is the one docker-compose.yml builds for that surface: its origin
     override, else DFE_EXTERNAL_ORIGIN, then the host port. Behind the auth
     profile the override is the oauth2-proxy one, because the proxy's callback is
-    where the browser lands after sign-in.
+    where the browser lands after sign-in. Under console TLS the UI itself serves
+    plain http and only its oauth2-proxy serves https, so an ungated link takes the
+    http scheme.
     """
     links: list[dict[str, str]] = []
     for component, ui in ADMIN_UIS.items():
@@ -554,6 +557,8 @@ def _admin_links(
             environ=environ,
             keys=[key for key in (override, EXTERNAL_ORIGIN_KEY) if key],
         )
+        if proxy_tls_on(values=environ) and not (auth):
+            origin = f"http://{origin.partition('://')[2] or origin}"
         port = environ.get(ui.port_var, "").strip() or ui.default_port
         links.append(
             {

@@ -90,7 +90,8 @@ def _chained_fragment(
         check=False,
         cwd=checkout,
         encoding="utf-8",
-        env={**environment, **settings},
+        # Console TLS is the Makefile's default, so the plain rows pin it off
+        env={**environment, "DFE_PROXY_TLS": "false", **settings},
         errors="replace",
         stdin=subprocess.DEVNULL,
         text=True,

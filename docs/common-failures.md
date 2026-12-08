@@ -57,6 +57,20 @@ docker compose logs dfe-engine | grep "Metrics initialized"
 
 Every DFE app the profile runs should appear. A service that is running but missing from the results IS a fault. The Rust services push whenever their `OTEL_EXPORTER_OTLP_ENDPOINT` is set, so check that env on the absent container the same way. Which components push and since when is in [observability.md](observability.md).
 
+## The browser warns about the console's certificate
+
+Symptom: https://localhost:3000 stops at a certificate warning, or `curl` says `unable to get local issuer certificate`.
+
+The certificate was minted by this checkout, so only its own `ca.crt` vouches for it. Trust `certs/ca.crt` once in the browser, as [console TLS](configuration.md#console-tls) says, or pass it to a tool: `curl --cacert certs/ca.crt https://localhost:3000/login`. A start that finds `console.crt` and `console.key` in `DFE_PROXY_CERT_DIR` mints nothing, so a pair copied there from a CA your machines already trust needs no step. `DFE_PROXY_TLS=false` serves plain http.
+
+A client limited to TLS 1.2 fails the handshake outright, because both proxies and the oauth2-proxy gates serve TLS 1.3 only.
+
+## `overlaps Docker network` on a second stack
+
+Symptom: a second stack on the same Docker host stops at `DFE_NETWORK_SUBNET='10.207.0.0/24' overlaps Docker network`.
+
+Console TLS pins each stack's network to `DFE_NETWORK_SUBNET`, so two stacks cannot share the default. Give the second a free private /24 in `.env`, such as `DFE_NETWORK_SUBNET=10.208.0.0/24`.
+
 ## `port is already allocated`
 
 Usually something holding the broker's host port `19092`. The broker's in-network

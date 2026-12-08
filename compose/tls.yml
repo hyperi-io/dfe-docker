@@ -6,6 +6,19 @@
 # License:   BUSL-1.1
 # Copyright: (c) 2026 HYPERI PTY LIMITED
 
+# The three oauth2-proxy gates serve https on the container port they publish, from the same pair. An http listener left on the default address is switched off by TLS being configured
+x-oauth2-proxy-tls: &oauth2-proxy-tls
+  user: "${DFE_DEV_UID:-1000}:${DFE_DEV_GID:-1000}"
+  environment:
+    OAUTH2_PROXY_COOKIE_SECURE: ${DFE_OAUTH2_PROXY_COOKIE_SECURE:-true}
+    OAUTH2_PROXY_HTTP_ADDRESS: 127.0.0.1:4180
+    OAUTH2_PROXY_HTTPS_ADDRESS: 0.0.0.0:4180
+    OAUTH2_PROXY_TLS_CERT_FILE: /etc/oauth2-proxy/certs/console.crt
+    OAUTH2_PROXY_TLS_KEY_FILE: /etc/oauth2-proxy/certs/console.key
+    OAUTH2_PROXY_TLS_MIN_VERSION: TLS1.3
+  volumes:
+    - ${DFE_PROXY_CERT_DIR:?start TLS with make and DFE_PROXY_TLS=true}:/etc/oauth2-proxy/certs:ro
+
 services:
   dfe-engine:
     environment:
@@ -25,6 +38,12 @@ services:
     volumes:
       - ./config/proxy/hyperdx.tls.yaml:/etc/envoy/envoy.yaml:ro
       - ${DFE_PROXY_CERT_DIR:?start TLS with make and DFE_PROXY_TLS=true}:/etc/envoy/certs:ro
+
+  oauth2-proxy-kafbat: *oauth2-proxy-tls
+
+  oauth2-proxy-hyperdx: *oauth2-proxy-tls
+
+  oauth2-proxy-hyperdx-api: *oauth2-proxy-tls
 
 networks:
   default:

@@ -20,7 +20,7 @@
 # requires-python = ">=3.12"
 # dependencies = [
 #     "playwright==1.63.0",
-#     "pyyaml==6.0.3",
+#     "pyyaml==6.0.4",
 #     "zstandard==0.25.0",
 # ]
 # ///

@@ -63,10 +63,14 @@ def makefile(tmp_path: Path) -> Path:
 def _make(
     *, cwd: Path, goal: str, **overrides: str
 ) -> subprocess.CompletedProcess[str]:
-    """Dry-run one goal with every DFE_* key dropped, then the overrides applied."""
+    """Dry-run one goal with every DFE_* key dropped, then the overrides applied.
+
+    These guards are about origins, so the stack is the plain one unless a test sets DFE_PROXY_TLS.
+    """
     environment = {
         key: value for key, value in os.environ.items() if not key.startswith("DFE_")
     }
+    environment["DFE_PROXY_TLS"] = "false"
     environment.update(overrides)
     return subprocess.run(
         ["make", "-n", goal],
@@ -128,6 +132,17 @@ def test_the_message_names_what_breaks_and_the_key_to_set(makefile: Path) -> Non
     assert "frame-ancestors" in result.stderr
     assert "next-auth" in result.stderr
     assert "DFE_EXTERNAL_ORIGIN=http://" in result.stderr
+
+
+@pytest.mark.parametrize(("tls", "scheme"), [("false", "http"), ("true", "https")])
+def test_the_message_names_the_scheme_the_dial_serves(
+    makefile: Path, scheme: str, tls: str
+) -> None:
+    result = _make(cwd=makefile, goal="ci", DFE_BIND_SCOPE="all", DFE_PROXY_TLS=tls)
+
+    assert result.returncode != 0
+    assert _GUARD in result.stderr
+    assert f"DFE_EXTERNAL_ORIGIN={scheme}://<the address browsers use>" in result.stderr
 
 
 @pytest.mark.parametrize("source", ["environment", "dotenv"])

@@ -909,3 +909,133 @@ def test_the_committed_compose_lists_every_dfe_app_image_it_runs_by_digest() -> 
 
     assert failures == []
     assert made == 1
+
+
+_OAUTH2_TLS_SIDE = {
+    "DFE_DEV_GID": "4343",
+    "DFE_DEV_UID": "4242",
+    "DFE_PROXY_CERT_DIR": "./compose-check-tls-certs",
+}
+
+
+def _oauth2_gate(*, tls: bool) -> dict:
+    """One oauth2-proxy service as `docker compose config --format json` renders it on a console TLS side."""
+    if not tls:
+        return {
+            "environment": {
+                "OAUTH2_PROXY_COOKIE_SECURE": "false",
+                "OAUTH2_PROXY_HTTP_ADDRESS": "0.0.0.0:4180",
+            },
+        }
+    return {
+        "environment": dict(check_compose._OAUTH2_TLS_ENV),
+        "user": "4242:4343",
+        "volumes": [
+            {
+                "read_only": True,
+                "source": str(REPO_ROOT / "compose-check-tls-certs"),
+                "target": check_compose._OAUTH2_CERT_TARGET,
+                "type": "bind",
+            }
+        ],
+    }
+
+
+def _without_env(*, gate: dict, key: str) -> dict:
+    return {**gate, "environment": {**gate["environment"], key: None}}
+
+
+def _drive(*, gate: dict, key: str, value: object) -> dict:
+    return {**gate, key: value}
+
+
+@pytest.mark.parametrize(
+    ("tls", "gate", "said"),
+    [
+        (False, _oauth2_gate(tls=False), ""),
+        (True, _oauth2_gate(tls=True), ""),
+        (
+            True,
+            _oauth2_gate(tls=False),
+            "reads",
+        ),
+        (
+            True,
+            _without_env(
+                gate=_oauth2_gate(tls=True), key="OAUTH2_PROXY_TLS_MIN_VERSION"
+            ),
+            "reads",
+        ),
+        (
+            True,
+            {
+                **_oauth2_gate(tls=True),
+                "environment": {
+                    **_oauth2_gate(tls=True)["environment"],
+                    "OAUTH2_PROXY_TLS_MIN_VERSION": "TLS1.2",
+                },
+            },
+            "reads",
+        ),
+        (
+            True,
+            _drive(gate=_oauth2_gate(tls=True), key="volumes", value=[]),
+            "mounts nothing",
+        ),
+        (
+            True,
+            _drive(
+                gate=_oauth2_gate(tls=True),
+                key="volumes",
+                value=[
+                    {
+                        "source": str(REPO_ROOT / "elsewhere"),
+                        "target": check_compose._OAUTH2_CERT_TARGET,
+                    }
+                ],
+            ),
+            "writable",
+        ),
+        (True, _drive(gate=_oauth2_gate(tls=True), key="user", value=None), "runs as"),
+        (
+            False,
+            {**_oauth2_gate(tls=False), "volumes": _oauth2_gate(tls=True)["volumes"]},
+            "with TLS off",
+        ),
+        (
+            False,
+            _drive(gate=_oauth2_gate(tls=False), key="user", value="4242:4343"),
+            "runs as",
+        ),
+    ],
+    ids=[
+        "plain-ok",
+        "tls-ok",
+        "tls-with-the-plain-gate",
+        "tls-min-version-unset",
+        "tls-min-version-12",
+        "tls-no-certificate",
+        "tls-certificate-writable-and-elsewhere",
+        "tls-no-user",
+        "plain-with-a-certificate",
+        "plain-with-a-user",
+    ],
+)
+def test_an_oauth2_proxy_gate_is_held_to_the_console_tls_side_it_is_on(
+    gate: dict, said: str, tls: bool
+) -> None:
+    failures = check_compose._oauth2_proxy_tls_mismatches(
+        name="oauth2-proxy-hyperdx",
+        service=gate,
+        tls=_OAUTH2_TLS_SIDE if tls else None,
+    )
+
+    assert (not failures) == (not said), failures
+    assert said in " ".join(failures)
+
+
+def test_the_tls_fragment_gives_every_gate_the_same_https_wiring() -> None:
+    fragment = (REPO_ROOT / "compose" / "tls.yml").read_text(encoding="utf-8")
+
+    for gate in check_compose._OAUTH2_TLS_PROXIES:
+        assert f"  {gate}: *oauth2-proxy-tls\n" in fragment
