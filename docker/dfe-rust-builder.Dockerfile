@@ -7,7 +7,7 @@
 # Copyright: (c) 2026 HYPERI PTY LIMITED
 
 # Trixie to match the glibc of the apps' runtime image
-ARG RUST_IMAGE=rust:1.99-trixie@sha256:53766005847cbe02c3f59bfa49c1c4bb16695f2c9e5829c3d576a15406f5e733
+ARG RUST_IMAGE=rust:1.100-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2
 FROM ${RUST_IMAGE} AS builder
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
