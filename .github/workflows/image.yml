@@ -42,7 +42,7 @@ jobs:
       matrix:
         include:
           - arch: amd64
-            runner: ubuntu-26.04
+            runner: ${{ fromJSON(vars.HYPERCI_RUNNERS)[github.event.repository.visibility == 'public' && 'public' || 'private']['linux-x64'].light }}
           - arch: arm64
             runner: ubuntu-26.04-arm
     # Each architecture on its own runner, never emulated. ubuntu-26.04 is named, not ubuntu-latest, for the reason in ci.yml's header.
@@ -126,7 +126,7 @@ jobs:
     name: Publish
     needs: build
     if: github.event_name != 'pull_request'
-    runs-on: ubuntu-26.04
+    runs-on: ${{ fromJSON(vars.HYPERCI_RUNNERS)[github.event.repository.visibility == 'public' && 'public' || 'private']['linux-x64'].light }}
     timeout-minutes: 15
     permissions:
       contents: write

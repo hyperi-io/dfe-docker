@@ -61,7 +61,7 @@ env:
 jobs:
   compose:
     name: Compose
-    runs-on: ubuntu-26.04
+    runs-on: ${{ fromJSON(vars.HYPERCI_RUNNERS)[github.event.repository.visibility == 'public' && 'public' || 'private']['linux-x64'].light }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -125,7 +125,7 @@ jobs:
 
   dockerfile:
     name: Dockerfile
-    runs-on: ubuntu-26.04
+    runs-on: ${{ fromJSON(vars.HYPERCI_RUNNERS)[github.event.repository.visibility == 'public' && 'public' || 'private']['linux-x64'].light }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -157,7 +157,7 @@ jobs:
   # Only Docker on PATH: every profile set up, the default run
   image:
     name: Image
-    runs-on: ubuntu-26.04
+    runs-on: ${{ fromJSON(vars.HYPERCI_RUNNERS)[github.event.repository.visibility == 'public' && 'public' || 'private']['linux-x64'].light }}
     timeout-minutes: 50
     env:
       IMAGE: dfe-docker:ci
@@ -318,7 +318,7 @@ jobs:
   # One Published leg per pack, in demo_pack_names order
   demo-packs:
     name: Demo Packs
-    runs-on: ubuntu-26.04
+    runs-on: ${{ fromJSON(vars.HYPERCI_RUNNERS)[github.event.repository.visibility == 'public' && 'public' || 'private']['linux-x64'].light }}
     timeout-minutes: 5
     outputs:
       dirs: ${{ steps.list.outputs.dirs }}
@@ -338,7 +338,7 @@ jobs:
   published:
     name: Published compose (${{ matrix.pack }})
     needs: demo-packs
-    runs-on: ubuntu-26.04
+    runs-on: ${{ fromJSON(vars.HYPERCI_RUNNERS)[github.event.repository.visibility == 'public' && 'public' || 'private']['linux-x64'].light }}
     timeout-minutes: 75
     strategy:
       fail-fast: false
@@ -479,7 +479,7 @@ jobs:
   image-windows:
     name: Image (Windows compose)
     needs: image
-    runs-on: windows-2025
+    runs-on: ${{ fromJSON(vars.HYPERCI_RUNNERS)[github.event.repository.visibility == 'public' && 'public' || 'private']['windows-x64'].light }}
     timeout-minutes: 10
     steps:
       - name: Fetch the default install
@@ -506,7 +506,7 @@ jobs:
   # One stack moved to the next over its own volumes, then a source made after the move
   upgrade:
     name: Upgrade
-    runs-on: ubuntu-26.04
+    runs-on: ${{ fromJSON(vars.HYPERCI_RUNNERS)[github.event.repository.visibility == 'public' && 'public' || 'private']['linux-x64'].light }}
     # Over the sum of the step caps below, so a slow step fails on its own timeout
     timeout-minutes: 95
     env:
@@ -724,7 +724,7 @@ jobs:
     # An image that fails CI never gets a tag
     needs: [compose, dockerfile, image, image-windows, published]
     if: github.event_name != 'pull_request'
-    runs-on: ubuntu-26.04
+    runs-on: ${{ fromJSON(vars.HYPERCI_RUNNERS)[github.event.repository.visibility == 'public' && 'public' || 'private']['linux-x64'].light }}
     timeout-minutes: 20
     # A dry run checks push access, which needs write
     permissions:
