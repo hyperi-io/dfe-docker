@@ -161,7 +161,7 @@ EXTRA_COMPOSE_FILES_ENV_VAR = "DFE_E2E_COMPOSE_FILES"
 # - dfe-engine is brought up as INFRA, health-gated before the DFE services,
 #   because the loader pre-warms the schemas it registers. The harness sends with
 #   _source = the target table, so rows land in the engine-provisioned main
-#   table. docs/developing.md#end-to-end-suite----one-stack-per-test
+#   table. docs/testing.md#the-e2e-suite-runs-one-stack-per-test
 # ------------------------------------------------------------------------------
 SCHEMA_AUTHORITY_SERVICE = "dfe-engine"
 SCHEMA_AUTHORITY_PROFILE = "core"
@@ -273,7 +273,7 @@ KAFKA_BOOTSTRAP = "kafka:9092"
 # ------------------------------------------------------------------------------
 # Outage Tests
 # - A test with an `outage:` block stops or kills one service under steady load
-#   and starts it again. docs/developing.md#outage-tests----a-service-stopped-under-load
+#   and starts it again. docs/checks.md#outage-tests-stop-a-service-under-load
 # ------------------------------------------------------------------------------
 OUTAGE_DEFAULT_SECONDS = 60
 OUTAGE_WORKERS = 4
@@ -291,7 +291,7 @@ OUTAGE_POLL_SECONDS = 5
 # Detection Tests
 # - A test with a `detection:` block creates a rule and a hunt through the engine
 #   API and asserts the hunt detects exactly the events that match.
-#   docs/developing.md#rules-and-hunts----exactly-the-matching-events
+#   docs/testing.md#rules-and-hunts-detect-exactly-the-matching-events
 # ------------------------------------------------------------------------------
 DETECTION_TABLE = "detection"
 DETECTION_CUSTOMER = "e2e"
@@ -315,7 +315,7 @@ INSTANCE_READY_URL = "http://localhost:9090/readyz"
 #   the way an analyst does: a dfe-hyperdx search in the console, a side-panel filter
 #   and Create Rule, then a hunt added from the console's own form and run
 #   through the engine API.
-#   docs/developing.md#search-to-rule-to-hunt----the-console-path
+#   docs/testing.md#search-to-rule-to-hunt-drives-the-console
 # ------------------------------------------------------------------------------
 # resolve_profile.py's dfe-hyperdx footprint, and the engine settings it exports for it.
 HYPERDX_PROFILE = "hyperdx"
@@ -1047,7 +1047,7 @@ def stack_up(mode, test, services):
 
         # Named services, never the whole profile: `--wait` counts an EXITED
         # container as a failure even on exit 0, and topic-init is a one-shot.
-        # docs/developing.md#end-to-end-suite----one-stack-per-test
+        # docs/testing.md#the-e2e-suite-runs-one-stack-per-test
         LOGGER.debug("Waiting for 'Kafka' to be healthy...")
         wait_cmd = (
             ["docker", "compose"]
@@ -1927,7 +1927,7 @@ def _parse_topic_list(stdout):
 #
 #   A `<base>_load` topic removes `<base>_land` from the loader's subscription,
 #   and broker volumes outlive containers, so the sibling is deleted per run and
-#   never re-created. docs/developing.md#end-to-end-suite----one-stack-per-test
+#   never re-created. docs/testing.md#the-e2e-suite-runs-one-stack-per-test
 # ---------------------------------------------------------------------------
 KAFKA_SUPPRESSION_PAIRS = (("_land", "_load"),)
 
