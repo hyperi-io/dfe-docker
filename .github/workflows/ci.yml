@@ -506,7 +506,8 @@ jobs:
   # One stack moved to the next over its own volumes, then a source made after the move
   upgrade:
     name: Upgrade
-    runs-on: ${{ fromJSON(vars.HYPERCI_RUNNERS)[github.event.repository.visibility == 'public' && 'public' || 'private']['linux-x64'].light }}
+    # hosted: needs make on the runner, billed while private
+    runs-on: ubuntu-26.04
     # Over the sum of the step caps below, so a slow step fails on its own timeout
     timeout-minutes: 95
     env:
