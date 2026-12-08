@@ -33,7 +33,7 @@ DEFAULT_MANIFEST_REPO = "ghcr.io/hyperi-io/dfe-stack-manifest"
 IMAGES_INFIX = "+images."
 
 # oras for a host with docker and no oras, pinned by digest like the cosign image in stack.py
-ORAS_IMAGE = "ghcr.io/oras-project/oras:v1.3.6@sha256:9cfb578be975b762fd898b9d004243d8003aeb807a3e15b2ed212cdd1326c9eb"
+ORAS_IMAGE = "ghcr.io/oras-project/oras:v1.4.0@sha256:5fabb4e523de1781443c227fca62782a51aeacd044413c07f54dc64935d7f013"
 # Where that image sees the directory a pull writes to
 OUT_DIR = "/out"
 

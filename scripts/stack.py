@@ -114,7 +114,7 @@ DEFAULT_SIGNER_ISSUER = "https://token.actions.githubusercontent.com"
 SIGNER_IDENTITY_ENV = "DFE_STACK_SIGNER_IDENTITY"
 SIGNER_ISSUER_ENV = "DFE_STACK_SIGNER_ISSUER"
 # cosign for a host with docker and no cosign, pinned by digest. A verifier need not match the signer's cosign version.
-COSIGN_IMAGE = "gcr.io/projectsigstore/cosign:v3.1.4@sha256:0f06154836d2de34f887a5c273506d52ca43edaa1d9e53e6510fa78a48f69c2d"
+COSIGN_IMAGE = "gcr.io/projectsigstore/cosign:v3.1.6@sha256:7d08ec40d6f6fd9ced81a498c367ee6d4dd90d73218f58a791f78661bdbef769"
 # `false` pulls an unverified manifest, still by digest, for a host that cannot run cosign.
 VERIFY_ENV = "DFE_STACK_VERIFY"
 
