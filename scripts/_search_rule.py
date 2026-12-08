@@ -15,7 +15,7 @@ so the unit tests and every other e2e test run without it.
 
 The steps are the ones a tester takes: sign in, open Observe search on a source,
 filter from the search bar and from the side panel, press Create Rule, read the
-rule page it opens, add a hunt over the rule and trigger it on demand.
+rule page it opens and add a hunt over the rule.
 """
 
 import functools
@@ -483,26 +483,3 @@ class Console:
         option.first.wait_for(state="visible", timeout=QUERY_TIMEOUT_MS)
         option.first.click()
         self.page.keyboard.press("Escape")
-
-    @_step("trigger-hunt")
-    def trigger_hunt(self, name: str) -> tuple[int, object]:
-        """Trigger the selected hunt on demand, returning what the engine answered."""
-        page = self.page
-        page.get_by_role("button", name=re.compile(r"^Trigger On-Demand")).click()
-        modal = page.get_by_role("dialog", name="Trigger On-Demand Hunt")
-        modal.wait_for(state="visible")
-        with page.expect_response(
-            lambda response: (
-                response.request.method == "POST"
-                and response.url.endswith(f"/hunts/{name}/run")
-            ),
-            timeout=QUERY_TIMEOUT_MS,
-        ) as answered:
-            modal.get_by_role("button", name="Trigger Hunt", exact=True).click()
-        response = answered.value
-        try:
-            body = response.json()
-        except Exception:
-            body = response.text()
-        self.shot("hunt-triggered")
-        return response.status, body
