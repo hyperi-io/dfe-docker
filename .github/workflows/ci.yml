@@ -404,7 +404,13 @@ jobs:
           DFE_SRC_REMOTE: https://x-access-token:${{ steps.demo-token.outputs.token }}@github.com/hyperi-io
         run: |
           docker compose -f "$FILE" pull --quiet --ignore-pull-failures
-          docker compose -f "$FILE" up -d --wait --wait-timeout 1200
+          # The hunt floors are checked against the captured polls, never against what a live feed carries at the time
+          services="$(docker compose -f "$FILE" config --services)"
+          if grep -qx demo-replay <<< "$services"; then
+            printf 'services:\n  demo-replay:\n    environment:\n      DFE_DEMO_REPLAY_ONLY: "true"\n' > replay-only.yml
+            set -- -f replay-only.yml
+          fi
+          docker compose -f "$FILE" "$@" up -d --wait --wait-timeout 1200
           curl -fsSL --retry 5 --retry-all-errors -o /dev/null -w 'console answered %{http_code} at %{url_effective}\n' http://localhost:3000/
 
       # Secrets minted here: none in an env, no defaults accepted

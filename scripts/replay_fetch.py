@@ -11,7 +11,7 @@
 
 Each fetcher source under the pack's sources/ with an events/<source>/demo.log is served at GET /<source>. A demo.log line is one captured poll, `{"polled_ms": ..., "body": ...}`, and the poll served is the one captured as far into the capture as the time since this started, round again at the end. Every integer in the body within a day of its poll time is an epoch-millisecond time and is moved forward by the age of the capture, so the reports read as current.
 
-The source's `replay` unit polls this and its live unit polls the feed. While the live feed answers with rows at the live unit's `rows.at`, a replayed poll answers with no rows at the `replay` unit's `rows.at`, so live and replayed reports never land together. A feed that is down, answers an error or answers with fewer rows than half the captured polls' median, rounded down and at least one, leaves the captured poll to land, so a pack never depends on a third-party API having the traffic its hunts, dashboards and searches read. Sydney's night curfew leaves a quiet feed with a handful of aircraft and none of the flights they select.
+The source's `replay` unit polls this and its live unit polls the feed. While the live feed answers with rows at the live unit's `rows.at`, a replayed poll answers with no rows at the `replay` unit's `rows.at`, so live and replayed reports never land together. A feed that is down, answers an error or answers with fewer rows than half the captured polls' median, rounded down and at least one, leaves the captured poll to land. Sydney's night curfew leaves a quiet feed with a handful of aircraft and none of the flights they select. The switch counts rows, not what a hunt selects, so a busy feed with no low aircraft leaves a hunt over it quiet. A check that asserts a hunt fires sets DFE_DEMO_REPLAY_ONLY=true, which serves every captured poll and never asks the feed. The live unit still polls the feed, so live and replayed reports then land together.
 
 The feed is asked with the live unit's own request, minus any query value that needs more than `vars`, at most once every LIVE_ROWS_CHECK_SECONDS while it answers with any rows, thin or not, and once every NO_ROWS_CHECK_SECONDS while it answers with none. A query value of the form `{{ int(window.end) - N }}` is filled with the time of the probe less N milliseconds, so the probe counts the window the live unit reads. While a feed answers with rows that spends 48 requests a day, which with the live unit's 432 stays inside the 500 adsb.lol allows an address with no key.
 
@@ -22,6 +22,7 @@ import argparse
 import gzip
 import http.client
 import json
+import os
 import re
 import sys
 import time
@@ -43,6 +44,7 @@ REPLAY_UNIT = "replay"
 LIVE_ROWS_CHECK_SECONDS = 1800.0
 NO_ROWS_CHECK_SECONDS = 300.0
 PROBE_TIMEOUT_SECONDS = 5.0
+REPLAY_ONLY_KEY = "DFE_DEMO_REPLAY_ONLY"
 # Where a replay unit the file leaves out is served from
 REPLAY_URL = f"http://demo-replay:{PORT}"
 VARS_TOKEN = re.compile(r"\{\{\s*vars\.(\w+)\s*\}\}")
@@ -313,8 +315,15 @@ def poll_at(*, now_ms: int, replay: Replay, started_ms: int) -> object:
     return shifted(body=body, offset_ms=now_ms - polled_ms, polled_ms=polled_ms)
 
 
-def serve(*, port: int, replays: dict[str, Replay]) -> ThreadingHTTPServer:
-    """An HTTP server answering GET /<source> with that source's poll for now."""
+def replay_only_set(*, environ: Mapping[str, str]) -> bool:
+    """Whether REPLAY_ONLY_KEY asks for every captured poll, true only for `true` in any case."""
+    return environ.get(REPLAY_ONLY_KEY, "").strip().lower() == "true"
+
+
+def serve(
+    *, port: int, replays: dict[str, Replay], replay_only: bool = False
+) -> ThreadingHTTPServer:
+    """An HTTP server answering GET /<source> with that source's poll for now, silent while its live feed has rows unless `replay_only`."""
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
@@ -326,7 +335,7 @@ def serve(*, port: int, replays: dict[str, Replay]) -> ThreadingHTTPServer:
             body = poll_at(
                 now_ms=int(time.time() * 1000), replay=replay, started_ms=started_ms
             )
-            if _live_serves_rows(replay=replay):
+            if not (replay_only) and _live_serves_rows(replay=replay):
                 body = emptied(body=body, pointer=replay.rows_at)
             payload = json.dumps(body, separators=(",", ":")).encode("utf-8")
             self.send_response(200)
@@ -404,11 +413,16 @@ def main(*, argv: list[str] | None = None) -> int:
     if not (replays):
         _print(msg=f"FAIL pack {args.pack!r} holds no fetcher source with events")
         return 1
-    server = serve(port=args.port, replays=replays)
+    replay_only = replay_only_set(environ=os.environ)
+    server = serve(port=args.port, replay_only=replay_only, replays=replays)
     for name, replay in replays.items():
+        silence = (
+            f"{REPLAY_ONLY_KEY} is true, so never silent"
+            if replay_only
+            else f"silent while {replay.live[0]} answers with rows"
+        )
         _print(
-            msg=f"replaying {len(replay.polls)} polls of {name!r} at /{name}, silent "
-            f"while {replay.live[0]} answers with rows"
+            msg=f"replaying {len(replay.polls)} polls of {name!r} at /{name}, {silence}"
         )
     server.serve_forever()
     return 0
