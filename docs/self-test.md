@@ -44,7 +44,7 @@ Once every claim has run, the three ingest rows are deleted: a lightweight `DELE
 Tunables: `DFE_POST_HOST` (default `localhost`), `DFE_POST_DATABASE` (`dfe`), `DFE_POST_TABLE` (`main`). It proves nothing about profiles you are not running or about throughput.
 
 - FAIL on weak secrets: a key in `WEAK_SECRET_DEFAULTS` (`scripts/post.py`) that a running service reads is unset or at its default or the bundled ClickHouse has no password. Run `make init`.
-- FAIL, schema not converged: dfe-engine did not report its `schema` readiness check true within 300 seconds. `GET /api/v1/system/schema` on the engine names the object that failed.
+- FAIL, schema not converged: within 300 seconds dfe-engine's `/readyz` never showed its `schema` check true, or never said `ready` where it sends its status alone. `GET /api/v1/system/schema` on the engine, signed in, names the object that failed.
 - SKIP, schema convergence not checked: the engine names no `schema` check on `/readyz` and answers 404 on `/api/v1/system/schema`, as an engine that predates the schema check does. The rest of the run still asserts the rows land.
 - FAIL, not ready: the profile declares an ingest component that never became ready within 90 seconds. A skip is a different outcome.
 - FAIL, marker unreadable: rows arrived but the marker could not be read back, so the schema may not have `_tags`. It will not claim a check it did not make.
