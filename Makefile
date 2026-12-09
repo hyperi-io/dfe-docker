@@ -28,8 +28,14 @@ export CLICKHOUSE_USERNAME
 $(foreach pin,$(filter DFE_%_VERSION DFE_%_VERSION_TAG,$(.VARIABLES)),$(eval $(pin) := $(strip $($(pin)))))
 
 # The host user, which dfe-ui runs as under LIVE_UI=1, both proxies under console TLS and check-proxy's Envoy always, so what they write or read in the checkout stays its own. Its GID is also the group every stack adds to dfe-engine, which is how it writes env/<app>.custom.env into the checkout
-export DFE_DEV_UID := $(shell id -u)
-export DFE_DEV_GID := $(shell id -g)
+# On a remote build host the checkout belongs to that host's login, which `hyperi-ai remote docker` exports as HAI_REMOTE_UID/GID. An exported DFE_DEV_UID/GID wins over both
+ifndef DFE_DEV_UID
+DFE_DEV_UID := $(or $(HAI_REMOTE_UID),$(shell id -u))
+endif
+ifndef DFE_DEV_GID
+DFE_DEV_GID := $(or $(HAI_REMOTE_GID),$(shell id -g))
+endif
+export DFE_DEV_UID DFE_DEV_GID
 
 # DFE_DATA_ROOT (env, else .env) rehomes every stateful volume onto that path via compose/storage.yml. STORAGE_FLAGS carries it onto the targets that pass -f themselves
 DFE_DATA_ROOT ?= $(shell sed -n 's/^DFE_DATA_ROOT=//p' .env 2>/dev/null)
