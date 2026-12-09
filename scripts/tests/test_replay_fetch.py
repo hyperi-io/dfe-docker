@@ -444,6 +444,53 @@ class TestServe:
         assert body["now"] > POLLED_MS
 
     @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            ("true", True),
+            ("TRUE", True),
+            (" true ", True),
+            ("1", False),
+            ("", False),
+            (None, False),
+        ],
+        ids=["true", "upper", "padded", "one", "empty", "unset"],
+    )
+    def test_only_true_turns_replay_only_on(
+        self, value: str | None, expected: bool
+    ) -> None:
+        environ = {} if value is None else {replay_fetch.REPLAY_ONLY_KEY: value}
+
+        assert replay_fetch.replay_only_set(environ=environ) is expected
+
+    def test_replay_only_serves_the_capture_and_never_asks_the_feed(self) -> None:
+        asked: list[str] = []
+
+        class Feed(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                asked.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ac": [{"hex": "z"}]}')
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        feed = ThreadingHTTPServer(("127.0.0.1", 0), Feed)
+        threading.Thread(daemon=True, target=feed.serve_forever).start()
+        replays = {"air": _replay(url=f"http://127.0.0.1:{feed.server_address[1]}/v2")}
+        server = replay_fetch.serve(port=0, replay_only=True, replays=replays)
+        threading.Thread(daemon=True, target=server.serve_forever).start()
+        try:
+            _, body = _get(path="/air", server=server)
+        finally:
+            for running in (server, feed):
+                running.shutdown()
+                running.server_close()
+
+        assert body["ac"] == [{"hex": "a"}]
+        assert asked == []
+
+    @pytest.mark.parametrize(
         ("rows", "silent"),
         [(2, False), (3, True), (9, True)],
         ids=["thin", "enough", "busy"],
