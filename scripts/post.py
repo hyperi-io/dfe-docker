@@ -173,6 +173,7 @@ TARGET_TABLE = "main"
 # engine retries for DFE_ENGINE_CLICKHOUSE_BOOTSTRAP_WAIT_SECONDS (180) first.
 ENGINE_SERVICE = "dfe-engine"
 SCHEMA_READY_CHECK = "schema"
+READY_STATUS = "ready"
 # The route that reports the pass. It arrived with schema control in engine
 # v1.21.0, so an engine that 404s it has no schema check to wait on.
 SCHEMA_STATUS_PATH = "/api/v1/system/schema"
@@ -805,7 +806,9 @@ def _schema_state() -> str | None:
     Read over the compose network, like every other engine call here, so a stack
     whose engine API is unpublished (DFE_ENGINE_API_EXTERNAL=false) still answers.
     The route is asked only when /readyz names no schema check at all, so an
-    engine that names one is judged on it and can never be skipped.
+    engine that names one is judged on it and can never be skipped. A body with
+    a status and no `checks` key is scalo-py's status-only body, where `ready`
+    needs every registered check to pass, the engine's schema check included.
     """
     try:
         _, body = _api_get_json(f"{ENGINE_NETWORK_ORIGIN}/readyz", timeout=5)
@@ -813,6 +816,10 @@ def _schema_state() -> str | None:
         return None
     if not isinstance(body, dict):
         return None
+    if "checks" not in body and "status" in body:
+        return (
+            SCHEMA_CONVERGED if body.get("status") == READY_STATUS else SCHEMA_PENDING
+        )
     checks = body.get("checks") or {}
     if SCHEMA_READY_CHECK in checks:
         return SCHEMA_CONVERGED if checks[SCHEMA_READY_CHECK] else SCHEMA_PENDING
@@ -862,8 +869,8 @@ def _wait_schema_converged() -> int:
     if state != SCHEMA_CONVERGED:
         _print(
             msg=f"FAIL  {ENGINE_SERVICE} did not report its schema converged within "
-            f"{SCHEMA_TIMEOUT_SECONDS:.0f}s -- GET {SCHEMA_STATUS_PATH} on the engine "
-            "carries the cause, object by object"
+            f"{SCHEMA_TIMEOUT_SECONDS:.0f}s -- GET {SCHEMA_STATUS_PATH} on the engine, "
+            "signed in, carries the cause, object by object"
         )
         return 1
     _print(msg=f"PASS  {ENGINE_SERVICE} reports its schema converged")

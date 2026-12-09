@@ -644,7 +644,11 @@ def _no_host_port(url, **kwargs):
 
 
 def _engine_answers(
-    monkeypatch: pytest.MonkeyPatch, *, readyz: dict, schema_status: int
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    readyz: dict,
+    schema_status: int,
+    readyz_status: int = 200,
 ) -> list[str]:
     """Serve /readyz and the schema route in-network; return the URLs asked."""
     asked: list[str] = []
@@ -655,7 +659,7 @@ def _engine_answers(
         url = json.loads(kwargs["env"][post.API_REQUEST_KEY])["url"]
         asked.append(url)
         if url.endswith("/readyz"):
-            return _completed(stdout=f"200\n{json.dumps(readyz)}")
+            return _completed(stdout=f"{readyz_status}\n{json.dumps(readyz)}")
         return _completed(stdout=f"{schema_status}\n{{}}")
 
     monkeypatch.setattr(post.subprocess, "run", _run)
@@ -743,6 +747,40 @@ def test_an_engine_serving_the_route_without_the_check_is_waited_on(
 
     assert post._schema_state() == post.SCHEMA_PENDING
     assert post._wait_schema_converged() == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "state"),
+    [
+        ("ready", 200, post.SCHEMA_CONVERGED),
+        ("not_ready", 503, post.SCHEMA_PENDING),
+        ("starting", 503, post.SCHEMA_PENDING),
+    ],
+)
+def test_a_status_only_readyz_is_judged_on_its_status_alone(
+    monkeypatch: pytest.MonkeyPatch, status: str, code: int, state: str
+) -> None:
+    """The route needs a login, so asking it would read a 401 as pending forever."""
+    asked = _engine_answers(
+        monkeypatch, readyz={"status": status}, readyz_status=code, schema_status=401
+    )
+
+    assert post._schema_state() == state
+    assert asked == ["http://dfe-engine:8000/readyz"]
+
+
+def test_an_engine_with_no_readyz_route_is_still_skipped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Engines before v1.7.2 serve no health router, so /readyz 404s with a detail body."""
+    _engine_answers(
+        monkeypatch,
+        readyz={"detail": "Not Found"},
+        readyz_status=404,
+        schema_status=404,
+    )
+
+    assert post._schema_state() == post.SCHEMA_UNSERVED
 
 
 def test_a_converged_schema_check_passes_without_asking_the_route(
