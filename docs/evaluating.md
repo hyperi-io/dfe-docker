@@ -26,16 +26,16 @@ come out the other. Everything else can wait.
 ## With only Docker
 
 ```bash
-docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:compose up -d
+docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:compose up -d -y
 docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:compose run --rm secrets-init login
 ```
 
-That is the `single` stack, as Compose project `dfe`, from a compose file each release publishes beside the dfe-docker image (`:compose-<version>` keeps to one release). The file names no secret: the stack mints them at first start into a volume of its own, which `down -v` deletes. Point your browser to http://localhost:3000 and log in with the name and password the second command prints. The console makes you change the password at first login. Every port it publishes listens on 127.0.0.1 only. `docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:compose down` stops it and keeps the data.
+That is the `single` stack, as Compose project `dfe`, from a compose file each release publishes beside the dfe-docker image (`:compose-<version>` keeps to one release). The file names no secret: the stack mints them at first start into a volume of its own, which `down -v` deletes. Point your browser to http://localhost:3000 and log in with the name and password the second command prints. The console makes you change the password at first login. `run` has no `-y`, so compose lists the variables the file reads before it runs and Enter carries on. Every port it publishes listens on 127.0.0.1 only. `docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:compose down` stops it and keeps the data.
 
 To choose your own, see [Choosing the admin login](#choosing-the-admin-login).
 
 ```bash
-docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:demo up -d
+docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:demo up -d -y
 docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:demo run --rm secrets-init login
 ```
 
@@ -76,7 +76,7 @@ The same command with `demo-stop` takes it out, which `docker compose down` need
 The published files take the admin's name and password from the shell, set `DFE_ADMIN_NAME` and `DFE_ADMIN_PASSWORD` in the shell that runs `up`. Both are optional.
 
 ```bash
-DFE_ADMIN_NAME=ada DFE_ADMIN_PASSWORD='a long passphrase' docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:compose up -d
+DFE_ADMIN_NAME=ada DFE_ADMIN_PASSWORD='a long passphrase' docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:compose up -d -y
 ```
 
 In PowerShell, set `$env:DFE_ADMIN_NAME` and `$env:DFE_ADMIN_PASSWORD` first. The login command then prints what you chose and the console still makes you change the password at first login. A password is 12 to 72 bytes of printable characters and is not `changeme`. A name starts with a letter or digit and holds letters, digits, `.`, `_` and `-`. A value the engine would refuse fails the secrets-init step and `docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:compose logs secrets-init` names the variable. Typed on a command line, the password stays in your shell history and it stays in the stopped secrets-init container's environment, where `docker inspect` shows it, until `down` removes the container.
