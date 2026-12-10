@@ -587,7 +587,8 @@ services:
     profiles: ["otel"]
     restart: unless-stopped
     extends: {file: compose/limits.yml, service: limits-sidecar}
-    command: ["--config=/etc/otelcol/config.yaml"]
+    # kafka.yaml only where the profile names a broker, so a gRPC stack scrapes none
+    command: --config=/etc/otelcol/config.yaml ${DFE_KAFKA_BOOTSTRAP_SERVERS:+--config=/etc/otelcol/kafka.yaml}
     ports:
       - ${DFE_BIND_HOST:-127.0.0.1}:${DFE_OTEL_HEALTH_PORT:-13133}:13133
       - ${DFE_BIND_HOST:-127.0.0.1}:${DFE_OTEL_FLUENT_PORT:-24224}:24224
@@ -596,18 +597,26 @@ services:
       CLICKHOUSE_PASSWORD: ${DFE_OTEL_WRITER_CLICKHOUSE_PASSWORD:-}
       CLICKHOUSE_PORT: ${CLICKHOUSE_EXTERNAL_NATIVE_PORT:-9000}
       CLICKHOUSE_USERNAME: dfe_otel_writer
+      DFE_KAFKA_BOOTSTRAP_SERVERS: ${DFE_KAFKA_BOOTSTRAP_SERVERS:-}
       DFE_OTEL_COLLECTOR_LOG_LEVEL: ${DFE_OTEL_COLLECTOR_LOG_LEVEL:-warn}
       DFE_OTEL_DATABASE: ${DFE_OTEL_DATABASE:-dfe}
       DFE_USAGE_CPU_LIMITS: ${DFE_USAGE_CPU_LIMITS:-}
       DFE_USAGE_NODE_NAME: ${DFE_USAGE_NODE_NAME:-docker-host}
     volumes:
       - ./config/otel-collector/config.yaml:/etc/otelcol/config.yaml:ro
+      - ./config/otel-collector/kafka.yaml:/etc/otelcol/kafka.yaml:ro
       - /proc:/hostfs/proc:ro
     depends_on:
       clickhouse:
         condition: service_healthy
         required: false
       dfe-engine:
+        condition: service_healthy
+        required: false
+      kafka-apache:
+        condition: service_healthy
+        required: false
+      kafka-redpanda:
         condition: service_healthy
         required: false
 
