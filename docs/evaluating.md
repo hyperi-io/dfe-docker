@@ -25,6 +25,8 @@ come out the other. Everything else can wait.
 
 ## With only Docker
 
+Before each command Compose lists the variables the file reads and asks to proceed. Enter carries on. With no terminal it cancels.
+
 ```bash
 docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:compose up -d
 docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:compose run --rm secrets-init login
@@ -39,7 +41,7 @@ docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:demo up -d
 docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:demo run --rm secrets-init login
 ```
 
-The demo is the same stack as its own project (`dfe-demo`) and nothing to set up. At first start it seeds the demo's sources, dashboards and saved searches, then streams the Cisco ASA and FortiGate syslog below without stopping, beside two fetchers. It takes the same ports, so stop the stack above first. `docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:demo down -v` removes all of it.
+The demo is the same stack as its own project (`dfe-demo`). At first start it seeds the demo's sources, dashboards and saved searches, then streams the Cisco ASA and FortiGate syslog below without stopping, beside two fetchers. It takes the same ports, so stop the stack above first. `docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:demo down -v` removes all of it.
 
 Three more demos take the same two commands with the tag swapped, each as its own project on the same ports, so run one at a time: `:demo-cyber` (identity, EDR and firewall events, with the rules and hunts a SOC runs over them), `:demo-theatre` (live air and sea tracks, the picture as it is now and as it was) and `:demo-telco` (BGP updates, RAN KPIs and core probes, what a NOC watches).
 
