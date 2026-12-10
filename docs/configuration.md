@@ -336,7 +336,7 @@ The engine reads its settings under `DFE_ENGINE_`, so `env/engine.env` takes tho
 | `DFE_ENGINE_CLICKHOUSE_DEFAULT_TTL_DAYS`         | In `env/engine.env`. Days every time-series table keeps rows, the OTel tables included. 0 disables the default TTL and a source or dfe-schemas TTL overrides it | `90`                                                                |
 | `DFE_ENGINE_API_METRICS_BACKEND`                 | In `env/engine.env`. Metrics backend of dfe-engine. `opentelemetry` is dual (push + `/metrics`) | `opentelemetry`                                                     |
 
-A compose file published for `docker compose -f oci://` reads two more, from the shell that runs `up` and nowhere else. `docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:compose run --rm secrets-init login` prints the login the stack holds.
+A compose file published for `docker compose -f oci://` reads two more, from the shell that runs `up` and nowhere else. The demo file reads a third, `DFE_SRC_REMOTE`, a mirror or authenticated remote for its transform fetch. `docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:compose run --rm secrets-init login` prints the login the stack holds.
 
 | Variable                                         | Use                                                                                  | Default                                                             |
 |--------------------------------------------------|--------------------------------------------------------------------------------------|---------------------------------------------------------------------|

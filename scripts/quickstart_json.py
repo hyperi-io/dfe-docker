@@ -137,6 +137,8 @@ def _compose_texts() -> list[str]:
 def _notes(*, console: str, image: str) -> dict[str, str]:
     """What the quickstart tells someone once each command has run."""
     login = (
+        "Before each command Compose lists the variables the file reads and asks "
+        "to proceed. Enter carries on. "
         f"Point your browser to {console} and log in with the name and password the "
         "second command prints. The console makes you change it at first login."
     )

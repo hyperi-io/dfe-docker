@@ -18,7 +18,7 @@ It consumes the same images from the same registry as the Kubernetes path, pinne
 
 ## Quick start
 
-With only Docker, at the `min_engine` and `min_compose` each release's `quickstart.json` names, on macOS, Linux or Windows:
+With only Docker, at the `min_engine` and `min_compose` each release's `quickstart.json` names, on macOS, Linux or Windows. Before each command Compose lists the variables the file reads and asks to proceed. Enter carries on. With no terminal it cancels.
 
 ```bash
 docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:compose up -d
@@ -27,7 +27,7 @@ docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:compose run --rm secrets-in
 
 The default stack idles at about 2.5 GB of RAM. Its memory limits are sized for a 16 GB box, see [configuration](docs/configuration.md).
 
-Point your browser to http://localhost:3000 and log in with the name and password the second command prints. The console makes you change it at first login. Compose lists the variables the file reads before each command and asks to proceed. Enter carries on, and with no terminal it cancels. To choose your own, see [evaluating](docs/evaluating.md). The demo is a throwaway stack of its own that seeds its sources and streams firewall syslog through them beside two fetchers:
+Point your browser to http://localhost:3000 and log in with the name and password the second command prints. The console makes you change it at first login. To choose your own, see [evaluating](docs/evaluating.md). The demo is a throwaway stack of its own that seeds its sources and streams firewall syslog through them beside two fetchers:
 
 ```bash
 docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:demo up -d
