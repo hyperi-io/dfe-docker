@@ -142,13 +142,13 @@ class TestPublished:
         )
         assert engine["environment"][publish_compose.HOSTED_INSTANCES_KEY] == ""
         assert engine["environment"][publish_compose.APPLY_COMMAND_KEY] == (
-            "docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:compose up -d -y "
+            "docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:compose up -d "
             "--force-recreate {service}"
         )
         # No env/engine.env here: secrets-init stores the new password
         assert engine["environment"][publish_compose.ROTATION_COMMAND_KEY] == (
             "DFE_ADMIN_PASSWORD='<new password>' docker compose -f "
-            "oci://ghcr.io/hyperi-io/dfe-docker:compose up -d -y --force-recreate "
+            "oci://ghcr.io/hyperi-io/dfe-docker:compose up -d --force-recreate "
             "secrets-init dfe-engine"
         )
         assert engine["deploy"] == {"resources": {"limits": {"cpus": 2}}}
@@ -769,7 +769,7 @@ class TestDemoOverlay:
         assert services["dfe-engine"]["environment"][
             publish_compose.APPLY_COMMAND_KEY
         ] == (
-            "docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:demo up -d -y "
+            "docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:demo up -d "
             "--force-recreate {service}"
         )
 
@@ -847,12 +847,12 @@ class TestDemoOverlay:
         engine = services["dfe-engine"]["environment"]
         assert engine[publish_compose.HOSTED_INSTANCES_KEY] == ""
         assert engine[publish_compose.APPLY_COMMAND_KEY] == (
-            "docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:demo-cyber up -d -y "
+            "docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:demo-cyber up -d "
             "--force-recreate {service}"
         )
         assert engine[publish_compose.ROTATION_COMMAND_KEY] == (
             "DFE_ADMIN_PASSWORD='<new password>' docker compose -f "
-            "oci://ghcr.io/hyperi-io/dfe-docker:demo-cyber up -d -y --force-recreate "
+            "oci://ghcr.io/hyperi-io/dfe-docker:demo-cyber up -d --force-recreate "
             "secrets-init dfe-engine"
         )
 

@@ -50,11 +50,11 @@ def test_schema_2_lists_the_packs_in_directory_order(tmp_path: Path) -> None:
     for pack in packs:
         tag = f"demo-{pack['name']}"
         assert pack["latest"] == [
-            f"docker compose -f oci://{IMAGE}:{tag} up -d -y",
+            f"docker compose -f oci://{IMAGE}:{tag} up -d",
             f"docker compose -f oci://{IMAGE}:{tag} run --rm secrets-init login",
         ]
         assert pack["pinned"] == [
-            f"docker compose -f oci://{IMAGE}:{tag}-1.2.3 up -d -y",
+            f"docker compose -f oci://{IMAGE}:{tag}-1.2.3 up -d",
             f"docker compose -f oci://{IMAGE}:{tag}-1.2.3 run --rm secrets-init login",
         ]
     assert (
@@ -153,11 +153,11 @@ def test_a_release_document_from_the_committed_files() -> None:
         "title": "Cyber",
         "use_case": "/solutions/security-monitoring/",
         "latest": [
-            "docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:demo-cyber up -d -y",
+            "docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:demo-cyber up -d",
             "docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:demo-cyber run --rm secrets-init login",
         ],
         "pinned": [
-            "docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:demo-cyber-9.9.9 up -d -y",
+            "docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:demo-cyber-9.9.9 up -d",
             "docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:demo-cyber-9.9.9 run --rm secrets-init login",
         ],
     }
@@ -167,7 +167,7 @@ def test_a_release_document_from_the_committed_files() -> None:
         for form, suffix in (("latest", ""), ("pinned", "-9.9.9")):
             ref = f"ghcr.io/hyperi-io/dfe-docker:demo-{pack['name']}{suffix}"
             assert pack[form] == [
-                f"docker compose -f oci://{ref} up -d -y",
+                f"docker compose -f oci://{ref} up -d",
                 f"docker compose -f oci://{ref} run --rm secrets-init login",
             ]
     assert [entry["name"] for entry in document["profiles"]] == [default]
@@ -176,21 +176,21 @@ def test_a_release_document_from_the_committed_files() -> None:
     assert {key: document[key] for key in ("up", "demo")} == {
         "up": {
             "latest": [
-                "docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:compose up -d -y",
+                "docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:compose up -d",
                 "docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:compose run --rm secrets-init login",
             ],
             "pinned": [
-                "docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:compose-9.9.9 up -d -y",
+                "docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:compose-9.9.9 up -d",
                 "docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:compose-9.9.9 run --rm secrets-init login",
             ],
         },
         "demo": {
             "latest": [
-                "docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:demo up -d -y",
+                "docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:demo up -d",
                 "docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:demo run --rm secrets-init login",
             ],
             "pinned": [
-                "docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:demo-9.9.9 up -d -y",
+                "docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:demo-9.9.9 up -d",
                 "docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:demo-9.9.9 run --rm secrets-init login",
             ],
         },

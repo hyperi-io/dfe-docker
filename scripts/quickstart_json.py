@@ -162,7 +162,7 @@ def _notes(*, console: str, image: str) -> dict[str, str]:
 def _start_commands(*, ref: str) -> list[str]:
     """The command that starts a published file, then the one that prints its console login."""
     return [
-        _compose_command(ref=ref, verb="up -d -y"),
+        _compose_command(ref=ref, verb="up -d"),
         _compose_command(ref=ref, verb=LOGIN_VERB),
     ]
 
