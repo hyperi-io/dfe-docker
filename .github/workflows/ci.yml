@@ -384,8 +384,8 @@ jobs:
       - name: Build the image
         run: docker build --file docker/dfe-docker.Dockerfile --build-arg "IMAGE=$IMAGE" --tag "$IMAGE" .
 
-      # The image is local, so its digest is the one finding allowed
-      - name: Generate and check the published files
+      # The image is local, so its digest is the one finding allowed. --dry-run runs the release's `docker compose publish` over each file and pushes nothing. A field it can't decode fails this step.
+      - name: Generate, check and dry-run publish the files
         env:
           PACK: ${{ matrix.pack }}
         run: |
@@ -394,7 +394,7 @@ jobs:
           if [ "$PACK" != demo ]; then
             pack=(--pack "${PACK#demo-}")
           fi
-          python3 scripts/publish_compose.py --image "$IMAGE" --out-dir "$RUNNER_TEMP/compose" "${pack[@]}"
+          python3 scripts/publish_compose.py --dry-run --image "$IMAGE" --out-dir "$RUNNER_TEMP/compose" "${pack[@]}"
           echo "COMPOSE_DIR=$RUNNER_TEMP/compose" >> "$GITHUB_ENV"
 
       # The demo file holds the whole stack plus the demo
