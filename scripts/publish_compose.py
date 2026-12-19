@@ -917,7 +917,7 @@ def demo_roles(*, events: Path, sources: Path) -> dict[str, list[str]]:
 
 
 def findings(*, model: Mapping, text: str) -> dict[str, list[str]]:
-    """What stops a file publishing or running from `-f oci://` with no question beyond the chosen-login and feed variables and nothing off loopback, by kind."""
+    """What stops a file publishing or running from `-f oci://` with no question beyond the chosen-login, broker-memory and feed variables and nothing off loopback, by kind."""
     secrets_service = (model["services"].get(SECRETS_SERVICE)) or ({})
     secrets_env = (secrets_service.get("environment")) or ({})
     feed_service = (model["services"].get(DEMO_FEED_SERVICE)) or ({})
