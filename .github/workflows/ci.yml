@@ -319,7 +319,8 @@ jobs:
   demo-packs:
     name: Demo Packs
     runs-on: ubuntu-26.04
-    timeout-minutes: 5
+    # Outlasts one stalled checkout fetch, which times out at 300s and retries.
+    timeout-minutes: 10
     outputs:
       dirs: ${{ steps.list.outputs.dirs }}
     steps:

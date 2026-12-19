@@ -85,6 +85,16 @@ In PowerShell, set `$env:DFE_ADMIN_NAME` and `$env:DFE_ADMIN_PASSWORD` first. Th
 
 The volume keeps the login, so a later `up` with neither variable set leaves it alone. A new password replaces the stored one and the engine reads it when it next starts, so add `up -d --force-recreate secrets-init dfe-engine` to the command that sets it. A new name adds that account and the old one stays.
 
+## Raising the broker's memory
+
+`DFE_BROKER_MEMORY` is the one resource limit the published files keep, the stack, the demo and every demo pack, beside the admin login. The demo files keep `DFE_SRC_REMOTE` too. It defaults to `2560M`, the broker's container limit. The broker gets that limit less the host's `vm.min_free_kbytes` reserve, so a host with a large reserve can leave it under the 512M floor and the broker refuses to start. Its log names the value to set. Set it in the shell that runs `up`, with the same value on every later `up` or the broker is recreated at the default:
+
+```bash
+DFE_BROKER_MEMORY=5G docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:demo up -d
+```
+
+Every other limit stays at its published value. The full list is in [configuration](configuration.md).
+
 ## Getting it running
 
 ```bash

@@ -26,6 +26,7 @@ from _common import REPO_ROOT, demo_pack_dir, demo_pack_names
 COLLECTOR_CONFIG = "config/otel-collector/config.yaml"
 CHOSEN_NAME = "${DFE_ADMIN_NAME:-}"
 CHOSEN_PASSWORD = "${DFE_ADMIN_PASSWORD:-}"
+BROKER_MEMORY = "${DFE_BROKER_MEMORY:-2560M}"
 SYSLOG_LINE = "%ASA-6-302013: x\n"
 BEATS_LINE = '{"data_stream": {"dataset": "okta.system"}, "message": "{}"}\n'
 # The committed packs with sources to seed
@@ -163,6 +164,48 @@ class TestPublished:
         assert model["configs"]["config-proxy-envoy.yaml"] == {
             "content": "path: $${HOME}\n"
         }
+
+    @pytest.mark.parametrize(
+        ("service", "kept"),
+        [
+            ("kafka-redpanda", BROKER_MEMORY),
+            ("kafka-apache", BROKER_MEMORY),
+            ("clickhouse", "2684354560"),
+        ],
+    )
+    def test_only_the_broker_keeps_its_memory_limit_as_a_variable(
+        self, tmp_path: Path, service: str, kept: str
+    ) -> None:
+        tree = _tree(root=tmp_path)
+        model = _model(tree=tree)
+        model["services"][service] = {
+            "deploy": {"resources": {"limits": {"memory": "2684354560"}}}
+        }
+
+        published = publish_compose.published(
+            container_prefix="", model=model, name="dfe", tree=tree
+        )
+
+        limits = published["services"][service]["deploy"]["resources"]["limits"]
+        assert limits["memory"] == kept
+
+    def test_refuses_a_broker_with_no_memory_limit_to_keep(
+        self, tmp_path: Path
+    ) -> None:
+        tree = _tree(root=tmp_path)
+        model = _model(tree=tree)
+        model["services"]["kafka-redpanda"] = {}
+
+        with pytest.raises(publish_compose.PublishError, match="no memory limit"):
+            publish_compose.published(
+                container_prefix="", model=model, name="dfe", tree=tree
+            )
+
+    def test_the_kept_default_is_the_one_limits_yml_sets(self) -> None:
+        limits = (REPO_ROOT / "compose" / "limits.yml").read_text(encoding="utf-8")
+
+        assert f"memory: {BROKER_MEMORY}\n" in limits
+        assert publish_compose.BROKER_MEMORY == BROKER_MEMORY
 
     def test_a_bound_directory_becomes_one_config_per_file(
         self, tmp_path: Path
@@ -392,6 +435,69 @@ class TestFindings:
         found = publish_compose.findings(model=model, text=f"DFE_SRC_REMOTE: {value}\n")
 
         assert len(found["interpolation"]) == hits
+
+    @pytest.mark.parametrize(
+        ("service", "memory", "hits"),
+        [
+            ("kafka-redpanda", BROKER_MEMORY, 0),
+            ("kafka-apache", BROKER_MEMORY, 0),
+            ("kafka-redpanda", "${DFE_BROKER_MEMORY}", 1),
+            ("kafka-redpanda", "${DFE_BROKER_MEMORY:-4G}", 1),
+            ("kafka-redpanda", "${DFE_CLICKHOUSE_MEMORY:-2560M}", 1),
+            ("clickhouse", BROKER_MEMORY, 1),
+            ("dfe-engine", BROKER_MEMORY, 1),
+        ],
+    )
+    def test_only_the_broker_may_read_its_memory_limit_from_the_shell(
+        self, service: str, memory: str, hits: int
+    ) -> None:
+        model = {
+            "services": {
+                service: {
+                    "deploy": {"resources": {"limits": {"memory": memory}}},
+                    "image": "x@sha256:" + "0" * 64,
+                }
+            }
+        }
+
+        found = publish_compose.findings(
+            model=model, text=f"{service}: memory: {memory}\n"
+        )
+
+        assert len(found["interpolation"]) == hits
+
+    @pytest.mark.parametrize(
+        ("other", "code"),
+        [("", 0), ("    HOME_DIR: ${HOME}\n", 1)],
+        ids=["broker-memory-alone", "any-other-interpolation"],
+    )
+    def test_check_accepts_the_broker_memory_and_refuses_any_other_interpolation(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        other: str,
+        tmp_path: Path,
+        code: int,
+    ) -> None:
+        model = {
+            "services": {
+                "kafka-redpanda": {
+                    "deploy": {"resources": {"limits": {"memory": BROKER_MEMORY}}},
+                    "image": "x@sha256:" + "0" * 64,
+                }
+            }
+        }
+        published = tmp_path / "dfe-demo.yaml"
+        published.write_text(
+            f"services:\n  kafka-redpanda:\n    deploy:\n      resources:\n        limits:\n          memory: {BROKER_MEMORY}\n    environment:\n{other}",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(publish_compose, "_file_model", lambda *, path: model)
+
+        result = publish_compose._check(paths=[published], require_digests=True)
+
+        assert result == code
+        assert ("FAIL" in capsys.readouterr().err) == bool(code)
 
     @pytest.mark.parametrize(
         ("where", "refused"),
