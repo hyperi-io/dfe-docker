@@ -27,6 +27,7 @@ COLLECTOR_CONFIG = "config/otel-collector/config.yaml"
 CHOSEN_NAME = "${DFE_ADMIN_NAME:-}"
 CHOSEN_PASSWORD = "${DFE_ADMIN_PASSWORD:-}"
 BROKER_MEMORY = "${DFE_BROKER_MEMORY:-2560M}"
+BROKER_BYTES = "2684354560"
 SYSLOG_LINE = "%ASA-6-302013: x\n"
 BEATS_LINE = '{"data_stream": {"dataset": "okta.system"}, "message": "{}"}\n'
 # The committed packs with sources to seed
@@ -166,20 +167,15 @@ class TestPublished:
         }
 
     @pytest.mark.parametrize(
-        ("service", "kept"),
-        [
-            ("kafka-redpanda", BROKER_MEMORY),
-            ("kafka-apache", BROKER_MEMORY),
-            ("clickhouse", "2684354560"),
-        ],
+        "service", ["kafka-redpanda", "kafka-apache", "clickhouse"]
     )
-    def test_only_the_broker_keeps_its_memory_limit_as_a_variable(
-        self, tmp_path: Path, service: str, kept: str
+    def test_a_memory_limit_stays_the_size_compose_resolved(
+        self, tmp_path: Path, service: str
     ) -> None:
         tree = _tree(root=tmp_path)
         model = _model(tree=tree)
         model["services"][service] = {
-            "deploy": {"resources": {"limits": {"memory": "2684354560"}}}
+            "deploy": {"resources": {"limits": {"memory": BROKER_BYTES}}}
         }
 
         published = publish_compose.published(
@@ -187,25 +183,7 @@ class TestPublished:
         )
 
         limits = published["services"][service]["deploy"]["resources"]["limits"]
-        assert limits["memory"] == kept
-
-    def test_refuses_a_broker_with_no_memory_limit_to_keep(
-        self, tmp_path: Path
-    ) -> None:
-        tree = _tree(root=tmp_path)
-        model = _model(tree=tree)
-        model["services"]["kafka-redpanda"] = {}
-
-        with pytest.raises(publish_compose.PublishError, match="no memory limit"):
-            publish_compose.published(
-                container_prefix="", model=model, name="dfe", tree=tree
-            )
-
-    def test_the_kept_default_is_the_one_limits_yml_sets(self) -> None:
-        limits = (REPO_ROOT / "compose" / "limits.yml").read_text(encoding="utf-8")
-
-        assert f"memory: {BROKER_MEMORY}\n" in limits
-        assert publish_compose.BROKER_MEMORY == BROKER_MEMORY
+        assert limits["memory"] == BROKER_BYTES
 
     def test_a_bound_directory_becomes_one_config_per_file(
         self, tmp_path: Path
@@ -439,16 +417,15 @@ class TestFindings:
     @pytest.mark.parametrize(
         ("service", "memory", "hits"),
         [
-            ("kafka-redpanda", BROKER_MEMORY, 0),
-            ("kafka-apache", BROKER_MEMORY, 0),
+            ("kafka-redpanda", BROKER_BYTES, 0),
+            ("kafka-apache", BROKER_BYTES, 0),
+            ("kafka-redpanda", BROKER_MEMORY, 1),
+            ("kafka-apache", BROKER_MEMORY, 1),
             ("kafka-redpanda", "${DFE_BROKER_MEMORY}", 1),
-            ("kafka-redpanda", "${DFE_BROKER_MEMORY:-4G}", 1),
-            ("kafka-redpanda", "${DFE_CLICKHOUSE_MEMORY:-2560M}", 1),
             ("clickhouse", BROKER_MEMORY, 1),
-            ("dfe-engine", BROKER_MEMORY, 1),
         ],
     )
-    def test_only_the_broker_may_read_its_memory_limit_from_the_shell(
+    def test_no_service_may_read_its_memory_limit_from_the_shell(
         self, service: str, memory: str, hits: int
     ) -> None:
         model = {
@@ -467,29 +444,29 @@ class TestFindings:
         assert len(found["interpolation"]) == hits
 
     @pytest.mark.parametrize(
-        ("other", "code"),
-        [("", 0), ("    HOME_DIR: ${HOME}\n", 1)],
-        ids=["broker-memory-alone", "any-other-interpolation"],
+        ("memory", "code"),
+        [(BROKER_BYTES, 0), (BROKER_MEMORY, 1)],
+        ids=["resolved-size", "variable"],
     )
-    def test_check_accepts_the_broker_memory_and_refuses_any_other_interpolation(
+    def test_check_refuses_a_file_whose_memory_limit_is_a_variable(
         self,
         capsys: pytest.CaptureFixture[str],
         monkeypatch: pytest.MonkeyPatch,
-        other: str,
+        memory: str,
         tmp_path: Path,
         code: int,
     ) -> None:
         model = {
             "services": {
                 "kafka-redpanda": {
-                    "deploy": {"resources": {"limits": {"memory": BROKER_MEMORY}}},
+                    "deploy": {"resources": {"limits": {"memory": memory}}},
                     "image": "x@sha256:" + "0" * 64,
                 }
             }
         }
         published = tmp_path / "dfe-demo.yaml"
         published.write_text(
-            f"services:\n  kafka-redpanda:\n    deploy:\n      resources:\n        limits:\n          memory: {BROKER_MEMORY}\n    environment:\n{other}",
+            f"services:\n  kafka-redpanda:\n    deploy:\n      resources:\n        limits:\n          memory: {memory}\n",
             encoding="utf-8",
         )
         monkeypatch.setattr(publish_compose, "_file_model", lambda *, path: model)
@@ -1170,6 +1147,109 @@ class TestTags:
             )
             == expected
         )
+
+
+class TestDryRunPublish:
+    @pytest.mark.parametrize(
+        ("dry_run", "flags"),
+        [
+            (True, ["--dry-run", "--yes", "--with-env"]),
+            (False, ["--yes", "--with-env"]),
+        ],
+        ids=["dry-run", "push"],
+    )
+    def test_compose_gets_its_dry_run_flag_only_when_asked(
+        self,
+        dry_run: bool,
+        flags: list[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        calls = []
+        monkeypatch.setattr(
+            publish_compose,
+            "_compose",
+            lambda *, args, cwd: calls.append(args) or "",
+        )
+        file = tmp_path / "dfe.yaml"
+
+        publish_compose._publish(
+            dry_run=dry_run,
+            files={"compose": file},
+            moving=False,
+            release="1.0.5",
+            repository="registry.example/dfe-docker",
+        )
+
+        assert calls == [
+            [
+                "-f",
+                str(file.resolve()),
+                "publish",
+                *flags,
+                "registry.example/dfe-docker:compose-1.0.5",
+            ]
+        ]
+
+    def test_main_dry_run_takes_an_image_not_pinned_by_digest_and_pushes_nothing(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        seen = {}
+        monkeypatch.setattr(
+            publish_compose, "_generate", lambda **_: {"compose": tmp_path / "x.yaml"}
+        )
+        monkeypatch.setattr(
+            publish_compose,
+            "_check",
+            lambda *, paths, require_digests: seen.update(digests=require_digests) or 0,
+        )
+        monkeypatch.setattr(
+            publish_compose, "_publish", lambda **kwargs: seen.update(publish=kwargs)
+        )
+
+        code = publish_compose.main(argv=["--dry-run", "--stack", "2.2.5"])
+
+        assert code == 0
+        assert seen["digests"] is False
+        assert seen["publish"]["dry_run"] is True
+        assert seen["publish"]["release"] == "dry-run"
+        assert seen["publish"]["repository"] == publish_compose.DEFAULT_IMAGE
+
+    def test_main_fails_on_a_file_compose_will_not_publish(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        def refuse(**_: object) -> None:
+            raise publish_compose.PublishError("invalid size")
+
+        monkeypatch.setattr(
+            publish_compose, "_generate", lambda **_: {"compose": tmp_path / "x.yaml"}
+        )
+        monkeypatch.setattr(publish_compose, "_check", lambda **_: 0)
+        monkeypatch.setattr(publish_compose, "_publish", refuse)
+
+        code = publish_compose.main(argv=["--dry-run", "--stack", "2.2.5"])
+
+        assert code == 1
+        assert "invalid size" in capsys.readouterr().err
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["--dry-run", "--publish", "registry.example/x", "--release", "1"],
+            ["--dry-run", "--check", "dfe.yaml"],
+        ],
+        ids=["publish", "check"],
+    )
+    def test_main_refuses_a_dry_run_that_also_publishes_or_checks(
+        self, argv: list[str]
+    ) -> None:
+        with pytest.raises(SystemExit) as exited:
+            publish_compose.main(argv=argv)
+
+        assert exited.value.code == 2
 
 
 CH_SECRET = "c" * 24

@@ -87,10 +87,19 @@ The volume keeps the login, so a later `up` with neither variable set leaves it 
 
 ## Raising the broker's memory
 
-`DFE_BROKER_MEMORY` is the one resource limit the published files keep, the stack, the demo and every demo pack, beside the admin login. The demo files keep `DFE_SRC_REMOTE` too. It defaults to `2560M`, the broker's container limit. The broker gets that limit less the host's `vm.min_free_kbytes` reserve, so a host with a large reserve can leave it under the 512M floor and the broker refuses to start. Its log names the value to set. Set it in the shell that runs `up`, with the same value on every later `up` or the broker is recreated at the default:
+A published file fixes the broker's memory limit at `2560M` because `docker compose publish` rejects a variable in a limit. The broker gets that limit less the host's `vm.min_free_kbytes` reserve, so a host with a large reserve can leave it under the 512M floor and the broker refuses to start. Its log names the figure as `DFE_BROKER_MEMORY`. Put that figure in `memory` in a file called `broker-memory.yaml` and add the file after the published one on every `up`, or the broker is recreated at `2560M`:
+
+```yaml
+services:
+  kafka-redpanda:
+    deploy:
+      resources:
+        limits:
+          memory: 5G
+```
 
 ```bash
-DFE_BROKER_MEMORY=5G docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:demo up -d
+docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:demo -f broker-memory.yaml up -d
 ```
 
 Every other limit stays at its published value. The full list is in [configuration](configuration.md).
