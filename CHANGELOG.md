@@ -3,6 +3,26 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [1.0.15](https://github.com/hyperi-io/dfe-docker/compare/v1.0.14...v1.0.15) (2026-12-19)
+
+### Bug Fixes
+
+* **ci:** free runner disk and fetch the demo's private repo ([9e1ccb7](https://github.com/hyperi-io/dfe-docker/commit/9e1ccb76b7238ac96ed0d88b21b885c2659eb113))
+* **ci:** pull images before starting the stack ([5e2ba49](https://github.com/hyperi-io/dfe-docker/commit/5e2ba4964c8ad43e269c9398bc55c25e1d87df63))
+* **ci:** read private sibling repos with the CI tools App ([b022eb0](https://github.com/hyperi-io/dfe-docker/commit/b022eb0d07fef1b7bb4617653d88ba9366d1e81e))
+* **demo:** check theatre hunts on captured polls only ([135be35](https://github.com/hyperi-io/dfe-docker/commit/135be35f4880d69c6e2d3219533071cd6b814b11))
+* **demo:** give each demo hunt a detection floor ([1b54e72](https://github.com/hyperi-io/dfe-docker/commit/1b54e7282849299947d164aea403108c1a8929a4))
+* **demo:** install the pack's rules and hunts on make demo ([af3105a](https://github.com/hyperi-io/dfe-docker/commit/af3105ad80b3c830222a8be2d7ef069a526e498e))
+* **deps:** move dfe-docker to Python 3.15 ([0a47a61](https://github.com/hyperi-io/dfe-docker/commit/0a47a611d4304d96f42d02fc3611f3d21a6e13cb))
+* **deps:** update dfe-docker's image pins ([3f5a140](https://github.com/hyperi-io/dfe-docker/commit/3f5a1400f55029ed1e90eee16b47f1ecd6979bcd))
+* **docs:** document the variables prompt on published files ([99e21cd](https://github.com/hyperi-io/dfe-docker/commit/99e21cd74edb3e316b81a2c84322d566f40d49d9))
+* **e2e:** run the search-rule hunt through the engine API ([53b3e18](https://github.com/hyperi-io/dfe-docker/commit/53b3e18080f24f92e828edaed6112fa5429a8798))
+* **otel:** scrape Kafka metrics on profiles with a broker ([187e7a3](https://github.com/hyperi-io/dfe-docker/commit/187e7a37b6643d5d0933d42fb42748c1c8cb440e))
+* **post:** clear hunt and routing rows POST leaves ([3096a85](https://github.com/hyperi-io/dfe-docker/commit/3096a85fd417339bb98caaf6c391fa7ea01d844e))
+* **post:** use /readyz status when there are no checks ([de74655](https://github.com/hyperi-io/dfe-docker/commit/de7465516d6587c5052c5c7e57eede56823e763c))
+* **publish:** keep DFE_BROKER_MEMORY in published packs ([9388d8f](https://github.com/hyperi-io/dfe-docker/commit/9388d8f47d0170b7f1b7ac7914ecd67e48426d90))
+* **tls:** serve the console over TLS 1.3 by default ([74da437](https://github.com/hyperi-io/dfe-docker/commit/74da437fa1aa2e5291dce14705c128fd7f057420))
+
 ## [1.0.13](https://github.com/hyperi-io/dfe-docker/compare/v1.0.12...v1.0.13) (2026-11-22)
 
 ### Bug Fixes
