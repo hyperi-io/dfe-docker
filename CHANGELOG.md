@@ -3,6 +3,12 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [1.0.16](https://github.com/hyperi-io/dfe-docker/compare/v1.0.15...v1.0.16) (2026-12-19)
+
+### Bug Fixes
+
+* **publish:** publish the broker limit as a size ([e944e99](https://github.com/hyperi-io/dfe-docker/commit/e944e9928ba1b2e0b47d24da571eb7ed5f2ed4ba))
+
 ## [1.0.15](https://github.com/hyperi-io/dfe-docker/compare/v1.0.14...v1.0.15) (2026-12-19)
 
 ### Bug Fixes
