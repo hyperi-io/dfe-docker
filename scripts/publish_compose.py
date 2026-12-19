@@ -17,8 +17,8 @@ Each is generated, never edited. The tree the dfe-docker image carries is copied
 
 - every bind mount of a file in the tree becomes a compose config with the file inline, `$` escaped, at the same target. The engine's env/ directory, which nothing outside a checkout reads, is dropped with the setting that names it. The collector's host /proc goes and it reads its own, which shows the host's CPUs.
 - no secret ships. Every environment value holding one the scratch install minted leaves the file and a secrets-init one-shot (scripts/secrets_init.py) mints it on the host at first start into the stack's own volume. Each service that read one gets a directory of that volume holding only its own, read-only and either a shell that sources its env file before it execs the image's own command or, for the collector, which has no shell, its config's file provider.
-- every published port binds to 127.0.0.1 and no profile, env_file or other interpolation is left. `-f oci://` asks only about the chosen-login and feed variables below. Its default answer carries on.
-- the admin's issued password is minted like the rest and `docker compose -f oci://... run --rm secrets-init login` prints it. A person may choose the admin's name and password with DFE_ADMIN_NAME and DFE_ADMIN_PASSWORD in the shell that runs `up`. They and DFE_SRC_REMOTE on demo-feed, a mirror or authenticated remote for its transform fetch, are the only interpolations the file keeps, and nothing else in it reads the shell.
+- every published port binds to 127.0.0.1 and no profile, env_file or other interpolation is left. `-f oci://` asks only about the chosen-login, feed and broker memory variables below. Its default answer carries on.
+- the admin's issued password is minted like the rest and `docker compose -f oci://... run --rm secrets-init login` prints it. A person may choose the admin's name and password with DFE_ADMIN_NAME and DFE_ADMIN_PASSWORD in the shell that runs `up`. They, DFE_SRC_REMOTE on demo-feed (a mirror or authenticated remote for its transform fetch) and DFE_BROKER_MEMORY on the broker, which a host with a large kernel memory reserve raises, are the only interpolations the file keeps, and nothing else in it reads the shell.
 
 The stack file is project `dfe`. The demo file is that model with the intake's transform instance declared, its own project `dfe-demo` and containers prefixed `demo-`, plus the demo overlay: one-shots that seed its sources and console through scripts/demo_seed.py, the syslog stream `make demo` runs and the archive pruner. dfe-receiver, dfe-fetcher and the instance start once the sources exist. Each file tells the engine which per-source instances it runs (DFE_ENGINE_DEPLOYMENT_HOSTED_INSTANCES), none for the stack file, so a source needing any other is refused at save. secrets-init and the demo's helpers run the dfe-docker image --image names.
 
@@ -141,6 +141,10 @@ CHOSEN_LOGIN = {
 # The demo feed's clone remote, unset by default
 DEMO_FEED_SERVICE = "demo-feed"
 CHOSEN_FEED_REMOTE = {demo.SRC_REMOTE_KEY: f"${{{demo.SRC_REMOTE_KEY}:-}}"}
+# The broker's memory limit keeps the variable limits.yml reads and its default, so a host whose vm.min_free_kbytes leaves too little can raise it
+BROKER_SERVICES = ("kafka-apache", "kafka-redpanda")
+BROKER_MEMORY_KEY = "DFE_BROKER_MEMORY"
+BROKER_MEMORY = f"${{{BROKER_MEMORY_KEY}:-2560M}}"
 # A `$` compose would interpolate, where `$$` is the escape
 _DOLLAR = re.compile(r"\$(\$|\{|[A-Za-z_])")
 # A demo source's top-level fetcher mapping (demo.py _role)
@@ -192,6 +196,12 @@ def _bind_files(*, source: Path, target: str) -> list[tuple[Path, str]]:
         for path in sorted(source.rglob("*"))
         if path.is_file()
     ]
+
+
+def _broker_memory(*, service: Mapping) -> str:
+    """A service's memory limit as written, empty when it sets none."""
+    limits = ((service.get("deploy")) or ({})).get("resources") or ({})
+    return str((limits.get("limits") or ({})).get("memory", ""))
 
 
 def _check(*, paths: Sequence[Path], require_digests: bool) -> int:
@@ -912,6 +922,11 @@ def findings(*, model: Mapping, text: str) -> dict[str, list[str]]:
     secrets_env = (secrets_service.get("environment")) or ({})
     feed_service = (model["services"].get(DEMO_FEED_SERVICE)) or ({})
     feed_env = (feed_service.get("environment")) or ({})
+    brokers = [
+        BROKER_MEMORY
+        for name in BROKER_SERVICES
+        if _broker_memory(service=model["services"].get(name) or {}) == BROKER_MEMORY
+    ]
     found = {
         "bind mounts": [],
         "env_file": [],
@@ -925,7 +940,8 @@ def findings(*, model: Mapping, text: str) -> dict[str, list[str]]:
                 value
                 for key, value in feed_env.items()
                 if value and value == CHOSEN_FEED_REMOTE.get(key)
-            ],
+            ]
+            + brokers,
             text=text,
         ),
         "literal secrets": [],
@@ -1039,6 +1055,10 @@ def published(*, container_prefix: str, model: Mapping, name: str, tree: Path) -
             service["ports"] = [
                 {**port, "host_ip": LOOPBACK} for port in original["ports"]
             ]
+        if service_name in BROKER_SERVICES:
+            if not (_broker_memory(service=service)):
+                raise PublishError(f"{service_name!r} sets no memory limit to keep")
+            service["deploy"]["resources"]["limits"]["memory"] = BROKER_MEMORY
         services[service_name] = service
     for service in services.values():
         if "depends_on" in service:
