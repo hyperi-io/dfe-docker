@@ -12,12 +12,14 @@
 import argparse
 import heapq
 import json
+import math
 import os
 import subprocess
 import sys
 import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -54,6 +56,7 @@ STATE_FILENAME = ".dfe-stack-applied"
 # The stack-manifest member naming every stack and the upgrade edges between them
 GRAPH_MEMBER = "dfe-upgrade-graph.json"
 REQUIRE_PROOF_ENV = "DFE_UPDATE_REQUIRE_PROOF"
+STOP_DEMO_AFTER_ENV = "DFE_UPDATE_STOP_DEMO_AFTER_HOURS"
 _STATUS_ARGS = ("status", "--porcelain", "--untracked-files=no")
 _TRUE_VALUES = {"1", "true", "yes"}
 
@@ -130,6 +133,50 @@ def _apply(*, repo_dir: Path, version: str) -> None:
     targets.append(["ci"])
     for target in targets:
         _make(repo_dir=repo_dir, target=target)
+
+
+def _demo_container(*, repo_dir: Path) -> str:
+    """Return the name `make demo` gives its stream container in this checkout."""
+    target = "print-demo-container"
+    result = subprocess.run(
+        ["make", "--silent", "--no-print-directory", target],
+        capture_output=True,
+        check=False,
+        cwd=repo_dir,
+        encoding="utf-8",
+        errors="replace",
+        text=True,
+    )
+    name = result.stdout.strip()
+    if result.returncode != 0 or not (name):
+        raise UpdateError(f"'make {target}' failed: {result.stderr.strip()!r}")
+    return name
+
+
+def _demo_stream(*, repo_dir: Path) -> tuple[str, datetime] | None:
+    """Return the running `make demo` stream container and when it was created, None when none runs."""
+    name = _demo_container(repo_dir=repo_dir)
+    listed = _docker(
+        args=(
+            "ps",
+            "--quiet",
+            "--filter",
+            "status=running",
+            "--filter",
+            f"name=^{name}$",
+        ),
+        repo_dir=repo_dir,
+    )
+    if listed.returncode != 0:
+        raise UpdateError(f"docker ps failed: {listed.stderr.strip()!r}")
+    if not (listed.stdout.split()):
+        return None
+    created = _docker(
+        args=("inspect", "--format", "{{.Created}}", name), repo_dir=repo_dir
+    )
+    if created.returncode != 0:
+        raise UpdateError(f"docker inspect {name} failed: {created.stderr.strip()!r}")
+    return name, datetime.fromisoformat(created.stdout.strip())
 
 
 def _docker(*, args: Sequence[str], repo_dir: Path) -> subprocess.CompletedProcess:
@@ -439,6 +486,44 @@ def _recorded_version(*, path: Path) -> str | None:
     return path.read_text(encoding="utf-8", errors="replace").strip() or None
 
 
+def _release_demo(
+    *, applied: str | None, dry_run: bool, hop: str, repo_dir: Path
+) -> bool:
+    """Return whether `make ci` can run over this box's demo pack, stopping one that is old enough.
+
+    `make ci` refuses a streaming pack only after `make stack` has pinned `hop`, so this runs before anything changes. A dry run only reports.
+
+    Raises:
+        UpdateError: When a streaming pack holds the update, which fails the unit so its alert fires.
+    """
+    stream = _demo_stream(repo_dir=repo_dir)
+    if stream is None:
+        return True
+    name, created = stream
+    age = (datetime.now(UTC) - created).total_seconds() / 3600
+    limit = _stop_demo_after_hours()
+    held = f"holding {applied!r}: the `make demo` pack is streaming ({name}, started {age:.1f} h ago), so {applied!r} -> {hop!r} waits"
+    if limit is None:
+        reason = f"{held}. Run `make demo-stop`, or set {STOP_DEMO_AFTER_ENV} to stop it by age"
+    elif age < limit:
+        reason = f"{held} until it is {limit:g} h old ({STOP_DEMO_AFTER_ENV})"
+    else:
+        reason = ""
+    if dry_run:
+        plan = f"would be {reason}" if reason else f"would run make demo-stop on {name}"
+        _log(message=f"dry-run: {plan}")
+        return not (reason)
+    if reason:
+        raise UpdateError(reason)
+    _log(
+        message=f"stopping the `make demo` pack ({name}, started {age:.1f} h ago, {STOP_DEMO_AFTER_ENV}={limit:g}), which the update does not restart"
+    )
+    _make(repo_dir=repo_dir, target=["demo-stop"])
+    if _demo_stream(repo_dir=repo_dir) is not None:
+        raise UpdateError(f"{held}: `make demo-stop` left it running")
+    return True
+
+
 def _refresh_checkout(*, repo_dir: Path) -> None:
     """Fast-forward the checkout, refusing uncommitted changes to tracked files."""
     if not ((repo_dir / ".git").exists()):
@@ -557,6 +642,22 @@ def _stay(*, dry_run: bool, repo_dir: Path) -> None:
     _log(message="already current, checkout refreshed")
 
 
+def _stop_demo_after_hours() -> float | None:
+    """Return the age a demo pack must reach before an update stops it, None when it never does."""
+    raw = os.environ.get(STOP_DEMO_AFTER_ENV, "").strip()
+    if not (raw):
+        return None
+    try:
+        hours = float(raw)
+    except ValueError:
+        hours = math.nan
+    if not (math.isfinite(hours) and hours >= 0):
+        raise UpdateError(
+            f"{STOP_DEMO_AFTER_ENV} is {raw!r}, not a number of hours from 0 up"
+        )
+    return hours
+
+
 def _target(*, allow_prerelease: bool, repo: str) -> tuple[str, str]:
     """Return the version this box should be on and what `make stack` pins to reach it.
 
@@ -621,6 +722,10 @@ def _tick(*, dry_run: bool, repo_dir: Path) -> None:
         ):
             return
         pin = hop
+    if not (
+        _release_demo(applied=applied, dry_run=dry_run, hop=hop, repo_dir=repo_dir)
+    ):
+        return
     if dry_run:
         _log(message=f"dry-run: would update {applied!r} -> {hop!r}")
         _log(

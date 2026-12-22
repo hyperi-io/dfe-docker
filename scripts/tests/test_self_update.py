@@ -1,6 +1,6 @@
 #  Project:      dfe-docker
 #  File:         tests/test_self_update.py
-#  Purpose:      Assert the VM updater's update order, version floor, upgrade walk, checkout refresh and lock
+#  Purpose:      Assert the VM updater's update order, version floor, upgrade walk, checkout refresh, demo hold and lock
 #  Language:     Python
 #
 #  License:      BUSL-1.1
@@ -12,6 +12,7 @@ import json
 import subprocess
 import sys
 from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import NotRequired, TypedDict
 
@@ -28,6 +29,7 @@ if str(UPDATER_DIR) not in sys.path:
 
 import self_update  # noqa: E402
 
+_DEMO_NAME = "box-demo-syslog-stream"
 _IMAGE_PINS = {"DFE_ENGINE_VERSION": "DFE_ENGINE_VERSION=v2@sha256:b"}
 _IMAGE_TARGET = images_version(pins=_IMAGE_PINS.values(), version="2.2.1")
 _OLD_IMAGE_TARGET = "2.2.1+images.000000000000"
@@ -77,6 +79,19 @@ class ApplyCase(TypedDict):
 
     expected: list[str]
     wipe: str
+
+
+class DemoCase(TypedDict):
+    """A demo pack and the stop setting, and what one tick does about them."""
+
+    after: str
+    age_hours: float | None
+    dry_run: bool
+    expected_applied: list[str]
+    expected_code: int
+    expected_log: list[str]
+    expected_make: list[str]
+    stops: bool
 
 
 class ImageReleasesCase(TypedDict):
@@ -931,6 +946,118 @@ WALK_CASES = [
 ]
 
 
+def _demo_case(
+    *,
+    after: str = "",
+    age_hours: float | None = 30.0,
+    dry_run: bool = False,
+    expected_applied: list[str] | None = None,
+    expected_code: int = 1,
+    expected_log: list[str],
+    expected_make: list[str] | None = None,
+    stops: bool = True,
+) -> DemoCase:
+    """One demo hold case, by default a 30 hour old pack that holds the update."""
+    return DemoCase(
+        after=after,
+        age_hours=age_hours,
+        dry_run=dry_run,
+        expected_applied=expected_applied or [],
+        expected_code=expected_code,
+        expected_log=expected_log,
+        expected_make=expected_make or [],
+        stops=stops,
+    )
+
+
+DEMO_CASES = [
+    pytest.param(
+        _demo_case(
+            age_hours=None,
+            expected_applied=["2.2.0-rc.14"],
+            expected_code=0,
+            expected_log=["updated to '2.2.0-rc.14'"],
+        ),
+        id="no-demo",
+    ),
+    pytest.param(
+        _demo_case(
+            expected_log=[
+                f"the `make demo` pack is streaming ({_DEMO_NAME}, started 30.0 h ago)",
+                "Run `make demo-stop`, or set DFE_UPDATE_STOP_DEMO_AFTER_HOURS",
+            ]
+        ),
+        id="held-and-never-stopped-by-default",
+    ),
+    pytest.param(
+        _demo_case(after="48", expected_log=[_DEMO_NAME, "until it is 48 h old"]),
+        id="younger-than-the-limit-holds",
+    ),
+    pytest.param(
+        _demo_case(
+            after="24",
+            expected_applied=["2.2.0-rc.14"],
+            expected_code=0,
+            expected_log=[f"stopping the `make demo` pack ({_DEMO_NAME}"],
+            expected_make=["demo-stop"],
+        ),
+        id="older-than-the-limit-is-stopped",
+    ),
+    pytest.param(
+        _demo_case(
+            after="0",
+            age_hours=0.01,
+            expected_applied=["2.2.0-rc.14"],
+            expected_code=0,
+            expected_log=["stopping the `make demo` pack"],
+            expected_make=["demo-stop"],
+        ),
+        id="zero-stops-any-age",
+    ),
+    pytest.param(
+        _demo_case(
+            after="24",
+            expected_log=["`make demo-stop` left it running"],
+            expected_make=["demo-stop"],
+            stops=False,
+        ),
+        id="a-stop-that-leaves-it-running-holds",
+    ),
+    pytest.param(
+        _demo_case(after="soon", expected_log=["is 'soon', not a number of hours"]),
+        id="a-word-is-refused",
+    ),
+    pytest.param(
+        _demo_case(after="-1", expected_log=["is '-1', not a number of hours"]),
+        id="a-negative-age-is-refused",
+    ),
+    pytest.param(
+        _demo_case(after="nan", expected_log=["is 'nan', not a number of hours"]),
+        id="nan-is-refused",
+    ),
+    pytest.param(
+        _demo_case(
+            dry_run=True,
+            expected_code=0,
+            expected_log=["dry-run: would be holding", _DEMO_NAME],
+        ),
+        id="dry-run-reports-the-hold",
+    ),
+    pytest.param(
+        _demo_case(
+            after="24",
+            dry_run=True,
+            expected_code=0,
+            expected_log=[
+                f"dry-run: would run make demo-stop on {_DEMO_NAME}",
+                "dry-run: would update",
+            ],
+        ),
+        id="dry-run-reports-the-stop",
+    ),
+]
+
+
 def _checkout(*, applied: str, pinned: str = "", tmp_path: Path) -> Path:
     """Make a directory the updater accepts, with a state file when there is a version and an .env when there is a pin."""
     (tmp_path / "Makefile").write_text("", encoding="utf-8")
@@ -969,6 +1096,8 @@ def _discover(
     applied = []
     _fake_docker(monkeypatch=monkeypatch)
     _fake_post(monkeypatch=monkeypatch)
+    _fake_demo(age_hours=None, monkeypatch=monkeypatch)
+    monkeypatch.delenv(name=self_update.STOP_DEMO_AFTER_ENV, raising=False)
     monkeypatch.delenv(name=stack.REPIN_ENV, raising=False)
     monkeypatch.delenv(name=self_update.REQUIRE_PROOF_ENV, raising=False)
     # The older cases step between release candidates
@@ -979,6 +1108,29 @@ def _discover(
     monkeypatch.setattr(name="list_tags", target=self_update, value=list_tags)
     monkeypatch.setattr(name="manifest_repo", target=self_update, value=manifest_repo)
     return applied
+
+
+def _fake_demo(
+    *, age_hours: float | None, monkeypatch: pytest.MonkeyPatch, stops: bool = True
+) -> list[str]:
+    """Stand in for the demo stream and, when there is one, the make targets the tick runs, returning each target run.
+
+    `age_hours` is how long ago the stream started, None for no stream. `stops` is whether `make demo-stop` removes it.
+    """
+    ran = []
+
+    def make(*, repo_dir: Path, target: Sequence[str]) -> None:
+        ran.append(" ".join(target))
+
+    def stream(*, repo_dir: Path) -> tuple[str, datetime] | None:
+        if age_hours is None or (stops and "demo-stop" in ran):
+            return None
+        return _DEMO_NAME, datetime.now(UTC) - timedelta(hours=age_hours)
+
+    monkeypatch.setattr(name="_demo_stream", target=self_update, value=stream)
+    if age_hours is not None:
+        monkeypatch.setattr(name="_make", target=self_update, value=make)
+    return ran
 
 
 def _fake_docker(
@@ -1087,6 +1239,139 @@ class TestApply:
         self_update._apply(repo_dir=tmp_path, version="2.2.0")
 
         assert steps == case["expected"]
+
+
+class TestDemoHold:
+    @pytest.mark.parametrize("case", DEMO_CASES)
+    def test_matches_expected(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        case: DemoCase,
+    ) -> None:
+        repo = _checkout(applied="2.2.0-rc.13", tmp_path=tmp_path)
+        applied = _discover(latest="2.2.0-rc.14", monkeypatch=monkeypatch)
+        ran = _fake_demo(
+            age_hours=case["age_hours"], monkeypatch=monkeypatch, stops=case["stops"]
+        )
+        monkeypatch.setenv(name=self_update.STOP_DEMO_AFTER_ENV, value=case["after"])
+
+        code = _main(dry_run=case["dry_run"], monkeypatch=monkeypatch, repo=repo)
+
+        out = capsys.readouterr().out
+        assert code == case["expected_code"]
+        assert applied == case["expected_applied"]
+        # The self test is not the demo's business
+        assert [target for target in ran if target != "post"] == case["expected_make"]
+        for line in case["expected_log"]:
+            assert line in out
+
+    def test_a_held_update_pins_nothing_so_the_next_tick_is_held_too(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        def make(*, repo_dir: Path, target: Sequence[str]) -> None:
+            # What `make stack` and `make ci` do on a box whose demo is streaming
+            if target[0] == "stack":
+                version = target[1].removeprefix("VERSION=")
+                (repo_dir / ".env").write_text(
+                    f"{stack.STACK_VERSION_KEY}={version}\n", encoding="utf-8"
+                )
+            if target[0] == "ci":
+                raise self_update.UpdateError("'make ci' failed (exit 2)")
+
+        def refresh(*, repo_dir: Path) -> None:
+            pass
+
+        def stream(*, repo_dir: Path) -> tuple[str, datetime]:
+            return _DEMO_NAME, datetime.now(UTC) - timedelta(hours=30)
+
+        real_apply = self_update._apply
+        repo = _checkout(applied="", pinned="2.2.0-rc.13", tmp_path=tmp_path)
+        _discover(latest="2.2.0-rc.14", monkeypatch=monkeypatch)
+        monkeypatch.setattr(name="_apply", target=self_update, value=real_apply)
+        monkeypatch.setattr(name="_make", target=self_update, value=make)
+        monkeypatch.setattr(name="_refresh_checkout", target=self_update, value=refresh)
+        monkeypatch.setattr(
+            name="_demo_stream", raising=False, target=self_update, value=stream
+        )
+
+        codes = [
+            _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) for _ in range(2)
+        ]
+
+        assert codes == [1, 1]
+        assert (repo / ".env").read_text(encoding="utf-8") == (
+            f"{stack.STACK_VERSION_KEY}=2.2.0-rc.13\n"
+        )
+        assert capsys.readouterr().out.count(_DEMO_NAME) == 2
+
+
+class TestDemoStream:
+    @pytest.mark.parametrize(
+        "project", ["", "box"], ids=["the-directory-name", "compose-project-name"]
+    )
+    def test_the_container_name_is_the_makefiles(
+        self, monkeypatch: pytest.MonkeyPatch, project: str
+    ) -> None:
+        repo = UPDATER_DIR.parents[1]
+        if not (project) and (repo / ".env").is_file():
+            pytest.skip("this checkout's .env may name its compose project")
+        monkeypatch.setenv(name="COMPOSE_PROJECT_NAME", value=project)
+
+        name = self_update._demo_container(repo_dir=repo)
+
+        if not (repo / ".env").is_file():
+            assert name == f"{project or repo.name}-demo-syslog-stream"
+        assert name.endswith("-demo-syslog-stream")
+
+    def test_a_checkout_without_the_target_fails(self, tmp_path: Path) -> None:
+        (tmp_path / "Makefile").write_text("", encoding="utf-8")
+
+        with pytest.raises(self_update.UpdateError, match="print-demo-container"):
+            self_update._demo_container(repo_dir=tmp_path)
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            pytest.param(("", 0, False), id="no-stream"),
+            pytest.param(("abc123", 0, True), id="streaming"),
+            pytest.param(("", 1, None), id="docker-ps-fails"),
+        ],
+    )
+    def test_reads_the_stream_from_docker(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        case: tuple[str, int, bool | None],
+    ) -> None:
+        listed, code, running = case
+
+        def container(*, repo_dir: Path) -> str:
+            return _DEMO_NAME
+
+        def docker(
+            *, args: Sequence[str], repo_dir: Path
+        ) -> subprocess.CompletedProcess:
+            out = listed if args[0] == "ps" else "2026-01-02T03:04:05.123456789Z\n"
+            return subprocess.CompletedProcess(
+                args=args, returncode=code, stderr="boom", stdout=out
+            )
+
+        monkeypatch.setattr(name="_demo_container", target=self_update, value=container)
+        monkeypatch.setattr(name="_docker", target=self_update, value=docker)
+
+        if running is None:
+            with pytest.raises(self_update.UpdateError, match="docker ps failed"):
+                self_update._demo_stream(repo_dir=tmp_path)
+            return
+        stream = self_update._demo_stream(repo_dir=tmp_path)
+
+        created = datetime(2026, 1, 2, 3, 4, 5, 123456, tzinfo=UTC)
+        assert stream == ((_DEMO_NAME, created) if running else None)
 
 
 class TestImageReleases:

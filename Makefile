@@ -41,7 +41,7 @@ endif
 
 # Goals that run without a resolved profile, so a fresh checkout can be checked
 # and a stack on a broken profile can still be stopped.
-BOOTSTRAP_GOALS := init env-files creds certs up demo dev-posture e2e-posture e2e-posture-off e2e-posture-check help stack dial modes down clean demo-stop limits check check-compose check-hardfail check-dockerfile check-docs check-locks check-proxy check-python check-tests print-default-profile print-demo-stream publish-compose
+BOOTSTRAP_GOALS := init env-files creds certs up demo dev-posture e2e-posture e2e-posture-off e2e-posture-check help stack dial modes down clean demo-stop limits check check-compose check-hardfail check-dockerfile check-docs check-locks check-proxy check-python check-tests print-default-profile print-demo-container print-demo-stream publish-compose
 
 # Resolve the active profile only when a goal actually needs the compose stack
 ifneq (,$(filter-out $(BOOTSTRAP_GOALS),$(or $(MAKECMDGOALS),help)))
@@ -664,6 +664,11 @@ print-compose-env:
 .PHONY: print-default-profile
 print-default-profile:
 	@echo $(DEFAULT_PROFILE)
+
+# The daemon updater reads the stream container's name from here
+.PHONY: print-demo-container
+print-demo-container:
+	@echo $(DEMO_CONTAINER)
 
 # The replay script, protocol and rate both demos stream with
 .PHONY: print-demo-stream

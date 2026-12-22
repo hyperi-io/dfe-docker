@@ -10,7 +10,7 @@ A tick runs 10 minutes after boot, then every hour:
 2. Lists the stack-manifest tags with `oras repo tags` and picks the highest stable version.
 3. Compares it to `DFE_STACK_VERSION` in `.env`, else `.dfe-stack-applied`. The same version only fast-forwards the checkout and restarts nothing. A lower version is refused, because a box installed from a cut branch can sit ahead of the newest published stack.
 4. A higher version is reached one upgrade edge per tick, after a health check on the running stack. See [Walking the upgrade graph](#walking-the-upgrade-graph).
-5. The tick runs `git pull --ff-only`, `make init`, `make stack VERSION=<next>` and `make ci`, then records the version it reached.
+5. A streaming `make demo` pack holds the move, see [A running demo pack](#a-running-demo-pack). Otherwise the tick runs `git pull --ff-only`, `make init`, `make stack VERSION=<next>` and `make ci`, then records the version it reached.
 6. After `make ci` and its self test pass, removes the images the previous pin used. Before the re-pin the tick lists every image `docker compose config --images` resolves to across all profiles. Once the update succeeds it runs `docker image rm` on each that the new stack no longer names and no container, running or stopped, still uses. Images pulled by hand are never touched and a failed or refused update removes nothing. A removal that errors logs a `warning:` line and the update still counts as succeeded.
 
 A failure exits non-zero, so systemd marks the unit failed and the next tick retries. `make ci` pulls the images before it stops the stack, so a failed pull leaves the running stack up. Output reaches the journal as it happens: `journalctl -u dfe-docker-update -f`.
@@ -29,16 +29,25 @@ Without `DFE_UPDATE_ALLOW_PRERELEASE=1` every stop is a release or a re-cut such
 
 Before leaving a stack the tick runs `make post`, and a failure exits non-zero with nothing changed. `DFE_UPDATE_REQUIRE_PROOF=1` also waits for `.dfe-proof-passed` to name the applied stack. That wait exits 0, so a proof the update starts with `OnSuccess=` runs again.
 
+## A running demo pack
+
+`make ci` refuses to start over a streaming `make demo` pack, so the tick looks for the pack before it changes anything. A held tick exits non-zero, so the unit shows failed and any `OnFailure=` alert on it fires. Its journal line names the demo container, its age and the version that waits. The checkout and the pins stay as they were, and the next tick tries again. Run `make demo-stop` to release the update.
+
+The update never stops a pack unless `DFE_UPDATE_STOP_DEMO_AFTER_HOURS` is set. With it set, a tick runs `make demo-stop` on a pack at least that many hours old, then restacks. `0` stops a pack of any age. The update doesn't start the demo again, so run `make demo` afterwards. The hold also comes before the `make clean` of `DFE_UPDATE_WIPE_STATE`, which would remove the pack.
+
+`--dry-run` says whether the tick would hold the move or stop the pack.
+
 ## Settings
 
 Set these in a drop-in on `dfe-docker-update.service`:
 
-| Variable                        | Effect                                                            |
-|---------------------------------|-------------------------------------------------------------------|
-| `DFE_STACK_REPIN_IMAGES=1`      | Follows every DFE image release, not only stacks. See below       |
-| `DFE_UPDATE_ALLOW_PRERELEASE=1` | Also takes `-rc` stacks, as a target and as a stop on the route  |
-| `DFE_UPDATE_REQUIRE_PROOF=1`    | Waits for `make proof` to pass on a stack before leaving it       |
-| `DFE_UPDATE_WIPE_STATE=1`       | Runs `make clean` before `make ci`, once per new stack. See below |
+| Variable                             | Effect                                                            |
+|--------------------------------------|-------------------------------------------------------------------|
+| `DFE_STACK_REPIN_IMAGES=1`           | Follows every DFE image release, not only stacks. See below       |
+| `DFE_UPDATE_ALLOW_PRERELEASE=1`      | Also takes `-rc` stacks, as a target and as a stop on the route   |
+| `DFE_UPDATE_REQUIRE_PROOF=1`         | Waits for `make proof` to pass on a stack before leaving it       |
+| `DFE_UPDATE_STOP_DEMO_AFTER_HOURS=N` | Stops a demo pack at least N hours old before a restack           |
+| `DFE_UPDATE_WIPE_STATE=1`            | Runs `make clean` before `make ci`, once per new stack. See below |
 
 ## Following image releases
 
