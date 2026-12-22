@@ -1465,6 +1465,7 @@ class TestApplyFailureFiles:
                 args=args, returncode=case["returncode"]
             ),
         )
+        monkeypatch.setattr(demo, "_container", lambda *, service: "")
 
         raised = False
         try:
@@ -1507,6 +1508,7 @@ class TestApplyFailureFiles:
         monkeypatch.setattr(demo, "ENV_DIR", env_dir)
         monkeypatch.setattr(demo, "PROFILE_MK", profile)
         monkeypatch.setattr(demo, "datetime", FrozenClock)
+        monkeypatch.setattr(demo, "_container", lambda *, service: "")
 
         demo._keep_failure_files()
         (env_dir / APPLY_INDEX_FILE).write_text("second\n", encoding="utf-8")
@@ -1520,6 +1522,54 @@ class TestApplyFailureFiles:
             "demo-failure-20261124T010203456789Z": "first\n",
             "demo-failure-20261124T010203456789Z-2": "second\n",
         }
+
+    @pytest.mark.parametrize(
+        ("container", "fault", "kept", "printed"),
+        [
+            pytest.param(
+                "abc123",
+                None,
+                {"engine.log", "deploy-repo.log"},
+                "",
+                id="engine-running",
+            ),
+            pytest.param("", None, set(), "no engine container", id="no-engine"),
+            pytest.param(
+                "abc123",
+                demo.subprocess.TimeoutExpired(cmd="docker logs", timeout=30),
+                set(),
+                "WARNING could not keep the engine's log",
+                id="docker-hangs",
+            ),
+        ],
+    )
+    def test_keeps_the_engines_log_and_history(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        container: str,
+        fault: Exception | None,
+        kept: set[str],
+        printed: str,
+    ) -> None:
+        def docker(*, args: list[str]) -> demo.subprocess.CompletedProcess:
+            if fault is not None:
+                raise fault
+            return demo.subprocess.CompletedProcess(
+                args=args, returncode=0, stderr="", stdout=f"{args[0]} output\n"
+            )
+
+        monkeypatch.setattr(demo, "_container", lambda *, service: container)
+        monkeypatch.setattr(demo, "_docker", docker)
+
+        demo._keep_engine_evidence(kept=tmp_path)
+
+        assert {path.name for path in tmp_path.iterdir()} == kept
+        assert printed in capsys.readouterr().err
+        if kept:
+            assert (tmp_path / "engine.log").read_text() == "logs output\n"
+            assert (tmp_path / "deploy-repo.log").read_text() == "exec output\n"
 
 
 class TestStageFeed:

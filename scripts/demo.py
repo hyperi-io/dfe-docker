@@ -195,6 +195,20 @@ RULES_DIR_NAME = "rules"
 # How long a rule or hunt create retries a 5xx or no answer
 HUNT_INSTALL_TIMEOUT_SECONDS = 60.0
 HUNT_INSTALL_INTERVAL_SECONDS = 5.0
+# What a failed `make apply` keeps of the engine: its newest log lines and deploy repo commits, read at the path compose gives it
+FAILURE_LOG_LINES = 2000
+DEPLOY_REPO = "/app/config/deploy-repo"
+DEPLOY_HISTORY = """
+import sys
+from datetime import UTC, datetime
+from dulwich.repo import Repo
+
+with Repo(sys.argv[1]) as repo:
+    for entry in repo.get_walker(max_entries=50):
+        commit = entry.commit
+        when = datetime.fromtimestamp(commit.commit_time, UTC).isoformat()
+        print(when, commit.id.decode()[:12], commit.message.decode(errors="replace").splitlines()[0])
+"""
 HYPERDX_SERVICE = "dfe-hyperdx"
 # The generator ends a loop only at --count or --duration, so the stream runs ten years unless removed
 STREAM_SECONDS = 315_360_000
@@ -1294,6 +1308,31 @@ def _installed_sources(*, manifest: dict) -> list[str]:
     return [name for name in manifest["sources"] if name in recorded]
 
 
+def _keep_engine_evidence(*, kept: Path) -> None:
+    """Add the engine's timestamped log and its deploy repo's history to a failure copy, which say what wrote the instance index and when."""
+    try:
+        container = _container(service=ENGINE_SERVICE)
+        if not (container):
+            _print(msg="no engine container, so its log and history are not kept")
+            return
+        for name, args in (
+            (
+                "engine.log",
+                ["logs", "--timestamps", "--tail", str(FAILURE_LOG_LINES), container],
+            ),
+            (
+                "deploy-repo.log",
+                ["exec", container, "python", "-c", DEPLOY_HISTORY, DEPLOY_REPO],
+            ),
+        ):
+            result = _docker(args=args)
+            (kept / name).write_text(
+                result.stdout + result.stderr, encoding="utf-8", newline="\n"
+            )
+    except (OSError, subprocess.SubprocessError) as error:
+        _print(msg=f"WARNING could not keep the engine's log and history: {error}")
+
+
 def _keep_failure_files() -> None:
     """Copy the instance indexes and the resolved profile into a new UTC-stamped directory under .tmp/ and print its path and which files were kept, because the cleanup after a failure rewrites both. A repeat in the same microsecond gets a -2, -3 suffix, never an earlier copy's directory."""
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
@@ -1326,6 +1365,7 @@ def _keep_failure_files() -> None:
         msg=f"kept {', '.join(copied) or 'no files'} in {_rel_path(path=kept)}"
         + (f", already gone: {', '.join(gone)}" if gone else "")
     )
+    _keep_engine_evidence(kept=kept)
 
 
 def _remove_pack(*, args: argparse.Namespace, manifest: dict) -> None:
