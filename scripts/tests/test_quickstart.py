@@ -46,13 +46,6 @@ class RefusalCase(TypedDict):
     running: str
 
 
-class DemoRefusalCase(TypedDict):
-    """Whether the demo pack streams and the pattern its refusal matches, empty when `make ci` can start."""
-
-    message: str
-    running: bool
-
-
 CHOOSE_PROFILE_CASES = [
     ChooseProfileCase(
         dotenv="single",
@@ -117,14 +110,6 @@ REFUSAL_CASES = [
         message="stack running here is profile 'slim'.*make down",
         name="slim",
         running="slim",
-    ),
-]
-DEMO_CONTAINER = "dfe-demo-syslog-stream"
-DEMO_REFUSAL_CASES = [
-    DemoRefusalCase(message="", running=False),
-    DemoRefusalCase(
-        message=rf"pack is streaming here \({DEMO_CONTAINER}\).*make demo-stop.*make up.*make demo",
-        running=True,
     ),
 ]
 
@@ -238,36 +223,6 @@ class TestRefusal:
             assert re.search(pattern=case["message"], string=reason), reason
         else:
             assert reason == ""
-
-
-class TestDemoRefusal:
-    @pytest.mark.parametrize("case", DEMO_REFUSAL_CASES)
-    def test_matches_expected(self, case: DemoRefusalCase) -> None:
-        reason = quickstart._demo_refusal(
-            container=DEMO_CONTAINER, running=case["running"]
-        )
-
-        if case["message"]:
-            assert re.search(pattern=case["message"], string=reason), reason
-        else:
-            assert reason == ""
-
-    def test_ci_refuses_before_its_down(self) -> None:
-        # The guard has to run before the `down` that drops the sources
-        makefile = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
-        recipe = re.search(
-            flags=re.MULTILINE, pattern=r"^ci:.*\n((?:\t.*\n)+)", string=makefile
-        )
-        assert recipe, "no ci recipe"
-        lines = recipe.group(1).splitlines()
-        guard = next(
-            index
-            for index, line in enumerate(lines)
-            if "quickstart.py over-demo" in line
-        )
-        down = next(index for index, line in enumerate(lines) if " down" in line)
-
-        assert guard < down
 
 
 class TestCommittedProfiles:

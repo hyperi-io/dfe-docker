@@ -496,15 +496,20 @@ ifneq ($(strip $(DFE_DATA_ROOT)),)
 	@mkdir -p $(addprefix $(DFE_DATA_ROOT)/,clickhouse kafka-apache kafka-redpanda archiver dlq-spool fetcher-cursors transform-elastic-geoip engine-config engine-schemas hyperdx-documentdb)
 endif
 
+# `down` deletes the demo pack's sources, so `dev` and `ci` run again as a second make with STACK_DOWN set, which resolves the services that are left.
 # `dev` and `dev-build` clone the public component repos over https with no token.
 .PHONY: dev
-dev: env-files dev-posture down storage-dirs ## Build local DFE images from source and start the dev stack (LOCAL="svc ..." builds only those; AUTH=real for a minted login; LIVE_UI=1 runs the console as `next dev` from DFE_SRC_ROOT/dfe-ui and LIVE_ENGINE=1 the engine over DFE_SRC_ROOT/dfe-engine's source), then print the access summary. Clones the public component repos
+dev: env-files $(if $(STACK_DOWN),,dev-posture down) storage-dirs ## Build local DFE images from source and start the dev stack (LOCAL="svc ..." builds only those; AUTH=real for a minted login; LIVE_UI=1 runs the console as `next dev` from DFE_SRC_ROOT/dfe-ui and LIVE_ENGINE=1 the engine over DFE_SRC_ROOT/dfe-engine's source), then print the access summary. Clones the public component repos
+ifeq ($(STACK_DOWN),)
+	@$(MAKE) --no-print-directory dev STACK_DOWN=true
+else
 	python3 scripts/port_check.py -- $(DEV_FLAGS) $(PROFILE_FLAGS)
 	docker compose $(DEV_PULL_FLAGS) $(PROFILE_FLAGS) pull
 	$(if $(strip $(DEV_BUILD)),python3 scripts/build_dev_images.py $(DEV_OVERLAY_ARG) $(DEV_BUILD))
 	docker compose $(DEV_FLAGS) $(PROFILE_FLAGS) up -d $(ACTIVE_SERVICES)
 	@$(MAKE) --no-print-directory post || { echo "post: SELF TEST FAILED -- the stack is up, but it did not prove it moves data. Run 'make post' for detail."; exit 1; }
 	@$(MAKE) --no-print-directory creds
+endif
 
 .PHONY: dev-build
 dev-build: ## Build local DFE images from source (no start; honours LOCAL). Clones the public component repos
@@ -519,14 +524,17 @@ dev-build: ## Build local DFE images from source (no start; honours LOCAL). Clon
 # Pull before down, so a failed pull leaves the running stack up.
 .PHONY: ci
 ci: env-files storage-dirs  ## Pull and start infra and registry DFE images. Prints no credentials -- run `make creds` for those
-	@python3 scripts/quickstart.py over-demo --container '$(DEMO_CONTAINER)'
+ifeq ($(STACK_DOWN),)
 	@rm -f $(LOCAL_OVERLAY)
 	docker compose -f docker-compose.yml $(STORAGE_FLAGS) $(UI_FLAGS) $(PROFILE_FLAGS) pull
 	docker compose -f docker-compose.yml $(STORAGE_FLAGS) $(UI_FLAGS) $(PROFILE_FLAGS) pull $(ACTIVE_SERVICES)
 	@$(MAKE) --no-print-directory down
+	@$(MAKE) --no-print-directory ci STACK_DOWN=true
+else
 	python3 scripts/port_check.py -- -f docker-compose.yml $(STORAGE_FLAGS) $(UI_FLAGS) $(PROFILE_FLAGS)
 	docker compose -f docker-compose.yml $(STORAGE_FLAGS) $(UI_FLAGS) $(PROFILE_FLAGS) up -d $(ACTIVE_SERVICES)
 	@$(MAKE) --no-print-directory post || { echo "post: SELF TEST FAILED -- the stack is up, but it did not prove it moves data. Run 'make post' for detail."; exit 1; }
+endif
 
 # `make up` is a clone's one command: scripts/quickstart.py makes .env, picks the profile and pins the newest published stack, then the sub-make starts it. A sub-make because .tmp/profile.mk is resolved when make parses, before any recipe could write the profile into .env. PROFILE= and VERSION= count only from the make line, so a PROFILE in the shell's environment never moves the stack
 DEFAULT_PROFILE := single
