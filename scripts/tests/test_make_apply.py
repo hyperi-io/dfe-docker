@@ -1,12 +1,12 @@
 #  Project:      dfe-docker
 #  File:         tests/test_make_apply.py
-#  Purpose:      Assert what the start and apply goals run, read off a dry run
+#  Purpose:      Assert what the start and apply goals run
 #  Language:     Python
 #
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 
-"""The command lines `make apply` and the start goals print, in a copy of the Makefile.
+"""The commands `make apply` and the start goals run, in a copy of the Makefile.
 
 These goals include .tmp/profile.mk, which scripts/resolve_profile.py writes from the real profiles and the engine's instance index. A stand-in resolver writes a fixed one instead, so what is asserted is the Makefile's own wiring: apply removes the instance containers the fragment no longer declares before it recreates anything, against the same compose project. It then hands a running collector the CPU limits it re-resolved. A start goal on a checkout with no .env has it minted before its first compose call.
 """
@@ -73,8 +73,10 @@ def checkout(tmp_path: Path) -> Path:
     return _copy_makefile(resolver=_RESOLVER, root=tmp_path)
 
 
-def _dry_run(*, cwd: Path, args: list[str]) -> list[list[str]]:
-    """The command lines one goal prints under -n, each split as the shell would."""
+def _make(
+    *, args: list[str], cwd: Path, path: Path | None = None
+) -> subprocess.CompletedProcess[str]:
+    """Run make in the copied checkout, with ``path`` ahead of the caller's PATH."""
     dropped = (
         "DEV",
         "LIVE_ENGINE",
@@ -92,8 +94,10 @@ def _dry_run(*, cwd: Path, args: list[str]) -> list[list[str]]:
     }
     # About what apply recreates, not TLS, so a TLS stack on the host's daemon decides nothing
     environment["DFE_PROXY_TLS"] = "false"
-    result = subprocess.run(
-        ["make", "--no-print-directory", "-n", *args],
+    if path is not None:
+        environment["PATH"] = f"{path}{os.pathsep}{environment['PATH']}"
+    return subprocess.run(
+        ["make", "--no-print-directory", *args],
         cwd=cwd,
         env=environment,
         stdin=subprocess.DEVNULL,
@@ -103,6 +107,11 @@ def _dry_run(*, cwd: Path, args: list[str]) -> list[list[str]]:
         text=True,
         check=False,
     )
+
+
+def _dry_run(*, cwd: Path, args: list[str]) -> list[list[str]]:
+    """The command lines one goal prints under -n, each split as the shell would."""
+    result = _make(args=["-n", *args], cwd=cwd)
     assert result.returncode == 0, result.stderr
     return [shlex.split(line) for line in result.stdout.splitlines() if line.strip()]
 
@@ -217,3 +226,74 @@ def test_apply_leaves_a_stack_with_no_collector_alone(checkout: Path) -> None:
     lines = _dry_run(cwd=checkout, args=["apply", "SERVICES=dfe-loader"])
 
     assert not any("otel-collector" in tokens for tokens in lines)
+
+
+# The demo's instance is resolved, and its fragment written, only while the engine declares it
+_DEMO_RESOLVER = '''\
+from pathlib import Path
+
+declared = Path("demo-source").is_file()
+fragment = Path(".tmp/docker-compose.instances.yml")
+fragment.parent.mkdir(exist_ok=True, parents=True)
+if declared:
+    fragment.write_text("services: {}", encoding="utf-8")
+else:
+    fragment.unlink(missing_ok=True)
+target = Path(".tmp/profile.mk")
+content = f"""\\
+export PROFILE_FLAGS := --profile clickhouse
+export DFE_SERVICES := dfe-loader{" dfe-transform-elastic-demo-syslog" if declared else ""}
+export DFE_INSTANCES_RESOLVED := {str(declared).lower()}
+export DFE_AUTH_RESOLVED := false
+export DFE_OTEL_RESOLVED := false
+"""
+if not target.is_file() or target.read_text(encoding="utf-8") != content:
+    target.write_text(content, encoding="utf-8")
+'''
+
+# demo.py --remove deletes the demo's sources through the engine
+_DEMO_REMOVE = """\
+from pathlib import Path
+
+Path("demo-source").unlink(missing_ok=True)
+"""
+
+
+@pytest.mark.parametrize("goal", ["ci", "dev"])
+def test_a_start_goal_over_the_demo_starts_what_the_demo_left(
+    goal: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Only the make line's STACK_DOWN skips `down`
+    monkeypatch.setenv("STACK_DOWN", "0")
+    root = _copy_makefile(resolver=_DEMO_RESOLVER, root=tmp_path)
+    shutil.copy(REPO_ROOT / "docker-compose.yml", root / "docker-compose.yml")
+    shutil.copytree(REPO_ROOT / "compose", root / "compose")
+    for name in (
+        "build_dev_images",
+        "creds",
+        "dev_posture",
+        "env_files",
+        "init",
+        "port_check",
+        "post",
+        "quickstart",
+    ):
+        (root / "scripts" / f"{name}.py").touch()
+    (root / "scripts" / "demo.py").write_text(_DEMO_REMOVE, encoding="utf-8")
+    (root / "demo-source").touch()
+    docker = root / "bin" / "docker"
+    docker.parent.mkdir()
+    docker.write_text(
+        '#!/bin/sh\necho "$@ COMPOSE_FILE=$COMPOSE_FILE" >> docker.log\n',
+        encoding="utf-8",
+    )
+    docker.chmod(0o755)
+
+    result = _make(args=[goal], cwd=root, path=docker.parent)
+
+    assert result.returncode == 0, result.stderr
+    calls = (root / "docker.log").read_text(encoding="utf-8").splitlines()
+    assert any(" down " in call for call in calls)
+    (up,) = [call for call in calls if " up -d " in call]
+    assert "docker-compose.instances.yml" not in up
+    assert " up -d dfe-loader COMPOSE_FILE=" in up
