@@ -516,6 +516,7 @@ def test_the_e2e_suites_take_the_exposure_opt_outs_under_tls(
         "kafka-ui",
         "dfe-hyperdx-proxy",
         "dfe-proxy",
+        "dfe-ui",
     ]
 
 
