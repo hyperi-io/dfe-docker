@@ -33,7 +33,7 @@ Before leaving a stack the tick runs `make post`, and a failure exits non-zero w
 
 Just before `make stack`, the first step that changes what the box runs, the tick writes `.dfe-update-pending` naming the version it left, the one it moves to and the attempt. It removes the file when the update finishes. A failed `git pull` or `make init` comes before the file, changes no pin and is retried every tick. While the file is there the box counts as still on the old version, whatever `.env` says, and every tick exits non-zero. The journal line names the step that failed.
 
-The next tick tries again at once. After a second failure it waits 2 hours, then 4, 8 and 16, then tries daily. A tick inside the wait changes nothing and says when the next try is due. A retry skips the health check, which the box passed before the first try and can't pass half updated. A newer target starts the count again.
+The next tick tries again at once. After a second failure it waits 2 hours, then 4, 8 and 16, then tries daily. A tick inside the wait changes nothing and says when the next try is due. A retry skips the health check, which the box passed before the first try and can't pass half updated. A newer target starts the count again. The tick still reaches a newer stack through the failed one, unless an edge skips it. Withdraw a broken stack and the next tick moves on from it.
 
 `make stack VERSION=X.Y.Z` by hand removes the file, so the version you pin counts as applied. Follow it with `make ci`. To try at once without pinning, delete the file.
 

@@ -762,13 +762,16 @@ def _tick(*, dry_run: bool, repo_dir: Path) -> None:
         if applied == latest:
             _stay(dry_run=dry_run, repo_dir=repo_dir)
             return
+    pending = _read_pending(repo_dir=repo_dir)
+    # A withdrawn stack is never a stop, so an update that failed onto one moves on from it
+    if pending is not None and _norm(version=pending.target) in graph.withdrawn:
+        applied = pending.target
     if applied and _is_downgrade(applied=applied, target=latest):
         _log(
             message=f"refusing {applied!r} -> {latest!r}: the newest stack this VM may take is older than the one it runs"
         )
         return
     hop = latest
-    pending = _read_pending(repo_dir=repo_dir)
     # A first install, and a box following image releases, take that stack directly
     if applied and not (stack._repin_requested()):
         hop = _next_hop(

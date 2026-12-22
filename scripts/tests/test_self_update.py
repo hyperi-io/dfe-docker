@@ -1558,6 +1558,34 @@ class TestFailedUpdate:
         assert "refusing" in out
         assert "'2.2.0-rc.13' -> '2.2.0-rc.14' is still unfinished" in out
 
+    def test_it_moves_on_from_a_failed_stack_that_is_withdrawn(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        def latest_tag(*, prereleases: str, repo: str) -> str:
+            return "2.2.0-rc.15"
+
+        def withdrawn(*, repo: str, version: str) -> self_update.Graph:
+            text = _graph(
+                ("2.2.0-rc.13", "2.2.0-rc.14", True),
+                ("2.2.0-rc.14", "2.2.0-rc.15", True),
+                withdrawn=["2.2.0-rc.14"],
+            )
+            return self_update._parse_graph(text=text, where=version)
+
+        repo, ran, fail = _box(monkeypatch=monkeypatch, tmp_path=tmp_path)
+        fail["at"] = "ci"
+        assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 1
+        fail.clear()
+        ran.clear()
+        monkeypatch.setattr(name="latest_tag", target=self_update, value=latest_tag)
+        monkeypatch.setattr(name="_upgrade_graph", target=self_update, value=withdrawn)
+
+        assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 0
+
+        assert "stack VERSION=2.2.0-rc.15" in ran
+        assert _state(repo=repo) == "2.2.0-rc.15"
+        assert not (repo / stack.UPDATE_PENDING_NAME).exists()
+
     def test_an_unreadable_record_changes_nothing(
         self,
         capsys: pytest.CaptureFixture[str],
