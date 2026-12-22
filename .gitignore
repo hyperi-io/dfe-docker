@@ -15,6 +15,9 @@ access-summary.md
 deployment.yaml
 # Written by the track-latest daemon: the stack version it last applied.
 .dfe-stack-applied
+# Written by the track-latest daemon while an update is unfinished.
+.dfe-update-pending
+.dfe-update-pending.tmp
 # Written by make proof: the stack version it last proved end to end.
 .dfe-proof-passed
 # Held by make proof and the daemon updater while either has the stack down.

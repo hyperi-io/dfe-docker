@@ -674,3 +674,27 @@ def test_a_refused_signature_names_the_ref_the_signer_and_the_escape(
         "no matching signatures"
     ) in err
     assert f"{stack.VERIFY_ENV}=false" in err
+
+
+@pytest.mark.parametrize(
+    ("running", "kept"),
+    [
+        pytest.param("", False, id="by-hand"),
+        pytest.param("1", True, id="the-updaters-own-run"),
+    ],
+)
+def test_a_pin_by_hand_drops_the_updaters_unfinished_record(
+    anonymous_oras: Path,
+    dotenv: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running: str,
+    kept: bool,
+) -> None:
+    record = dotenv.parent / stack.UPDATE_PENDING_NAME
+    record.write_text("{}\n", encoding="utf-8")
+    monkeypatch.setenv(stack.UPDATE_RUNNING_ENV, running)
+    monkeypatch.setattr(sys, "argv", ["stack.py", "latest"])
+
+    assert stack.main() == 0
+
+    assert record.exists() is kept

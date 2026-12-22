@@ -1,6 +1,6 @@
 #  Project:      dfe-docker
 #  File:         tests/test_self_update.py
-#  Purpose:      Assert the VM updater's update order, version floor, upgrade walk, checkout refresh, demo hold and lock
+#  Purpose:      Assert the VM updater's update order, version floor, upgrade walk, checkout refresh, demo hold, retry of a failed update and lock
 #  Language:     Python
 #
 #  License:      BUSL-1.1
@@ -1078,7 +1078,7 @@ def _discover(
     `graph` is the upgrade graph member the newest stack's manifest carries, and the registry publishes a tag for each stack it names.
     """
 
-    def apply(*, repo_dir: Path, version: str) -> None:
+    def apply(*, pending: self_update.Pending, repo_dir: Path, version: str) -> None:
         applied.append(version)
 
     def latest_tag(*, prereleases: str, repo: str) -> str:
@@ -1236,7 +1236,15 @@ class TestApply:
         monkeypatch.setattr(name="_make", target=self_update, value=make)
         monkeypatch.setattr(name="_refresh_checkout", target=self_update, value=refresh)
 
-        self_update._apply(repo_dir=tmp_path, version="2.2.0")
+        record = self_update.Pending(
+            attempts=1,
+            images=(),
+            last_try=datetime(2026, 1, 2, tzinfo=UTC),
+            source=None,
+            target="2.2.0",
+        )
+
+        self_update._apply(pending=record, repo_dir=tmp_path, version="2.2.0")
 
         assert steps == case["expected"]
 
@@ -1374,6 +1382,197 @@ class TestDemoStream:
         assert stream == ((_DEMO_NAME, created) if running else None)
 
 
+def _box(
+    *, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> tuple[Path, list[str], dict[str, str]]:
+    """A box on 2.2.0-rc.13 with 2.2.0-rc.14 published, whose real apply runs a fake make.
+
+    Returns the checkout, each target make ran and the failure to set: `at` names the target that fails, `killed` makes it die as a stopped unit does.
+    """
+
+    def make(*, repo_dir: Path, target: Sequence[str]) -> None:
+        ran.append(" ".join(target))
+        if target[0] == "stack":
+            version = target[1].removeprefix("VERSION=")
+            (repo_dir / ".env").write_text(
+                f"{stack.STACK_VERSION_KEY}={version}\n", encoding="utf-8"
+            )
+        # A half updated stack cannot pass its self test
+        down = target[0] == "post" and (repo_dir / stack.UPDATE_PENDING_NAME).is_file()
+        if down or target[0] == fail.get("at"):
+            if fail.get("killed"):
+                raise KeyboardInterrupt
+            raise self_update.UpdateError(f"'make {' '.join(target)}' failed (exit 2)")
+
+    def refresh(*, repo_dir: Path) -> None:
+        pass
+
+    ran = []
+    fail = {}
+    real_apply = self_update._apply
+    repo = _checkout(applied="", pinned="2.2.0-rc.13", tmp_path=tmp_path)
+    _discover(latest="2.2.0-rc.14", monkeypatch=monkeypatch)
+    monkeypatch.delenv(name="DFE_UPDATE_WIPE_STATE", raising=False)
+    monkeypatch.setattr(name="_apply", target=self_update, value=real_apply)
+    monkeypatch.setattr(name="_make", target=self_update, value=make)
+    monkeypatch.setattr(name="_refresh_checkout", target=self_update, value=refresh)
+    return repo, ran, fail
+
+
+def _rewind(*, hours: float, repo: Path) -> None:
+    """Move the unfinished update's last try into the past."""
+    path = repo / stack.UPDATE_PENDING_NAME
+    record = json.loads(path.read_text(encoding="utf-8"))
+    last = datetime.fromisoformat(record["last_try"]) - timedelta(hours=hours)
+    record["last_try"] = last.isoformat()
+    path.write_text(json.dumps(record), encoding="utf-8")
+
+
+class TestFailedUpdate:
+    @pytest.mark.parametrize(
+        ("step", "wipe", "killed"),
+        [
+            pytest.param("stack", "", False, id="make-stack-after-writing-env"),
+            pytest.param("clean", "1", False, id="make-clean"),
+            pytest.param("ci", "", False, id="make-ci"),
+            pytest.param("ci", "", True, id="killed-during-make-ci"),
+        ],
+    )
+    def test_the_next_tick_retries_it(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        step: str,
+        wipe: str,
+        killed: bool,
+    ) -> None:
+        repo, ran, fail = _box(monkeypatch=monkeypatch, tmp_path=tmp_path)
+        monkeypatch.setenv(name="DFE_UPDATE_WIPE_STATE", value=wipe)
+        removed = _fake_docker(
+            configured=[{"app:old"}, {"app:new"}], monkeypatch=monkeypatch
+        )
+        fail.update(at=step, killed=killed)
+        if killed:
+            with pytest.raises(KeyboardInterrupt):
+                _main(dry_run=False, monkeypatch=monkeypatch, repo=repo)
+        else:
+            assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 1
+            out = capsys.readouterr().out
+            assert "failed on attempt 1: 'make " + step in out
+
+        assert _state(repo=repo) == ""
+        assert self_update._applied_version(repo_dir=repo) == "2.2.0-rc.13"
+        assert removed == []
+
+        fail.clear()
+        ran.clear()
+        assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 0
+
+        assert "stack VERSION=2.2.0-rc.14" in ran
+        assert ran[-1] == "ci"
+        assert "post" not in ran
+        assert _state(repo=repo) == "2.2.0-rc.14"
+        assert not (repo / stack.UPDATE_PENDING_NAME).exists()
+        # The images of the stack the box left, not only of the half made pins
+        assert removed == ["app:old"]
+
+    def test_a_failure_before_the_pin_leaves_no_record(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        repo, ran, fail = _box(monkeypatch=monkeypatch, tmp_path=tmp_path)
+        fail["at"] = "init"
+        assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 1
+
+        assert not (repo / stack.UPDATE_PENDING_NAME).exists()
+        fail.clear()
+        ran.clear()
+        assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 0
+        # The stack is whole, so its self test still guards the move
+        assert ran[0] == "post"
+        assert _state(repo=repo) == "2.2.0-rc.14"
+
+    def test_a_permanent_failure_waits_longer_and_restarts_nothing(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        def tick() -> list[str]:
+            ran.clear()
+            assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 1
+            return list(ran)
+
+        repo, ran, fail = _box(monkeypatch=monkeypatch, tmp_path=tmp_path)
+        fail["at"] = "ci"
+        assert "ci" in tick()
+        assert "ci" in tick()
+        capsys.readouterr()
+
+        assert tick() == []
+        assert "has failed 2 times, next try after" in capsys.readouterr().out
+        assert _main(dry_run=True, monkeypatch=monkeypatch, repo=repo) == 0
+        assert "dry-run: update" in capsys.readouterr().out
+
+        _rewind(hours=2.1, repo=repo)
+        assert "ci" in tick()
+        _rewind(hours=2.1, repo=repo)
+        assert tick() == []
+
+    @pytest.mark.parametrize(
+        ("attempts", "hours"),
+        [(1, 0), (2, 2), (3, 4), (4, 8), (5, 16), (6, 24), (200, 24)],
+    )
+    def test_the_wait_grows_to_a_day(self, attempts: int, hours: int) -> None:
+        last = datetime(2026, 1, 2, tzinfo=UTC)
+        pending = self_update.Pending(
+            attempts=attempts, images=(), last_try=last, source="1", target="2"
+        )
+
+        assert self_update._retry_after(pending=pending) == last + timedelta(
+            hours=hours
+        )
+
+    def test_a_tick_that_finds_no_way_on_still_fails(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        def no_route(*, repo: str, version: str) -> self_update.Graph:
+            return self_update._parse_graph(
+                text=_graph(("2.2.0-rc.1", "2.2.0-rc.14", True)), where=version
+            )
+
+        repo, ran, fail = _box(monkeypatch=monkeypatch, tmp_path=tmp_path)
+        fail["at"] = "ci"
+        assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 1
+        monkeypatch.setattr(name="_upgrade_graph", target=self_update, value=no_route)
+        ran.clear()
+        capsys.readouterr()
+
+        assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 1
+
+        assert ran == []
+        out = capsys.readouterr().out
+        assert "refusing" in out
+        assert "'2.2.0-rc.13' -> '2.2.0-rc.14' is still unfinished" in out
+
+    def test_an_unreadable_record_changes_nothing(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        repo, ran, _fail = _box(monkeypatch=monkeypatch, tmp_path=tmp_path)
+        (repo / stack.UPDATE_PENDING_NAME).write_text("{", encoding="utf-8")
+
+        assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 1
+
+        assert ran == []
+        assert "is unreadable" in capsys.readouterr().out
+
+
 class TestImageReleases:
     @pytest.mark.parametrize("case", IMAGE_RELEASES_CASES)
     def test_matches_expected(
@@ -1418,7 +1617,7 @@ class TestImageReleases:
     def test_a_failed_apply_records_nothing(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        def fail(*, repo_dir: Path, version: str) -> None:
+        def fail(*, pending: self_update.Pending, repo_dir: Path, version: str) -> None:
             raise self_update.UpdateError("'make ci' failed (exit 2)")
 
         def pins(*, prereleases: str) -> dict[str, str]:
@@ -1518,7 +1717,7 @@ class TestPruneImages:
     def test_a_failed_update_removes_nothing(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        def fail(*, repo_dir: Path, version: str) -> None:
+        def fail(*, pending: self_update.Pending, repo_dir: Path, version: str) -> None:
             raise self_update.UpdateError("'make ci' failed (exit 2)")
 
         repo = _checkout(applied="2.2.0-rc.13", tmp_path=tmp_path)
@@ -1555,6 +1754,14 @@ class TestIsDowngrade:
 
 
 class TestMake:
+    def test_the_updaters_runs_keep_its_record(self, tmp_path: Path) -> None:
+        makefile = tmp_path / "Makefile"
+        makefile.write_text(
+            f'check:\n\ttest -n "$${stack.UPDATE_RUNNING_ENV}"\n', encoding="utf-8"
+        )
+
+        self_update._make(repo_dir=tmp_path, target=["check"])
+
     def test_output_reaches_the_journal_uncaptured(
         self, capfd: pytest.CaptureFixture[str], tmp_path: Path
     ) -> None:
@@ -1689,7 +1896,9 @@ class TestMain:
     def test_the_stack_lock_is_held_while_an_update_applies(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        def probing_apply(*, repo_dir: Path, version: str) -> None:
+        def probing_apply(
+            *, pending: self_update.Pending, repo_dir: Path, version: str
+        ) -> None:
             with _stack_lock.stack_lock(directory=repo_dir) as other:
                 free_during_apply.append(other)
 

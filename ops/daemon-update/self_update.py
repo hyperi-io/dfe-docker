@@ -18,8 +18,8 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Sequence
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -57,6 +57,8 @@ STATE_FILENAME = ".dfe-stack-applied"
 GRAPH_MEMBER = "dfe-upgrade-graph.json"
 REQUIRE_PROOF_ENV = "DFE_UPDATE_REQUIRE_PROOF"
 STOP_DEMO_AFTER_ENV = "DFE_UPDATE_STOP_DEMO_AFTER_HOURS"
+# The longest a repeatedly failing update waits before the next try
+_RETRY_CAP_HOURS = 24
 _STATUS_ARGS = ("status", "--porcelain", "--untracked-files=no")
 _TRUE_VALUES = {"1", "true", "yes"}
 
@@ -104,11 +106,35 @@ class Graph:
     withdrawn: frozenset[str]
 
 
+@dataclass(frozen=True, slots=True)
+class Pending:
+    """An update this updater started and has not finished.
+
+    Attributes:
+        source: The stack the box last finished on, None on a first install.
+        target: The stack the update moves to.
+        attempts: How many times it has been started.
+        last_try: When the last attempt started.
+        images: The images to remove once it finishes.
+    """
+
+    source: str | None
+    target: str
+    attempts: int
+    last_try: datetime
+    images: tuple[str, ...]
+
+
 def _applied_version(*, repo_dir: Path) -> str | None:
     """Return the stack this box runs, None on a first install.
 
     That is the DFE_STACK_VERSION `make stack` last wrote to .env, by this updater or by hand, the value the proof records its pass against. A discovery word names no stack, so a box with one, or with no .env, falls back to the state file.
+
+    An unfinished update outranks both, because `make stack` writes .env before the update is done. `make stack` by hand removes its record.
     """
+    pending = _read_pending(repo_dir=repo_dir)
+    if pending is not None:
+        return pending.source
     dotenv = repo_dir / DOTENV_FILE.name
     if dotenv.is_file():
         values = _parse_dotenv(
@@ -120,13 +146,15 @@ def _applied_version(*, repo_dir: Path) -> str | None:
     return _recorded_version(path=repo_dir / STATE_FILENAME)
 
 
-def _apply(*, repo_dir: Path, version: str) -> None:
+def _apply(*, pending: "Pending", repo_dir: Path, version: str) -> None:
     """Refresh the checkout, then init, pin and start the version.
 
-    `make clean` follows the pin because compose cannot run `down -v` on an unpinned tree, and follows the refresh so the compose file naming the volumes is the new version's own.
+    `make clean` follows the pin because compose cannot run `down -v` on an unpinned tree, and follows the refresh so the compose file naming the volumes is the new version's own. `pending` goes on record just before the pin, the first change to what the box runs, so a killed run is on record too.
     """
     _refresh_checkout(repo_dir=repo_dir)
-    targets = [["init"], ["stack", f"VERSION={version}"]]
+    _make(repo_dir=repo_dir, target=["init"])
+    _write_pending(pending=pending, repo_dir=repo_dir)
+    targets = [["stack", f"VERSION={version}"]]
     if _flag_set(name="DFE_UPDATE_WIPE_STATE"):
         _log(message="DFE_UPDATE_WIPE_STATE is set, deleting every volume first")
         targets.append(["clean"])
@@ -323,7 +351,8 @@ def _make(*, repo_dir: Path, target: Sequence[str]) -> None:
     """Run one make target with its output going straight to the journal."""
     command = " ".join(("make", *target))
     _log(message=f"running: {command}")
-    result = subprocess.run(["make", *target], check=False, cwd=repo_dir)
+    env = {**os.environ, stack.UPDATE_RUNNING_ENV: "1"}
+    result = subprocess.run(["make", *target], check=False, cwd=repo_dir, env=env)
     if result.returncode != 0:
         raise UpdateError(f"{command!r} failed (exit {result.returncode})")
 
@@ -479,6 +508,30 @@ def _prune_images(*, previous: set[str], repo_dir: Path) -> None:
     _log(message=f"removed {removed} image(s) the previous pin used")
 
 
+def _read_pending(*, repo_dir: Path) -> Pending | None:
+    """Return the unfinished update on record, None when there is none.
+
+    Raises:
+        UpdateError: When the record cannot be read, since guessing would take a half updated box as current.
+    """
+    path = repo_dir / stack.UPDATE_PENDING_NAME
+    if not (path.is_file()):
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        return Pending(
+            attempts=int(raw["attempts"]),
+            images=tuple(raw["images"]),
+            last_try=datetime.fromisoformat(raw["last_try"]),
+            source=raw["source"],
+            target=raw["target"],
+        )
+    except (KeyError, TypeError, ValueError) as error:
+        raise UpdateError(
+            f"{path} is unreadable ({error!r}). Run `make stack VERSION=<stack>` and `make ci` by hand, which removes it"
+        ) from error
+
+
 def _recorded_version(*, path: Path) -> str | None:
     """Return the version a one-line record file names, None when there is none."""
     if not (path.is_file()):
@@ -556,6 +609,14 @@ def _refresh_plan(*, repo_dir: Path) -> str:
     if dirty.stdout.strip():
         return "refuse, the checkout has uncommitted changes to tracked files"
     return "run git pull --ff-only"
+
+
+def _retry_after(*, pending: Pending) -> datetime:
+    """Return when an unfinished update may be tried again: at once after one failure, then 2, 4, 8 and 16 hours, then daily."""
+    hours = 0
+    if pending.attempts > 1:
+        hours = min(2 ** min(pending.attempts - 1, 5), _RETRY_CAP_HOURS)
+    return pending.last_try + timedelta(hours=hours)
 
 
 def _route(
@@ -707,6 +768,7 @@ def _tick(*, dry_run: bool, repo_dir: Path) -> None:
         )
         return
     hop = latest
+    pending = _read_pending(repo_dir=repo_dir)
     # A first install, and a box following image releases, take that stack directly
     if applied and not (stack._repin_requested()):
         hop = _next_hop(
@@ -717,11 +779,22 @@ def _tick(*, dry_run: bool, repo_dir: Path) -> None:
         )
         if hop is None:
             return
-        if not (
+        # A half updated stack cannot pass its self test, and it passed before the first try
+        if pending is None and not (
             _health_check(applied=applied, dry_run=dry_run, hop=hop, repo_dir=repo_dir)
         ):
             return
         pin = hop
+    attempts = 1
+    if pending is not None and pending.target == hop:
+        attempts = pending.attempts + 1
+        due = _retry_after(pending=pending)
+        if datetime.now(UTC) < due:
+            wait = f"update {applied!r} -> {hop!r} has failed {pending.attempts} times, next try after {due:%Y-%m-%dT%H:%MZ}"
+            if dry_run:
+                _log(message=f"dry-run: {wait}")
+                return
+            raise UpdateError(wait)
     if not (
         _release_demo(applied=applied, dry_run=dry_run, hop=hop, repo_dir=repo_dir)
     ):
@@ -737,10 +810,25 @@ def _tick(*, dry_run: bool, repo_dir: Path) -> None:
             )
         return
 
-    _log(message=f"updating {applied!r} -> {hop!r}")
+    _log(message=f"updating {applied!r} -> {hop!r}, attempt {attempts}")
     previous = _previous_images(repo_dir=repo_dir)
-    _apply(repo_dir=repo_dir, version=pin)
+    if pending is not None:
+        previous |= set(pending.images)
+    record = Pending(
+        attempts=attempts,
+        images=tuple(sorted(previous)),
+        last_try=datetime.now(UTC),
+        source=applied,
+        target=hop,
+    )
+    try:
+        _apply(pending=record, repo_dir=repo_dir, version=pin)
+    except UpdateError as error:
+        raise UpdateError(
+            f"update {applied!r} -> {hop!r} failed on attempt {attempts}: {error}"
+        ) from error
     state_path.write_text(f"{hop}\n", encoding="utf-8", newline="\n")
+    (repo_dir / stack.UPDATE_PENDING_NAME).unlink(missing_ok=True)
     _log(message=f"updated to {hop!r}")
     _prune_images(previous=previous, repo_dir=repo_dir)
 
@@ -773,6 +861,15 @@ def _upgrade_graph(*, repo: str, version: str) -> Graph:
     return _parse_graph(text=text, where=pinned)
 
 
+def _write_pending(*, pending: Pending, repo_dir: Path) -> None:
+    """Replace the unfinished update record in one step."""
+    path = repo_dir / stack.UPDATE_PENDING_NAME
+    scratch = path.with_name(f"{path.name}.tmp")
+    record = asdict(pending) | {"last_try": pending.last_try.isoformat()}
+    scratch.write_text(f"{json.dumps(record)}\n", encoding="utf-8", newline="\n")
+    scratch.replace(path)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -794,6 +891,12 @@ def main() -> int:
                 )
                 return 0
             _tick(dry_run=False, repo_dir=_REPO_ROOT)
+            # A tick that moved nowhere must not report a half updated box as healthy
+            pending = _read_pending(repo_dir=_REPO_ROOT)
+            if pending is not None:
+                raise UpdateError(
+                    f"the update {pending.source!r} -> {pending.target!r} is still unfinished. `make stack VERSION=<stack>` and `make ci` by hand settle it"
+                )
     except (RegistryError, UpdateError) as error:
         _log(message=f"error: {error}")
         return 1
