@@ -496,12 +496,13 @@ ifneq ($(strip $(DFE_DATA_ROOT)),)
 	@mkdir -p $(addprefix $(DFE_DATA_ROOT)/,clickhouse kafka-apache kafka-redpanda archiver dlq-spool fetcher-cursors transform-elastic-geoip engine-config engine-schemas hyperdx-documentdb)
 endif
 
-# `down` deletes the demo pack's sources, so `dev` and `ci` run again as a second make with STACK_DOWN set, which resolves the services that are left.
+# `down` deletes the demo pack's sources, so `dev` and `ci` run again as a second make with STACK_DOWN set, which resolves the services that are left. COMPOSE_FILE is dropped because it can name a file `down` deleted.
+STACK_IS_DOWN := $(filter command line,$(origin STACK_DOWN))
 # `dev` and `dev-build` clone the public component repos over https with no token.
 .PHONY: dev
-dev: env-files $(if $(STACK_DOWN),,dev-posture down) storage-dirs ## Build local DFE images from source and start the dev stack (LOCAL="svc ..." builds only those; AUTH=real for a minted login; LIVE_UI=1 runs the console as `next dev` from DFE_SRC_ROOT/dfe-ui and LIVE_ENGINE=1 the engine over DFE_SRC_ROOT/dfe-engine's source), then print the access summary. Clones the public component repos
-ifeq ($(STACK_DOWN),)
-	@$(MAKE) --no-print-directory dev STACK_DOWN=true
+dev: env-files $(if $(STACK_IS_DOWN),,dev-posture down) storage-dirs ## Build local DFE images from source and start the dev stack (LOCAL="svc ..." builds only those; AUTH=real for a minted login; LIVE_UI=1 runs the console as `next dev` from DFE_SRC_ROOT/dfe-ui and LIVE_ENGINE=1 the engine over DFE_SRC_ROOT/dfe-engine's source), then print the access summary. Clones the public component repos
+ifeq ($(STACK_IS_DOWN),)
+	@env -u COMPOSE_FILE $(MAKE) --no-print-directory dev STACK_DOWN=true
 else
 	python3 scripts/port_check.py -- $(DEV_FLAGS) $(PROFILE_FLAGS)
 	docker compose $(DEV_PULL_FLAGS) $(PROFILE_FLAGS) pull
@@ -524,12 +525,12 @@ dev-build: ## Build local DFE images from source (no start; honours LOCAL). Clon
 # Pull before down, so a failed pull leaves the running stack up.
 .PHONY: ci
 ci: env-files storage-dirs  ## Pull and start infra and registry DFE images. Prints no credentials -- run `make creds` for those
-ifeq ($(STACK_DOWN),)
+ifeq ($(STACK_IS_DOWN),)
 	@rm -f $(LOCAL_OVERLAY)
 	docker compose -f docker-compose.yml $(STORAGE_FLAGS) $(UI_FLAGS) $(PROFILE_FLAGS) pull
 	docker compose -f docker-compose.yml $(STORAGE_FLAGS) $(UI_FLAGS) $(PROFILE_FLAGS) pull $(ACTIVE_SERVICES)
 	@$(MAKE) --no-print-directory down
-	@$(MAKE) --no-print-directory ci STACK_DOWN=true
+	@env -u COMPOSE_FILE $(MAKE) --no-print-directory ci STACK_DOWN=true
 else
 	python3 scripts/port_check.py -- -f docker-compose.yml $(STORAGE_FLAGS) $(UI_FLAGS) $(PROFILE_FLAGS)
 	docker compose -f docker-compose.yml $(STORAGE_FLAGS) $(UI_FLAGS) $(PROFILE_FLAGS) up -d $(ACTIVE_SERVICES)

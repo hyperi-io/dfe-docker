@@ -261,8 +261,10 @@ Path("demo-source").unlink(missing_ok=True)
 
 @pytest.mark.parametrize("goal", ["ci", "dev"])
 def test_a_start_goal_over_the_demo_starts_what_the_demo_left(
-    tmp_path: Path, goal: str
+    goal: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    # Only the make line's STACK_DOWN skips `down`
+    monkeypatch.setenv("STACK_DOWN", "0")
     root = _copy_makefile(resolver=_DEMO_RESOLVER, root=tmp_path)
     shutil.copy(REPO_ROOT / "docker-compose.yml", root / "docker-compose.yml")
     shutil.copytree(REPO_ROOT / "compose", root / "compose")
@@ -281,13 +283,17 @@ def test_a_start_goal_over_the_demo_starts_what_the_demo_left(
     (root / "demo-source").touch()
     docker = root / "bin" / "docker"
     docker.parent.mkdir()
-    docker.write_text('#!/bin/sh\necho "$@" >> docker.log\n', encoding="utf-8")
+    docker.write_text(
+        '#!/bin/sh\necho "$@ COMPOSE_FILE=$COMPOSE_FILE" >> docker.log\n',
+        encoding="utf-8",
+    )
     docker.chmod(0o755)
 
     result = _make(args=[goal], cwd=root, path=docker.parent)
 
     assert result.returncode == 0, result.stderr
     calls = (root / "docker.log").read_text(encoding="utf-8").splitlines()
+    assert any(" down " in call for call in calls)
     (up,) = [call for call in calls if " up -d " in call]
     assert "docker-compose.instances.yml" not in up
-    assert up.endswith(" up -d dfe-loader")
+    assert " up -d dfe-loader COMPOSE_FILE=" in up
