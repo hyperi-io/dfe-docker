@@ -33,7 +33,7 @@ Before leaving a stack the tick runs `make post`, and a failure exits non-zero w
 
 Just before `make stack`, the first step that changes what the box runs, the tick writes `.dfe-update-pending` naming the version it left, the one it moves to and the attempt. It removes the file when the update finishes. A failed `git pull` or `make init` comes before the file, changes no pin and is retried every tick. While the file is there the box counts as still on the old version, whatever `.env` says, and every tick exits non-zero. The journal line names the step that failed.
 
-The next tick tries again at once. After a second failure it waits 2 hours, then 4, 8 and 16, then tries daily. A tick inside the wait changes nothing and says when the next try is due. A retry skips the health check, which the box passed before the first try and can't pass half updated. A newer target starts the count again. The tick still reaches a newer stack through the failed one, unless an edge skips it. A box stuck on a withdrawn or broken rc is released by running `make stack` by hand, or by withdrawing that rc.
+The next tick tries again at once. After a second failure it waits 2 hours, then 4, 8 and 16, then tries daily. A tick inside the wait changes nothing and says when the next try is due. A retry skips the health check, which the box passed before the first try and can't pass half updated. A newer target starts the count again. The tick still reaches a newer stack through the failed one, unless an edge skips it. A box stuck on a withdrawn or broken rc is released by running `make stack` by hand, or by withdrawing that rc once a newer stack is out. An update never goes back, so with no newer stack every tick exits non-zero and names the stack the box left.
 
 `make stack VERSION=X.Y.Z` by hand removes the file, so the version you pin counts as applied. Follow it with `make ci`. To try at once without pinning, delete the file.
 
@@ -41,7 +41,7 @@ The next tick tries again at once. After a second failure it waits 2 hours, then
 
 `make ci` refuses to start over a streaming `make demo` pack, so the tick looks for the pack before it changes anything. A held tick exits non-zero, so the unit shows failed and any `OnFailure=` alert on it fires. Its journal line names the demo container, its age and the version that waits. The checkout and the pins stay as they were, and the next tick tries again. Run `make demo-stop` to release the update.
 
-The update never stops a pack unless `DFE_UPDATE_STOP_DEMO_AFTER_HOURS` is set. With it set, a tick runs `make demo-stop` on a pack at least that many hours old, then restacks. `0` stops a pack of any age. The update doesn't start the demo again, so run `make demo` afterwards. The hold also comes before the `make clean` of `DFE_UPDATE_WIPE_STATE`, which would remove the pack.
+The update never stops a pack unless `DFE_UPDATE_STOP_DEMO_AFTER_HOURS` is set. With it set, a tick runs `make demo-stop` on a pack at least that many hours old, then restacks. `git pull` and `make init` run first, so a checkout that can't move leaves the demo streaming. `0` stops a pack of any age. The update doesn't start the demo again, so run `make demo` afterwards. The hold also comes before the `make clean` of `DFE_UPDATE_WIPE_STATE`, which would remove the pack.
 
 `--dry-run` says whether the tick would hold the move or stop the pack.
 

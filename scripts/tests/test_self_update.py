@@ -177,11 +177,11 @@ class WalkCase(TypedDict):
 
 APPLY_CASES = [
     ApplyCase(
-        expected=["refresh", "init", "stack VERSION=2.2.0", "ci"],
+        expected=["stack VERSION=2.2.0", "ci"],
         wipe="",
     ),
     ApplyCase(
-        expected=["refresh", "init", "stack VERSION=2.2.0", "clean", "ci"],
+        expected=["stack VERSION=2.2.0", "clean", "ci"],
         wipe="1",
     ),
 ]
@@ -193,7 +193,7 @@ IMAGE_RELEASES_CASES = [
         expected_applied=["latest"],
         expected_log=f"updated to {_IMAGE_TARGET!r}",
         expected_prereleases=["fallback", "fallback", "include"],
-        expected_refreshed=False,
+        expected_refreshed=True,
         expected_state=_IMAGE_TARGET,
     ),
     ImageReleasesCase(
@@ -203,7 +203,7 @@ IMAGE_RELEASES_CASES = [
         expected_applied=["latest"],
         expected_log=f"updated to {_IMAGE_TARGET!r}",
         expected_prereleases=["fallback", "fallback", "include"],
-        expected_refreshed=False,
+        expected_refreshed=True,
         expected_state=_IMAGE_TARGET,
     ),
     ImageReleasesCase(
@@ -213,7 +213,7 @@ IMAGE_RELEASES_CASES = [
         expected_applied=["latest"],
         expected_log=f"updated to {_IMAGE_TARGET!r}",
         expected_prereleases=["fallback", "fallback", "include"],
-        expected_refreshed=False,
+        expected_refreshed=True,
         expected_state=_IMAGE_TARGET,
     ),
     ImageReleasesCase(
@@ -223,7 +223,7 @@ IMAGE_RELEASES_CASES = [
         expected_applied=["rc"],
         expected_log=f"updated to {_IMAGE_TARGET!r}",
         expected_prereleases=["include", "include", "include"],
-        expected_refreshed=False,
+        expected_refreshed=True,
         expected_state=_IMAGE_TARGET,
     ),
     ImageReleasesCase(
@@ -269,7 +269,7 @@ MAIN_CASES = [
         dry_run=False,
         expected_applied=["2.2.0-rc.14"],
         expected_log="updated to '2.2.0-rc.14'",
-        expected_refreshed=False,
+        expected_refreshed=True,
         expected_state="2.2.0-rc.14",
         latest="2.2.0-rc.14",
     ),
@@ -278,7 +278,7 @@ MAIN_CASES = [
         dry_run=False,
         expected_applied=["2.2.0-rc.14"],
         expected_log="updated to '2.2.0-rc.14'",
-        expected_refreshed=False,
+        expected_refreshed=True,
         expected_state="2.2.0-rc.14",
         latest="2.2.0-rc.14",
     ),
@@ -999,7 +999,7 @@ DEMO_CASES = [
             expected_applied=["2.2.0-rc.14"],
             expected_code=0,
             expected_log=[f"stopping the `make demo` pack ({_DEMO_NAME}"],
-            expected_make=["demo-stop"],
+            expected_make=["init", "demo-stop"],
         ),
         id="older-than-the-limit-is-stopped",
     ),
@@ -1010,15 +1010,15 @@ DEMO_CASES = [
             expected_applied=["2.2.0-rc.14"],
             expected_code=0,
             expected_log=["stopping the `make demo` pack"],
-            expected_make=["demo-stop"],
+            expected_make=["init", "demo-stop"],
         ),
         id="zero-stops-any-age",
     ),
     pytest.param(
         _demo_case(
             after="24",
-            expected_log=["`make demo-stop` left it running"],
-            expected_make=["demo-stop"],
+            expected_log=[f"`make demo-stop` left {_DEMO_NAME} running"],
+            expected_make=["init", "demo-stop"],
             stops=False,
         ),
         id="a-stop-that-leaves-it-running-holds",
@@ -1228,13 +1228,9 @@ class TestApply:
         def make(*, repo_dir: Path, target: list[str]) -> None:
             steps.append(" ".join(target))
 
-        def refresh(*, repo_dir: Path) -> None:
-            steps.append("refresh")
-
         steps = []
         monkeypatch.setenv(name="DFE_UPDATE_WIPE_STATE", value=case["wipe"])
         monkeypatch.setattr(name="_make", target=self_update, value=make)
-        monkeypatch.setattr(name="_refresh_checkout", target=self_update, value=refresh)
 
         record = self_update.Pending(
             attempts=1,
@@ -1316,6 +1312,32 @@ class TestDemoHold:
             f"{stack.STACK_VERSION_KEY}=2.2.0-rc.13\n"
         )
         assert capsys.readouterr().out.count(_DEMO_NAME) == 2
+
+    @pytest.mark.parametrize("step", ["refresh", "init"])
+    def test_an_update_that_cannot_start_leaves_the_demo_running(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, step: str
+    ) -> None:
+        def make(*, repo_dir: Path, target: Sequence[str]) -> None:
+            ran.append(" ".join(target))
+            if target[0] == step:
+                raise self_update.UpdateError("'make init' failed (exit 2)")
+
+        def refresh(*, repo_dir: Path) -> None:
+            if step == "refresh":
+                raise self_update.UpdateError("the checkout has uncommitted changes")
+
+        ran = []
+        repo = _checkout(applied="2.2.0-rc.13", tmp_path=tmp_path)
+        applied = _discover(latest="2.2.0-rc.14", monkeypatch=monkeypatch)
+        _fake_demo(age_hours=30.0, monkeypatch=monkeypatch)
+        monkeypatch.setenv(name=self_update.STOP_DEMO_AFTER_ENV, value="0")
+        monkeypatch.setattr(name="_make", target=self_update, value=make)
+        monkeypatch.setattr(name="_refresh_checkout", target=self_update, value=refresh)
+
+        assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 1
+
+        assert "demo-stop" not in ran
+        assert applied == []
 
 
 class TestDemoStream:
@@ -1585,6 +1607,31 @@ class TestFailedUpdate:
         assert "stack VERSION=2.2.0-rc.15" in ran
         assert _state(repo=repo) == "2.2.0-rc.15"
         assert not (repo / stack.UPDATE_PENDING_NAME).exists()
+
+    def test_the_stack_it_left_becoming_the_newest_again_is_not_current(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        def latest_tag(*, prereleases: str, repo: str) -> str:
+            return "2.2.0-rc.13"
+
+        repo, ran, fail = _box(monkeypatch=monkeypatch, tmp_path=tmp_path)
+        fail["at"] = "ci"
+        assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 1
+        monkeypatch.setattr(name="latest_tag", target=self_update, value=latest_tag)
+        ran.clear()
+        capsys.readouterr()
+
+        assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 1
+
+        assert ran == []
+        out = capsys.readouterr().out
+        assert "already current" not in out
+        assert "the one it left for '2.2.0-rc.14'" in out
+        assert _main(dry_run=True, monkeypatch=monkeypatch, repo=repo) == 0
+        assert "already current" not in capsys.readouterr().out
 
     def test_an_unreadable_record_changes_nothing(
         self,
@@ -1995,7 +2042,7 @@ class TestWalk:
         out = capsys.readouterr().out
         assert code == case["expected_code"]
         assert applied == case["expected_applied"]
-        assert len(posts) == case["expected_posts"]
+        assert posts.count("post") == case["expected_posts"]
         assert read == case["expected_graphs"]
         for line in case["expected_log"]:
             assert line in out

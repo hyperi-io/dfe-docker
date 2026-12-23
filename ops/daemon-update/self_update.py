@@ -147,12 +147,10 @@ def _applied_version(*, repo_dir: Path) -> str | None:
 
 
 def _apply(*, pending: "Pending", repo_dir: Path, version: str) -> None:
-    """Refresh the checkout, then init, pin and start the version.
+    """Pin and start the version on a checkout already refreshed.
 
-    `make clean` follows the pin because compose cannot run `down -v` on an unpinned tree, and follows the refresh so the compose file naming the volumes is the new version's own. `pending` goes on record just before the pin, the first change to what the box runs, so a killed run is on record too.
+    `make clean` follows the pin because compose cannot run `down -v` on an unpinned tree. `pending` goes on record just before the pin, the first change to what the box runs, so a killed run is on record too.
     """
-    _refresh_checkout(repo_dir=repo_dir)
-    _make(repo_dir=repo_dir, target=["init"])
     _write_pending(pending=pending, repo_dir=repo_dir)
     targets = [["stack", f"VERSION={version}"]]
     if _flag_set(name="DFE_UPDATE_WIPE_STATE"):
@@ -179,6 +177,37 @@ def _demo_container(*, repo_dir: Path) -> str:
     if result.returncode != 0 or not (name):
         raise UpdateError(f"'make {target}' failed: {result.stderr.strip()!r}")
     return name
+
+
+def _demo_free(*, applied: str | None, dry_run: bool, hop: str, repo_dir: Path) -> bool:
+    """Return whether this box's demo pack lets the update go on, either absent or old enough to stop.
+
+    `make ci` refuses a streaming pack only after `make stack` has pinned `hop`, so this runs before anything changes. A dry run only reports.
+
+    Raises:
+        UpdateError: When a streaming pack holds the update, which fails the unit so its alert fires.
+    """
+    stream = _demo_stream(repo_dir=repo_dir)
+    if stream is None:
+        return True
+    name, created = stream
+    age = (datetime.now(UTC) - created).total_seconds() / 3600
+    limit = _stop_demo_after_hours()
+    if limit is None:
+        ending = (
+            f". Run `make demo-stop`, or set {STOP_DEMO_AFTER_ENV} to stop it by age"
+        )
+    elif age < limit:
+        ending = f" until it is {limit:g} h old ({STOP_DEMO_AFTER_ENV})"
+    else:
+        if dry_run:
+            _log(message=f"dry-run: would run make demo-stop on {name}")
+        return True
+    reason = f"holding {applied!r}: the `make demo` pack is streaming ({name}, started {age:.1f} h ago), so {applied!r} -> {hop!r} waits{ending}"
+    if dry_run:
+        _log(message=f"dry-run: would be {reason}")
+        return False
+    raise UpdateError(reason)
 
 
 def _demo_stream(*, repo_dir: Path) -> tuple[str, datetime] | None:
@@ -539,44 +568,6 @@ def _recorded_version(*, path: Path) -> str | None:
     return path.read_text(encoding="utf-8", errors="replace").strip() or None
 
 
-def _release_demo(
-    *, applied: str | None, dry_run: bool, hop: str, repo_dir: Path
-) -> bool:
-    """Return whether `make ci` can run over this box's demo pack, stopping one that is old enough.
-
-    `make ci` refuses a streaming pack only after `make stack` has pinned `hop`, so this runs before anything changes. A dry run only reports.
-
-    Raises:
-        UpdateError: When a streaming pack holds the update, which fails the unit so its alert fires.
-    """
-    stream = _demo_stream(repo_dir=repo_dir)
-    if stream is None:
-        return True
-    name, created = stream
-    age = (datetime.now(UTC) - created).total_seconds() / 3600
-    limit = _stop_demo_after_hours()
-    held = f"holding {applied!r}: the `make demo` pack is streaming ({name}, started {age:.1f} h ago), so {applied!r} -> {hop!r} waits"
-    if limit is None:
-        reason = f"{held}. Run `make demo-stop`, or set {STOP_DEMO_AFTER_ENV} to stop it by age"
-    elif age < limit:
-        reason = f"{held} until it is {limit:g} h old ({STOP_DEMO_AFTER_ENV})"
-    else:
-        reason = ""
-    if dry_run:
-        plan = f"would be {reason}" if reason else f"would run make demo-stop on {name}"
-        _log(message=f"dry-run: {plan}")
-        return not (reason)
-    if reason:
-        raise UpdateError(reason)
-    _log(
-        message=f"stopping the `make demo` pack ({name}, started {age:.1f} h ago, {STOP_DEMO_AFTER_ENV}={limit:g}), which the update does not restart"
-    )
-    _make(repo_dir=repo_dir, target=["demo-stop"])
-    if _demo_stream(repo_dir=repo_dir) is not None:
-        raise UpdateError(f"{held}: `make demo-stop` left it running")
-    return True
-
-
 def _refresh_checkout(*, repo_dir: Path) -> None:
     """Fast-forward the checkout, refusing uncommitted changes to tracked files."""
     if not ((repo_dir / ".git").exists()):
@@ -694,13 +685,44 @@ def _stack_images(*, repo_dir: Path) -> set[str]:
 
 
 def _stay(*, dry_run: bool, repo_dir: Path) -> None:
-    """Keep the stack this box runs, fast-forwarding the checkout unless it is a dry run."""
+    """Keep the stack this box runs, fast-forwarding the checkout unless it is a dry run.
+
+    Raises:
+        UpdateError: When an update off that stack is unfinished, since the box no longer runs it whole.
+    """
+    pending = _read_pending(repo_dir=repo_dir)
+    if pending is not None:
+        reason = f"the newest stack this VM may take is {pending.source!r}, the one it left for {pending.target!r}, and an update never goes back"
+        if dry_run:
+            _log(message=f"dry-run: {reason}")
+            return
+        raise UpdateError(
+            f"{reason}. Run `make stack VERSION=<stack>` and `make ci` by hand"
+        )
     if dry_run:
         plan = _refresh_plan(repo_dir=repo_dir)
         _log(message=f"dry-run: already current, checkout refresh would {plan}")
         return
     _refresh_checkout(repo_dir=repo_dir)
     _log(message="already current, checkout refreshed")
+
+
+def _stop_demo(*, applied: str | None, hop: str, repo_dir: Path) -> None:
+    """Stop the demo pack an update may stop, if one is streaming.
+
+    Raises:
+        UpdateError: When a pack started since the first check holds the update, or `make demo-stop` leaves it running.
+    """
+    _demo_free(applied=applied, dry_run=False, hop=hop, repo_dir=repo_dir)
+    stream = _demo_stream(repo_dir=repo_dir)
+    if stream is None:
+        return
+    _log(
+        message=f"stopping the `make demo` pack ({stream[0]}, {STOP_DEMO_AFTER_ENV}), which the update does not restart"
+    )
+    _make(repo_dir=repo_dir, target=["demo-stop"])
+    if _demo_stream(repo_dir=repo_dir) is not None:
+        raise UpdateError(f"`make demo-stop` left {stream[0]} running")
 
 
 def _stop_demo_after_hours() -> float | None:
@@ -798,9 +820,7 @@ def _tick(*, dry_run: bool, repo_dir: Path) -> None:
                 _log(message=f"dry-run: {wait}")
                 return
             raise UpdateError(wait)
-    if not (
-        _release_demo(applied=applied, dry_run=dry_run, hop=hop, repo_dir=repo_dir)
-    ):
+    if not (_demo_free(applied=applied, dry_run=dry_run, hop=hop, repo_dir=repo_dir)):
         return
     if dry_run:
         _log(message=f"dry-run: would update {applied!r} -> {hop!r}")
@@ -825,6 +845,10 @@ def _tick(*, dry_run: bool, repo_dir: Path) -> None:
         target=hop,
     )
     try:
+        # A checkout that cannot move must not cost the box its demo
+        _refresh_checkout(repo_dir=repo_dir)
+        _make(repo_dir=repo_dir, target=["init"])
+        _stop_demo(applied=applied, hop=hop, repo_dir=repo_dir)
         _apply(pending=record, repo_dir=repo_dir, version=pin)
     except UpdateError as error:
         raise UpdateError(
