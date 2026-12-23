@@ -10,7 +10,7 @@ description: >-
   BGP announcements and withdrawals RIPE RIS route collectors saw for 23.0.0.0/24 (Akamai, AS20940),
   172.69.12.0/24 (Cloudflare, AS13335), 173.82.227.0/24 (AS16509) and 8.8.8.0/24 (Google, AS15169),
   one row per update with its peer, AS path and target prefix. RIPEstat publishes updates hours behind
-  the wire, so each poll reads the minute that ended twelve hours ago. Data from the RIPE NCC's RIPEstat
+  the wire, so each poll reads the minute that ended a day ago. Data from the RIPE NCC's RIPEstat
   Data API (https://stat.ripe.net), used under the RIPEstat terms and conditions
   (https://www.ripe.net/about-us/legal/ripestat-service-terms-and-conditions/).
 display_name: BGP updates (RIPEstat)
@@ -52,8 +52,8 @@ fetcher:
         step: 5m
     vars:
       api_url: https://stat.ripe.net
-      # RIPEstat ingests RIS updates in batches up to twelve hours behind real time, so a window any nearer would read past the newest update it holds and never be read again
-      lag_secs: 43200
+      # RIPEstat has run more than 14 hours behind real time, and a window past the newest update it holds comes back empty and is never read again
+      lag_secs: 86400
       prefixes: 23.0.0.0/24,172.69.12.0/24,173.82.227.0/24,8.8.8.0/24
       sourceapp: dfe-demo
   source_type: rest

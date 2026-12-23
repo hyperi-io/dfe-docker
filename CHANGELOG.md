@@ -3,6 +3,12 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [1.0.17](https://github.com/hyperi-io/dfe-docker/compare/v1.0.16...v1.0.17) (2026-12-22)
+
+### Bug Fixes
+
+* **demo:** restart the stack with the demo pack ([5925d41](https://github.com/hyperi-io/dfe-docker/commit/5925d41c18dd455dcfe5704dfe00ee9665dc46b9))
+
 ## [1.0.16](https://github.com/hyperi-io/dfe-docker/compare/v1.0.15...v1.0.16) (2026-12-19)
 
 ### Bug Fixes

@@ -8,6 +8,12 @@
 
 exporters:
   clickhouse:
+    connection_params:
+      # A date in a log body stays text in BodyJson, so a search for it matches
+      input_format_try_infer_dates: "0"
+      input_format_try_infer_datetimes: "0"
+      # Without the skip, a log body that repeats a JSON path fails its whole batch with code 117
+      type_json_skip_duplicated_paths: "1"
     # dfe-engine creates the tables
     create_schema: false
     database: ${env:DFE_OTEL_DATABASE}
