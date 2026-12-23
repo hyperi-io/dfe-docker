@@ -1,0 +1,17 @@
+<!--
+  Project:   dfe-docker
+  File:      config/clickhouse/default-profile.xml
+  Purpose:   Query settings every ClickHouse user starts from
+  Language:  XML
+
+  License:   BUSL-1.1
+  Copyright: (c) 2026 HYPERI PTY LIMITED
+-->
+<clickhouse>
+  <profiles>
+    <default>
+      <!-- basic keeps an RFC 3339 string in a JSON column as text, so a search for it matches -->
+      <date_time_input_format>basic</date_time_input_format>
+    </default>
+  </profiles>
+</clickhouse>
