@@ -86,7 +86,7 @@ services:
       start_period: 15s
 
   kafka-redpanda:
-    image: docker.redpanda.com/redpandadata/redpanda:${REDPANDA_VERSION:?run 'make stack VERSION=X.Y.Z' to pin REDPANDA_VERSION}
+    image: redpandadata/redpanda:${REDPANDA_VERSION:?run 'make stack VERSION=X.Y.Z' to pin REDPANDA_VERSION}
     container_name: ${DFE_CONTAINER_PREFIX:-}dfe-kafka-redpanda
     profiles: ["kafka-redpanda"]
     extends: {file: compose/kafka.yml, service: kafka}
