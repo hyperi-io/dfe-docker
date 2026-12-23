@@ -47,13 +47,13 @@ _OUR_KEYS = {
 # Third-party pins the certified stack owns. Floating any of these is what the
 # scope decision ruled out.
 _THIRD_PARTY_KEYS = {
-    "APACHE_KAFKA_VERSION",
     "CLICKHOUSE_VERSION",
     "DFE_OTEL_COLLECTOR_VERSION",
     "DFE_PROXY_VERSION",
     "HYPERDX_DOCUMENTDB_VERSION",
     "KAFBAT_VERSION",
     "REDPANDA_VERSION",
+    "STRIMZI_KAFKA_VERSION",
 }
 
 

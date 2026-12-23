@@ -20,6 +20,7 @@
 !docker-compose.yml
 !docker/dfe-docker.requirements.txt
 !env.example/
+!kafka/
 !redpanda/
 !resources/
 !scripts/

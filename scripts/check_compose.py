@@ -479,7 +479,6 @@ _TLS_USER = {"DFE_DEV_GID": "4343", "DFE_DEV_UID": "4242"}
 _IMAGE_VOLUMES: dict[str, tuple[str, ...]] = {
     "clickhouse": ("/var/lib/clickhouse",),
     "hyperdx-documentdb": ("/data",),
-    "kafka-apache": ("/etc/kafka/secrets", "/mnt/shared/config", "/var/lib/kafka/data"),
     "kafka-redpanda": ("/var/lib/redpanda/data",),
     "kafka-redpanda-config": ("/var/lib/redpanda/data",),
 }
