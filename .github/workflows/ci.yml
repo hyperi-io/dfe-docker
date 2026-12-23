@@ -1,32 +1,11 @@
 # Project:   dfe-docker
 # File:      .github/workflows/ci.yml
-# Purpose:   Validate the compose stack, lint the dev builder Dockerfile and validate the proxy configs
+# Purpose:   Validate the compose stack, lint the Dockerfiles, validate the proxy configs, prove the dfe-docker image starts the stack with only Docker, upgrade a stack in place and cut releases
 #
 # License:   BUSL-1.1 - HYPERI PTY LIMITED
 # Copyright: (c) 2026 HYPERI PTY LIMITED
 #
-# Why this is hand-written rather than a `uses: hyperi-io/hyperi-ci/...` call:
-# hyperi-ci's reusable workflows are per-language (python / rust / go / ts) and
-# its language detection returns nothing for a compose-packaging repo, so there
-# is no reusable workflow to call for this shape. The house conventions are
-# followed deliberately -- least-privilege permissions, SHA-pinned third-party
-# actions with a version comment, Title Case job names, a named runner image --
-# so that when hyperi-ci grows the container/compose gating it is currently
-# missing, this collapses into a `uses:` line rather than a rewrite.
-#
-# The runner image is named (ubuntu-26.04) rather than ubuntu-latest, so a move
-# of that label cannot swap the tools these jobs run on.
-#
-# Renovate automerges patch and digest updates in this repo "when CI passes", and
-# before this workflow existed there was no CI to pass -- the rule was asserting a
-# condition that could not be evaluated. This makes it mean what it says.
-#
-# Scope it honestly, though: the service image pins moved out of .env.example into
-# the private stack SSoT, so they now live in a gitignored .env where Renovate
-# cannot see them. What Renovate still manages HERE is RUST_IMAGE in the builder
-# Dockerfile and the actions pinned below. And note check_compose.py substitutes
-# placeholders for the mandatory keys, so this validates compose STRUCTURE, not
-# that any particular digest resolves.
+# Hand-written (no hyperi-ci compose workflow), runner pinned
 
 name: CI
 
@@ -35,20 +14,49 @@ on:
   push:
     branches:
       - main
+  # `hyperi-ci release` sets these, a bare dispatch only validates
   workflow_dispatch:
+    inputs:
+      bump:
+        default: "auto"
+        description: "Version for from-head: auto | patch | minor (forced) | X.Y.Z (exact)."
+        required: false
+        type: string
+      from-head:
+        default: ""
+        description: "'true' to release the current HEAD. The CI creates the tag."
+        required: false
+        type: string
+      tag:
+        default: ""
+        description: "Existing tag to publish a GitHub release for when it has none."
+        required: false
+        type: string
+      upgrade-from:
+        default: ""
+        description: "Stack the Upgrade job starts on. Empty takes the newest release below upgrade-to."
+        required: false
+        type: string
+      upgrade-to:
+        default: ""
+        description: "Stack the Upgrade job moves to. Empty takes the newest published stack, pre-releases included."
+        required: false
+        type: string
 
+# Release runs are never cancelled, so no tag loses its release
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: "${{ github.workflow }}-${{ (inputs.tag != '' || inputs.from-head == 'true' || github.event_name == 'push' && (contains(github.event.head_commit.message, 'Release: true') || contains(github.event.head_commit.message, 'Release:true') || contains(github.event.head_commit.message, 'Publish: true') || contains(github.event.head_commit.message, 'Publish:true'))) && 'release-' || '' }}${{ github.ref }}"
+  cancel-in-progress: "${{ !(inputs.tag != '' || inputs.from-head == 'true' || github.event_name == 'push' && (contains(github.event.head_commit.message, 'Release: true') || contains(github.event.head_commit.message, 'Release:true') || contains(github.event.head_commit.message, 'Publish: true') || contains(github.event.head_commit.message, 'Publish:true'))) }}"
 
 # Least-privilege GITHUB_TOKEN default for every job.
 permissions:
   contents: read
 
-# The house Python floor, one patch the pinned setup-python can install; the
-# runner's own python3 is older and would run every helper script on it.
+# The house Python floor. The runner's own python3 is older.
 env:
-  PYTHON_VERSION: "3.14.7"
+  PYTHON_VERSION: "3.15.2"
+  # The Release job's CLI, replaced by HYPERCI_INSTALL_OVERRIDE
+  HYPERCI_INSTALL: ${{ vars.HYPERCI_INSTALL_OVERRIDE || 'uvx --python 3.15 --no-cache --refresh hyperi-ci' }}
 
 jobs:
   compose:
@@ -70,53 +78,38 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
-      # Every step below runs a `make` target rather than the command directly,
-      # so `make check` locally and CI cannot drift apart.
-      #
-      # Resolves docker-compose.yml on both the registry and dev-override paths,
-      # against both Kafka backends. Hermetic: it reads the mandatory keys out of
-      # the compose file and supplies placeholders, so it reads neither the
-      # stack SSoT nor the registry.
+      # Each step runs the make target `make check` runs locally (docs/checks.md).
       - name: Validate compose
         run: make check-compose
 
-      # The stack must refuse to start unpinned rather than silently pull
-      # `latest`. Without that, an operator cannot answer "which image am I
-      # running?" on a production deploy target, so it gets asserted rather than
-      # assumed.
+      # The stack must refuse to start unpinned rather than pull `latest`.
       - name: Assert a fresh checkout hard-fails
         run: make check-hardfail
 
-      # Five audience-scoped documents plus a README whose whole job is to route
-      # between them. A deleted or renamed file leaves a link that still looks
-      # like a link, and the reader finds out rather than the author -- which is
-      # exactly what retiring docs/SCOPE.md did to six live links.
-      # Stdlib only, so it needs nothing installed.
+      # Every relative link in the docs resolves. Stdlib only.
       - name: Docs
         run: make check-docs
 
-      # The pin lives in the Makefile (RUFF_VERSION), so a local `make check`
-      # lints with the same version this does. Installed here rather than run
-      # through uvx to keep the runner off the network mid-job.
+      # RUFF_VERSION in the Makefile pins it. Installed here to keep the runner
+      # off the network mid-job.
       - name: Install ruff
         run: pipx install --python "${{ steps.python.outputs.python-path }}" "ruff==$(make -s print-ruff-version)"
 
-      # Every check above is driven by a Python helper script, so a bug in one of
-      # them shows up as a check that passes when it should not. They get linted
-      # like anything else. Config in ruff.toml.
+      # Lints the helper scripts every check above runs. Config in ruff.toml.
       - name: Python
         run: make check-python RUFF=ruff
 
-      # The credential helpers rewrite .env and decide whether a minted password
-      # reaches stdout, so they carry unit tests. They run on a tmp_path .env:
-      # nothing here starts a stack or touches the runner's own files.
-      # pipx builds each venv on its own interpreter unless told otherwise, and
-      # pytest runs the tests on whatever its venv holds.
-      # PyYAML is injected for the seed tests, which parse resources/seed.
+      # Unit tests over the helper scripts, on a tmp_path .env. pipx builds the
+      # venv on the interpreter it is given, and PyYAML is injected for the seed
+      # tests, which parse resources/seed.
       - name: Install pytest
         run: |
           pipx install --python "${{ steps.python.outputs.python-path }}" "pytest==$(make -s print-pytest-version)"
           pipx inject pytest "pyyaml==$(make -s print-pyyaml-version)"
+
+      # The zero_ok tile test reads the ClickHouse pin through oras
+      - name: Install oras
+        uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
 
       - name: Tests
         run: make check-tests PYTEST=pytest
@@ -141,14 +134,9 @@ jobs:
           # .git/config where any later step could read it.
           persist-credentials: false
 
-      # hadolint GATES: a decade old, stable rule IDs, and it lints the shell
-      # inside RUN via ShellCheck -- a correctness check droast structurally
-      # does not have.
-      # stdin form, per the standard, with no config file, so the exact same
-      # command is runnable locally -- no mount, no config discovery. DL3008 (pin
-      # apt versions) fires on the Rust builder and is deliberately left as a
-      # visible warning, not suppressed: `--failure-threshold error` lets a
-      # warning inform without blocking, and the reason sits in the Dockerfile.
+      # hadolint gates on error severity and lints the shell inside RUN through
+      # ShellCheck. Warnings such as DL3008 print without failing, and the reason
+      # sits in the Dockerfile.
       - name: Hadolint
         run: make check-dockerfile
 
@@ -160,31 +148,696 @@ jobs:
 
       # oras: setup-oras pinned by commit, which checks the release tarball against the SHA256 it ships
       - name: Install oras
-        uses: oras-project/setup-oras@005458ad77f1c8facd38a094e4af2e69e5607ff4 # v2.0.2
+        uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
 
       # Envoy's validate mode loads every listener, cluster and TLS context, so a proxy config that would crash-loop dfe-proxy or dfe-hyperdx-proxy fails here. With no .env, the Envoy is the one deployment.example.yaml's pinned stack carries, read anonymously from the stack manifest through oras. The TLS variants get a throwaway certificate from the runner's openssl.
       - name: Proxy configs
         run: make check-proxy
 
-# droast is DELIBERATELY NOT RUN HERE. That matches hyperi-ci's own posture --
-# quality/droast.py resolves it with `find_tool(recommended=False)` and info-skips
-# when absent, so hyperi-ci never installs it either -- but the reason here is
-# measured rather than inherited.
-#
-# Run against docker/dfe-rust-builder.Dockerfile on 2026-07-20 (droast 0.1.x,
-# `--no-fail`): 6 findings, 0 true positives.
-#
-#   DF036 no CMD/ENTRYPOINT   - false. The final stage is `FROM scratch AS export`,
-#                               an artefact export consumed via `--output`.
-#   DF001 unpinned image tag  - false. ARG RUST_IMAGE is `rust:1.97-trixie@sha256:...`;
-#                               droast does not resolve the ARG default. hadolint does.
-#   DF057 pipe, no pipefail   - false. `SHELL ["/bin/bash", "-o", "pipefail", "-c"]`
-#                               is set; droast ignores the SHELL directive.
-#   DF063 relative COPY dest  - false. The destination is `"/${BINARY}"`, absolute.
-#   DF005 unpinned apt        - duplicate of hadolint DL3008.
-#   DF033 no .dockerignore    - wrong context (assumes the Dockerfile's own dir).
-#
-# Two of those tell us to fix things this Dockerfile already fixes correctly, so
-# wiring it in would train people to ignore the advisory. droast.toml is kept so
-# `droast .` works locally for anyone who wants the cache-ordering rules hadolint
-# has no equivalent for. Revisit when its parser handles ARG defaults and SHELL.
+  # Only Docker on PATH: every profile set up, the default run
+  image:
+    name: Image
+    runs-on: ubuntu-26.04
+    timeout-minutes: 50
+    env:
+      IMAGE: dfe-docker:ci
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # ClickHouse stops inserting on a near-full hosted runner, so the unused SDKs go first.
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      # The demo clones dfe-transform-elastic, which is private, so the demo container gets a read token through DFE_SRC_REMOTE.
+      - name: Mint a read token for the demo's transform fetch
+        id: demo-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.CI_TOOLS_APP_CLIENT_ID }}
+          private-key: ${{ secrets.CI_TOOLS_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: dfe-transform-elastic
+          permission-contents: read
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      # The stack deployment.example.yaml pins, as image.yml bakes in
+      - name: Build the image
+        run: docker build --file docker/dfe-docker.Dockerfile --build-arg "IMAGE=$IMAGE" --build-arg "STACK=$(python3 scripts/quickstart_json.py --print-stack)" --tag "$IMAGE" .
+
+      # docker, curl and a few check tools. No make, no python
+      - name: Put only Docker on PATH
+        run: |
+          bin="$RUNNER_TEMP/docker-only"
+          mkdir -p "$bin" "$RUNNER_TEMP/dfe"
+          for tool in docker curl grep mkdir sha256sum; do
+            ln -s "$(command -v "$tool")" "$bin/$tool"
+          done
+          echo "DOCKER_ONLY=$bin" >> "$GITHUB_ENV"
+          echo "WORK=$RUNNER_TEMP/dfe" >> "$GITHUB_ENV"
+
+      - name: Set up every profile
+        run: |
+          export PATH="$DOCKER_ONLY"
+          if command -v make || command -v python3 || command -v python; then
+            echo "::error::make or python is still on PATH"
+            exit 1
+          fi
+          for profile in slim single; do
+            mkdir "$WORK/$profile"
+            cd "$WORK/$profile"
+            docker run --rm -v "${PWD}:/dfe" "$IMAGE" init --profile "$profile"
+            docker compose config -q
+          done
+
+      - name: Set up the default profile
+        run: |
+          export PATH="$DOCKER_ONLY"
+          mkdir "$WORK/default"
+          cd "$WORK/default"
+          said="$(docker run --rm -v "${PWD}:/dfe" "$IMAGE" init)"
+          printf '%s\n' "$said"
+          if [[ "$said" != *" $IMAGE login"* ]]; then
+            echo "::error::init's printed commands do not name $IMAGE, the image that ran"
+            exit 1
+          fi
+          docker compose config -q
+          docker compose config --services > "$WORK/default.services"
+
+      # Re-init, a bad profile and an upgrade must leave state alone
+      - name: Refuse and upgrade
+        run: |
+          export PATH="$DOCKER_ONLY"
+          cd "$WORK/default"
+          if docker run --rm -v "${PWD}:/dfe" "$IMAGE" init; then
+            echo "::error::init ran over an existing install"
+            exit 1
+          fi
+          secrets() { grep -h -E '^[A-Z0-9_]*(PASSWORD|SECRET|KEY)=' .env env/*.env | sha256sum; }
+          before="$(secrets)"
+          docker run --rm -v "${PWD}:/dfe" "$IMAGE" init --upgrade
+          if [ "$(secrets)" != "$before" ]; then
+            echo "::error::init --upgrade changed a minted secret"
+            exit 1
+          fi
+          docker compose config -q
+          mkdir "$WORK/bad"
+          cd "$WORK/bad"
+          if docker run --rm -v "${PWD}:/dfe" "$IMAGE" init --profile no-such-profile; then
+            echo "::error::init took a profile service_profiles.yaml does not declare"
+            exit 1
+          fi
+          shopt -s dotglob nullglob
+          left=(*)
+          if [ "${#left[@]}" -ne 0 ]; then
+            echo "::error::a refused init left ${left[*]} behind"
+            exit 1
+          fi
+
+      # A throwaway install, so its minted secrets protect nothing
+      - name: Hand the default install to the Windows job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          if-no-files-found: error
+          include-hidden-files: true
+          name: default-install
+          path: |
+            ${{ env.WORK }}/default
+            ${{ env.WORK }}/default.services
+            !${{ env.WORK }}/default/access-summary.md
+          retention-days: 1
+
+      - name: Start the default profile and reach the console
+        timeout-minutes: 20
+        run: |
+          export PATH="$DOCKER_ONLY"
+          cd "$WORK/default"
+          # A pull first, so a dropped registry connection gets a second try in
+          # `up`. Failures are ignored so the step reaches that retry.
+          docker compose pull --quiet --ignore-pull-failures
+          docker compose up -d --wait --wait-timeout 900
+          curl -fsSL --retry 5 --retry-all-errors -o /dev/null -w 'console answered %{http_code} at %{url_effective}\n' http://localhost:3000/
+
+      - name: Run the demo and take it out again
+        timeout-minutes: 15
+        env:
+          DFE_SRC_REMOTE: https://x-access-token:${{ steps.demo-token.outputs.token }}@github.com/hyperi-io
+        run: |
+          export PATH="$DOCKER_ONLY"
+          cd "$WORK/default"
+          docker run --rm -e DFE_SRC_REMOTE -v "${PWD}:${PWD}" -w "${PWD}" -v /var/run/docker.sock:/var/run/docker.sock "$IMAGE" demo
+          docker run --rm -v "${PWD}:${PWD}" -w "${PWD}" -v /var/run/docker.sock:/var/run/docker.sock "$IMAGE" demo-stop
+          docker compose config -q
+
+      - name: Show what did not come up
+        if: failure()
+        working-directory: ${{ env.WORK }}/default
+        run: |
+          docker compose ps --all
+          docker compose logs --no-color --tail 100
+          # A full runner disk stops writes, so a rowless demo shows it
+          df -h "$(docker info --format '{{.DockerRootDir}}')" || true
+          docker compose exec -T kafka-redpanda rpk cluster health || true
+
+      - name: Tear the stack down
+        if: always()
+        working-directory: ${{ env.WORK }}/default
+        run: |
+          if [ -f .env ]; then
+            docker compose --profile '*' down --volumes --remove-orphans
+          fi
+
+  # One Published leg per pack, in demo_pack_names order
+  demo-packs:
+    name: Demo Packs
+    runs-on: ubuntu-26.04
+    # Outlasts one stalled checkout fetch, which times out at 300s and retries.
+    timeout-minutes: 10
+    outputs:
+      dirs: ${{ steps.list.outputs.dirs }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: List the packs
+        id: list
+        run: |
+          dirs="$({ echo demo; find resources -mindepth 1 -maxdepth 1 -type d -name 'demo-*' -printf '%f\n' | LC_ALL=C sort; } | jq -Rnc '[inputs]')"
+          echo "dirs=$dirs" | tee -a "$GITHUB_OUTPUT"
+
+  # Release OCI files from this commit, run from an empty folder
+  published:
+    name: Published compose (${{ matrix.pack }})
+    needs: demo-packs
+    runs-on: ubuntu-26.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        pack: ${{ fromJSON(needs.demo-packs.outputs.dirs) }}
+    env:
+      IMAGE: dfe-docker:ci
+      PACK_DIR: resources/${{ matrix.pack }}
+      FILE: dfe-${{ matrix.pack }}.yaml
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # ClickHouse stops inserting on a near-full hosted runner, so the unused SDKs go first.
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      # The demo-feed service clones dfe-transform-elastic, which is private, through DFE_SRC_REMOTE.
+      - name: Mint a read token for the demo's transform fetch
+        id: demo-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.CI_TOOLS_APP_CLIENT_ID }}
+          private-key: ${{ secrets.CI_TOOLS_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: dfe-transform-elastic
+          permission-contents: read
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      # scripts/stack.py reads the stack's image pins through oras
+      - name: Install oras
+        uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+
+      - name: Build the image
+        run: docker build --file docker/dfe-docker.Dockerfile --build-arg "IMAGE=$IMAGE" --tag "$IMAGE" .
+
+      # The image is local, so its digest is the one finding allowed. --dry-run runs the release's `docker compose publish` over each file and pushes nothing. A field it can't decode fails this step.
+      - name: Generate, check and dry-run publish the files
+        env:
+          PACK: ${{ matrix.pack }}
+        run: |
+          docker compose version
+          pack=()
+          if [ "$PACK" != demo ]; then
+            pack=(--pack "${PACK#demo-}")
+          fi
+          python3 scripts/publish_compose.py --dry-run --image "$IMAGE" --out-dir "$RUNNER_TEMP/compose" "${pack[@]}"
+          echo "COMPOSE_DIR=$RUNNER_TEMP/compose" >> "$GITHUB_ENV"
+
+      # The demo file holds the whole stack plus the demo
+      - name: Start the demo and reach the console
+        timeout-minutes: 25
+        working-directory: ${{ env.COMPOSE_DIR }}
+        env:
+          DFE_SRC_REMOTE: https://x-access-token:${{ steps.demo-token.outputs.token }}@github.com/hyperi-io
+        run: |
+          docker compose -f "$FILE" pull --quiet --ignore-pull-failures
+          # The hunt floors are checked against the captured polls, never against what a live feed carries at the time
+          services="$(docker compose -f "$FILE" config --services)"
+          if grep -qx demo-replay <<< "$services"; then
+            printf 'services:\n  demo-replay:\n    environment:\n      DFE_DEMO_REPLAY_ONLY: "true"\n' > replay-only.yml
+            set -- -f replay-only.yml
+          fi
+          docker compose -f "$FILE" "$@" up -d --wait --wait-timeout 1200
+          curl -fsSL --retry 5 --retry-all-errors -o /dev/null -w 'console answered %{http_code} at %{url_effective}\n' http://localhost:3000/
+
+      # Secrets minted here: none in an env, no defaults accepted
+      - name: Run on secrets minted here
+        working-directory: ${{ env.COMPOSE_DIR }}
+        run: |
+          for svc in clickhouse demo-console demo-sources dfe-engine dfe-hunt-runner dfe-hyperdx dfe-loader dfe-ui hyperdx-documentdb otel-collector; do
+            held="$(docker inspect "$(docker compose -f "$FILE" ps -aq "$svc")" --format '{{range .Config.Env}}{{println .}}{{end}}' | cut -d= -f1 | grep -E '(PASSWORD|SECRET|TOKEN|KEY|MONGO_URI|IDENTITY)$' || true)"
+            if [ -n "$held" ]; then
+              echo "::error::$svc holds $held in its environment"
+              exit 1
+            fi
+          done
+          # secrets-init declares the admin's chosen name and password, which are empty on a run that chose none
+          init_env="$(docker inspect "$(docker compose -f "$FILE" ps -aq secrets-init)" --format '{{range .Config.Env}}{{println .}}{{end}}')"
+          held="$(printf '%s\n' "$init_env" | cut -d= -f1 | grep -E '(PASSWORD|SECRET|TOKEN|KEY|MONGO_URI|IDENTITY)$' | grep -vx DFE_ADMIN_PASSWORD || true)"
+          if [ -n "$held" ] || printf '%s\n' "$init_env" | grep -Eq '^DFE_ADMIN_(NAME|PASSWORD)=.'; then
+            echo "::error::secrets-init holds $held or a chosen admin login in its environment"
+            exit 1
+          fi
+          if docker compose -f "$FILE" exec -T clickhouse clickhouse-client --password '' --query 'SELECT 1'; then
+            echo "::error::ClickHouse took the empty default password"
+            exit 1
+          fi
+          docker compose -f "$FILE" exec -T dfe-engine sh -c '. /run/dfe-secrets/env && test ${#DFE_ENGINE_API_JWT_SECRET} -eq 64 && test ${#DFE_ENGINE_CLICKHOUSE_PASSWORD} -eq 32'
+          login="$(docker compose -f "$FILE" run --rm secrets-init login)"
+          DFE_LOGIN_NAME="$(printf '%s\n' "$login" | sed -n 's/^Console login: \(.*\) \/ .*$/\1/p')"
+          DFE_LOGIN_PASSWORD="$(printf '%s\n' "$login" | sed -n 's/^Console login: .* \/ \(.*\)$/\1/p')"
+          echo "::add-mask::$DFE_LOGIN_PASSWORD"
+          test "${#DFE_LOGIN_PASSWORD}" -eq 32
+          export DFE_LOGIN_NAME DFE_LOGIN_PASSWORD
+          docker compose -f "$FILE" exec -T -e DFE_LOGIN_NAME -e DFE_LOGIN_PASSWORD dfe-engine python -c 'import json, os, urllib.request
+          request = urllib.request.Request("http://localhost:8000/api/v1/auth/login", data=json.dumps({"username": os.environ["DFE_LOGIN_NAME"], "password": os.environ["DFE_LOGIN_PASSWORD"]}).encode(), headers={"Content-Type": "application/json"})
+          with urllib.request.urlopen(request, timeout=30) as answer:
+              assert json.load(answer).get("password_change_required") is True, "the first login is not held for a change"'
+
+      # Runs after the secrets step because the console login check replaces the login's issued password, which that step expects held. One checker proves the pack worked: its replayed sources land parsed rows, the intake and default tables stay empty, every source is deployed, each hunt fires under its ceiling, each dashboard and saved search returns rows, the console login can search, replayed fetcher polls land and the dead-letter queue stays empty. What a pack expects is data in resources/<pack>/verify.json
+      - name: Verify the pack worked
+        # Over the checker's 38 min of summed waits, so failures print
+        timeout-minutes: 40
+        working-directory: ${{ env.COMPOSE_DIR }}
+        env:
+          PACK: ${{ matrix.pack }}
+        run: python3 "$GITHUB_WORKSPACE/scripts/demo_verify.py" --pack "$PACK" --file "$FILE"
+
+      - name: Show what did not come up
+        if: failure()
+        working-directory: ${{ env.COMPOSE_DIR }}
+        run: |
+          docker compose -f "$FILE" ps --all
+          # The helpers and data path this pack's file runs, since a pack with no syslog has no stream or transform instance
+          services=()
+          for svc in $(docker compose -f "$FILE" config --services); do
+            case "$svc" in
+              secrets-init | demo-* | dfe-receiver | dfe-transform-elastic-* | kafka-redpanda) services+=("$svc") ;;
+            esac
+          done
+          docker compose -f "$FILE" logs --no-color --tail 100 "${services[@]}"
+          # A broker under its disk floor takes no writes, shown here
+          docker compose -f "$FILE" exec -T kafka-redpanda rpk cluster health || true
+          docker compose -f "$FILE" exec -T kafka-redpanda df -h /var/lib/redpanda/data || true
+          df -h "$(docker info --format '{{.DockerRootDir}}')" || true
+
+      - name: Tear the demo down
+        if: always()
+        run: |
+          if [ -f "${COMPOSE_DIR:-}/$FILE" ]; then
+            docker compose -f "$COMPOSE_DIR/$FILE" down --volumes --remove-orphans
+          fi
+
+  # Windows splits COMPOSE_FILE unless .env sets a separator
+  image-windows:
+    name: Image (Windows compose)
+    needs: image
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - name: Fetch the default install
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: default-install
+          path: ${{ runner.temp }}/dfe
+
+      - name: Read it with the Windows compose
+        shell: pwsh
+        run: |
+          Set-Location (Join-Path $env:RUNNER_TEMP 'dfe/default')
+          docker compose version
+          $listed = docker compose config --services
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $got = ($listed | Sort-Object) -join ','
+          $want = (Get-Content ../default.services | Sort-Object) -join ','
+          if ($got -ne $want) {
+            Write-Output "::error::Windows compose read $got where Linux read $want"
+            exit 1
+          }
+          Write-Output "Windows compose starts the same services: $got"
+
+  # One stack moved to the next over its own volumes, then a source made after the move
+  upgrade:
+    name: Upgrade
+    runs-on: ubuntu-26.04
+    # Over the sum of the step caps below, so a slow step fails on its own timeout
+    timeout-minutes: 95
+    env:
+      # The core path over gRPC, the lightest profile whose engine renders source routing
+      DFE_PROFILE: slim
+      UPGRADE_FROM: ${{ inputs.upgrade-from }}
+      UPGRADE_TO: ${{ inputs.upgrade-to }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # ClickHouse stops inserting on a near-full hosted runner, so the unused SDKs go first.
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      # scripts/stack.py lists the stack tags and reads their pins through oras
+      - name: Install oras
+        uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+
+      # The candidate is the newest release, or on a dispatch the newest stack of any kind, and the start the newest release below it, both run by this commit's compose
+      - name: Pick the two stacks
+        timeout-minutes: 5
+        run: |
+          python3 - <<'PY'
+          import os
+          import sys
+          sys.path.insert(0, "scripts")
+          import _registry
+          repo = _registry.manifest_repo()
+          published = {tag for tag in _registry.list_tags(repo=repo) if _registry._SEMVER.match(tag)}
+          dispatched = os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch"
+          to = os.environ.get("UPGRADE_TO") or _registry.latest_tag(prereleases="include" if dispatched else "exclude", repo=repo)
+          start = os.environ.get("UPGRADE_FROM")
+          for name, value in (("upgrade-from", start), ("upgrade-to", to)):
+              if value and value not in published:
+                  sys.exit(f"{name} {value!r} is not a stack {repo} publishes")
+          if not start:
+              below = _registry._sort_key(version=to)
+              releases = [tag for tag in published if _registry._is_stable(version=tag) and _registry._sort_key(version=tag) < below]
+              if not releases:
+                  sys.exit(f"no release stack below {to} to upgrade from")
+              start = max(releases, key=_registry._tag_order)
+          if _registry._sort_key(version=start) >= _registry._sort_key(version=to):
+              sys.exit(f"upgrade-from {start} does not rank below upgrade-to {to}")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write(f"UPGRADE_FROM={start}\nUPGRADE_TO={to}\n")
+          print(f"upgrading {start} -> {to}")
+          PY
+
+      # make ci ends with the self test, which posts marked events through the stack
+      - name: Start the older stack and post through it
+        timeout-minutes: 25
+        run: |
+          make init
+          make stack VERSION="$UPGRADE_FROM"
+          make ci
+
+      # No make clean, so the engine re-seeds its schemas over the older stack's tree
+      - name: Move to the newer stack over the same volumes
+        timeout-minutes: 25
+        run: |
+          make stack VERSION="$UPGRADE_TO"
+          make ci
+
+      # The header an unauthored source inherits must be the one the engine image seeds, and that header must put @timestamp in _timestamp
+      - name: A source made after the move takes the newer header
+        timeout-minutes: 10
+        run: |
+          python3 - <<'PY'
+          import http.client
+          import os
+          import subprocess
+          import sys
+
+          sys.path.insert(0, "scripts")
+          import post
+          from _pipeline import MARKER_EXPRESSIONS, ch_int, ch_marker_count, ch_query, escape_literal, http_post, marked_event, poll_until
+
+          # A time no clock on the runner gives, sent as the record's only time
+          EVENT_TIME = "2021-03-04T05:06:07.000Z"
+          EVENT_EPOCH = 1614834367
+          # The image's own seed, which start-up copies from and never writes, so the expected header owes nothing to the volume the server read
+          ORACLE = """
+          import os
+          from pathlib import Path
+          import yaml
+          from dfe_engine.schema.schema_loader import DEFAULT_SCHEMAS_SEED_DIR, SEED_DIR_ENV_VAR
+          from dfe_engine.source.models import DEFAULT_HEADER_TYPE
+          seed = Path(os.environ.get(SEED_DIR_ENV_VAR, DEFAULT_SCHEMAS_SEED_DIR)) / "common-header" / f"{DEFAULT_HEADER_TYPE}.yaml"
+          profile = yaml.safe_load(seed.read_text(encoding="utf-8"))
+          version = str(profile["current"])
+          expr = next(column.get("expr", "") for column in profile["versions"][version]["columns"] if column["name"] == "_timestamp")
+          print(version, "@timestamp" in expr)
+          """
+
+
+          def unchecked(what):
+              sys.exit(f"FAIL  could not check {what}")
+
+
+          def api(call, url, *args, **kwargs):
+              try:
+                  return call(url, *args, **kwargs)
+              except post.ApiUnreachable as error:
+                  unchecked(f"{url}: {error}")
+
+
+          post._load_env_file(component=post.ENGINE_COMPONENT, keys=(post.ADMIN_NAME_KEY, post.ADMIN_PASSWORD_KEY))
+          post._load_dotenv()
+          oracle = subprocess.run(["docker", "exec", post.api_container(), "python", "-c", ORACLE], capture_output=True, check=False, text=True)
+          if oracle.returncode != 0 or len(oracle.stdout.split()) != 2:
+              unchecked(f"the header the engine image seeds: {oracle.stderr.strip() or oracle.stdout.strip()!r}")
+          seeded, reads_event_time = oracle.stdout.split()
+          base = post._engine_base()
+          login = post.login(base=base)
+          if login.fault:
+              unchecked(f"anything, as the console login failed: {login.fault}")
+          failed = 0
+
+          status, defaults = api(post._api_get_json, f"{base}/system/defaults", token=login.token)
+          inherited = ((defaults or {}).get("common_header_version") or {}).get("effective") if status == 200 else None
+          if inherited is None:
+              unchecked(f"the inherited header: GET /system/defaults answered {status} with {defaults!r}")
+          if inherited == seeded:
+              print(f"PASS  a new source inherits header {inherited}, the version the engine image seeds")
+          else:
+              print(f"FAIL  a new source inherits header {inherited!r}, but the engine image seeds {seeded}")
+              failed = 1
+
+          name = f"upgrade{os.urandom(4).hex()}"
+          table = f"{post.TARGET_DB}.{name}"
+          request = {
+              "display_name": "Upgrade lane",
+              "match": {"field": "_source", "operator": "equals", "value": name},
+              "schema": {"meta_schema": "meta/syslog", "meta_schema_version": "1.0.0"},
+              "source": name,
+          }
+          status, body = api(post._api_post_json, f"{base}/sources", request, token=login.token)
+          if status != 201:
+              sys.exit(f"FAIL  POST /sources returned HTTP {status}: {body}")
+          status, body = api(post._api_post_json, f"{base}/sources/{name}/deploy", {}, token=login.token)
+          if status != 200:
+              sys.exit(f"FAIL  POST /sources/{name}/deploy returned HTTP {status}: {body}")
+          try:
+              service, ingest_url = post._ingest_target(table=name)
+              bearer = post.ingest_token(base=base, ingest_url=ingest_url, token=login.token)
+          except (post.ApiUnreachable, post.IngestCredentialError, post.IngestNotReady, post.NoIngestComponent) as error:
+              unchecked(f"{table}, as the ingest edge is not usable: {error}")
+          marker = f"upgrade-{os.urandom(6).hex()}"
+          record = marked_event(extra={"@timestamp": EVENT_TIME}, marker=marker, source=name)
+          answered = []
+
+          # Posted every attempt, because until the receiver re-reads its rules the record takes the catch-all
+          def landed():
+              try:
+                  answered.append(http_post(body=record, token=bearer, url=ingest_url))
+              except (http.client.HTTPException, OSError) as error:
+                  answered.append(repr(error))
+                  return None
+              return ch_marker_count(post.TARGET_DB, name, marker)
+
+          timeout = post._routing_timeout_seconds(bus=post._tier_has_bus())
+          rows = poll_until(landed, done=bool, interval=post.ROUTING_INTERVAL_SECONDS, timeout=timeout)
+          if not rows:
+              # The marker count is None both on an empty table and on one it cannot read, so the plain count tells them apart
+              total = ch_int(f"SELECT count() FROM {table}")
+              if total is None:
+                  unchecked(f"{table}: ClickHouse did not answer a count of it")
+              if total:
+                  unchecked(f"{table}: {total} row(s) landed but none of this run's marker could be read")
+              sys.exit(f"FAIL  nothing reached {table} through {service} within {timeout:.0f}s, the receiver last answered {answered[-1:]}")
+          if reads_event_time != "True":
+              sys.exit(f"FAIL  header {seeded}'s _timestamp no longer reads @timestamp, so this event-time check needs updating")
+          answers = [ch_query(f"SELECT count(), countIf(toUnixTimestamp(_timestamp) = {EVENT_EPOCH}) FROM {table} WHERE {expression} = '{escape_literal(marker)}' FORMAT TabSeparated") for expression in MARKER_EXPRESSIONS]
+          counts = [tuple(int(cell) for cell in answer.split()) for answer in answers if len(answer.split()) == 2 and all(cell.isdigit() for cell in answer.split())]
+          if not counts or max(counts)[0] == 0:
+              unchecked(f"the event time in {table}: ClickHouse answered {answers!r}")
+          total, matched = max(counts)
+          if total == matched:
+              print(f"PASS  all {total} row(s) in {table} carry the sent @timestamp in _timestamp")
+          else:
+              print(f"FAIL  {matched} of {total} row(s) in {table} carry the sent @timestamp {EVENT_TIME} in _timestamp, the rest the time they were received")
+              failed = 1
+          sys.exit(failed)
+          PY
+
+      - name: Show what did not come up
+        if: failure()
+        timeout-minutes: 5
+        run: |
+          docker compose -f docker-compose.yml --profile '*' ps --all || true
+          docker compose -f docker-compose.yml --profile '*' logs --no-color --tail 100 dfe-engine dfe-receiver dfe-loader || true
+          df -h "$(docker info --format '{{.DockerRootDir}}')" || true
+
+      - name: Tear the stack down
+        if: always()
+        timeout-minutes: 10
+        run: |
+          if [ -f .env ]; then
+            docker compose -f docker-compose.yml --profile '*' down --volumes --remove-orphans
+          fi
+
+  # Tags and publishes on `Release: true` or a dispatch
+  release:
+    name: Release
+    # An image that fails CI never gets a tag
+    needs: [compose, dockerfile, image, image-windows, published]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    # A dry run checks push access, which needs write
+    permissions:
+      contents: write
+    # Shared actions: hyperi-ci's release takes four languages
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # semantic-release reads every commit since the last tag
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ inputs.tag || github.sha }}
+
+      # Trailer gate, classification and version, as hyperi-ci does
+      - name: Plan the release
+        id: plan
+        uses: hyperi-io/hyperi-ci/.github/actions/predict-version@main
+        with:
+          bump: ${{ inputs.bump || 'auto' }}
+          from-head: ${{ inputs.from-head }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          tag: ${{ inputs.tag }}
+
+      - name: Install uv
+        if: steps.plan.outputs.will-release == 'true'
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+
+      # A GITHUB_TOKEN release starts no image.yml run
+      - name: Mint the release token
+        id: bot
+        if: steps.plan.outputs.will-release == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.GH_APP_CLIENT_ID }}
+          owner: ${{ github.repository_owner }}
+          permission-contents: write
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+
+      # Plan installed semantic-release and its config in this job
+      - name: Tag (semantic-release)
+        if: steps.plan.outputs.will-release == 'true' && (github.event_name == 'push' || inputs.from-head == 'true' && inputs.bump == 'auto')
+        env:
+          GITHUB_TOKEN: ${{ steps.bot.outputs.token }}
+        run: semantic-release --repository-url "https://github.com/${GITHUB_REPOSITORY}"
+
+      - name: Tag HEAD (forced bump or exact version)
+        if: steps.plan.outputs.will-release == 'true' && inputs.from-head == 'true' && inputs.bump != 'auto' && inputs.bump != ''
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          RELEASE_VERSION: ${{ steps.plan.outputs.version }}
+        run: ${{ env.HYPERCI_INSTALL }} tag-head --bump "$RELEASE_VERSION"
+
+      # Behind main nothing is tagged, so gh would tag main's tip
+      - name: Check the tag is on this commit
+        if: steps.plan.outputs.will-release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          tag="v${RELEASE_VERSION}"
+          head=$(git rev-parse "HEAD^{commit}")
+          if ! ref=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" --jq '.object.type + " " + .object.sha'); then
+            echo "::error::${tag} does not exist, so no GitHub release is published. Release the current head with 'hyperi-ci release'."
+            exit 1
+          fi
+          read -r kind sha <<< "$ref"
+          if [ "$kind" = "tag" ]; then
+            sha=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${sha}" --jq '.object.sha')
+          fi
+          if [ "$sha" != "$head" ]; then
+            echo "::error::${tag} is at ${sha} but this run checked out ${head}."
+            exit 1
+          fi
+
+      - name: Publish the GitHub release
+        if: steps.plan.outputs.will-release == 'true'
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          PRERELEASE: ${{ steps.plan.outputs.prerelease }}
+          RELEASE_VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          tag="v${RELEASE_VERSION}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "::notice::${tag} already has a GitHub release, so image.yml does not start again. Rebuild with: gh workflow run image.yml -f tag=${tag}"
+            exit 0
+          fi
+          kind=(--latest)
+          if [ "$PRERELEASE" = "true" ]; then
+            kind=(--prerelease --latest=false)
+          fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$tag" --generate-notes "${kind[@]}"
+
+      # Non-fatal: the release is out, and an old tag commits nothing
+      - name: Commit VERSION and CHANGELOG.md back
+        if: steps.plan.outputs.will-release == 'true' && inputs.tag == ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          HYPERCI_RELEASE_IDENTITY: app
+          RELEASE_BRANCH: ${{ github.ref_name }}
+          RELEASE_VERSION: ${{ steps.plan.outputs.version }}
+        run: ${{ env.HYPERCI_INSTALL }} release-commit --branch "$RELEASE_BRANCH" "$RELEASE_VERSION"
+
+# droast is not run here: it misreads ARG defaults and the SHELL directive, so its
+# findings on these Dockerfiles are false. droast.toml keeps `droast .` working by hand.

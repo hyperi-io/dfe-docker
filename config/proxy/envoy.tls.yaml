@@ -1,6 +1,6 @@
 # Project:   dfe-docker
 # File:      config/proxy/envoy.tls.yaml
-# Purpose:   envoy.yaml with TLS on both listeners
+# Purpose:   envoy.yaml with TLS on every listener
 # Language:  Envoy static config
 #
 # License:   BUSL-1.1
@@ -8,6 +8,7 @@
 #
 # Mounted instead of envoy.yaml when DFE_PROXY_TLS=true
 # Must equal envoy.yaml plus the marked TLS blocks (test_proxy_tls_config.py)
+# The receiver-ingest listener is TLS only, so lives here only
 
 admin:
   address:
@@ -15,15 +16,15 @@ admin:
 
 static_resources:
   clusters:
-    - name: hyperdx
+    - name: dfe-hyperdx
       dns_lookup_family: V4_ONLY
       load_assignment:
-        cluster_name: hyperdx
+        cluster_name: dfe-hyperdx
         endpoints:
           - lb_endpoints:
               - endpoint:
                   address:
-                    socket_address: { address: hyperdx, port_value: 8090 }
+                    socket_address: { address: dfe-hyperdx, port_value: 8090 }
       type: STRICT_DNS
     - name: dfe-engine
       dns_lookup_family: V4_ONLY
@@ -45,6 +46,18 @@ static_resources:
                   address:
                     socket_address: { address: dfe-ui, port_value: 3000 }
       type: STRICT_DNS
+    # BEGIN TLS
+    - name: dfe-receiver
+      dns_lookup_family: V4_ONLY
+      load_assignment:
+        cluster_name: dfe-receiver
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: dfe-receiver, port_value: 8080 }
+      type: STRICT_DNS
+    # END TLS
   listeners:
     - name: ingress
       address:
@@ -79,8 +92,9 @@ static_resources:
                         - direct_response:
                             status: 404
                           match: { case_sensitive: false, path_separated_prefix: /metrics }
+                        # Envoy's 15 s default cuts off DDL such as a retention change
                         - match: { prefix: /api/v1/ }
-                          route: { cluster: dfe-engine }
+                          route: { cluster: dfe-engine, timeout: 120s }
                         - match: { prefix: / }
                           route: { cluster: dfe-ui }
                 stat_prefix: ingress
@@ -99,20 +113,13 @@ static_resources:
                     private_key:
                       filename: /etc/envoy/certs/console.key
                 tls_params:
-                  # TLS 1.2 only, TLS 1.3 picks its own
-                  cipher_suites:
-                    - ECDHE-ECDSA-AES256-GCM-SHA384
-                    - ECDHE-RSA-AES256-GCM-SHA384
-                    - ECDHE-ECDSA-CHACHA20-POLY1305
-                    - ECDHE-RSA-CHACHA20-POLY1305
-                    - ECDHE-ECDSA-AES128-GCM-SHA256
-                    - ECDHE-RSA-AES128-GCM-SHA256
-                  # X25519MLKEM768 first, with P-384 added to Envoy's default X25519 and P-256
+                  # BoringSSL has no TLS 1.3 suite list to set, so a suite list here would apply to TLS 1.2 alone
+                  tls_minimum_protocol_version: TLSv1_3
+                  # Hybrid post-quantum groups first, then the P-384 CNSA 2.0 names
                   ecdh_curves:
+                    - MLKEM1024
                     - X25519MLKEM768
                     - P-384
-                    - X25519
-                    - P-256
           # END TLS
     - name: hyperdx-embed
       address:
@@ -139,7 +146,7 @@ static_resources:
                             value: "frame-ancestors 'self' %ENVIRONMENT(DFE_HYPERDX_EMBED_ANCESTOR)%"
                       routes:
                         - match: { prefix: / }
-                          route: { cluster: hyperdx }
+                          route: { cluster: dfe-hyperdx }
                 stat_prefix: hyperdx_embed
                 upgrade_configs:
                   - upgrade_type: websocket
@@ -148,3 +155,30 @@ static_resources:
           # An http embed inside the https console is blocked as mixed content
           transport_socket: *console_tls
           # END TLS
+    # BEGIN TLS
+    # External pushers reach the receiver here, on the console cert
+    - name: receiver-ingest
+      address:
+        socket_address: { address: 0.0.0.0, port_value: 8443 }
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                http_filters:
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+                route_config:
+                  name: receiver_ingest
+                  virtual_hosts:
+                    - name: receiver
+                      domains: ["*"]
+                      routes:
+                        # Waits on the receiver's reply, which sets its own limits
+                        - match: { prefix: / }
+                          route: { cluster: dfe-receiver, timeout: 120s }
+                stat_prefix: receiver_ingest
+                use_remote_address: true
+          transport_socket: *console_tls
+    # END TLS

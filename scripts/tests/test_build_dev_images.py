@@ -18,12 +18,17 @@ running the registry image beside a local build.
 import re
 from pathlib import Path
 
-import build_dev_images
-from _common import COMPOSE_FILE, PER_SOURCE_APP_KEYS
+import pytest
 
-_OVERRIDE_FILE = COMPOSE_FILE.parent / "docker-compose.override.yml"
+import build_dev_images
+from _common import COMPOSE_FILE, COMPOSE_ONE_SHOTS_FILE
+
 _SERVICE_KEY_RE = re.compile(r"^  ([A-Za-z0-9._-]+):$")
 _IMAGE_RE = re.compile(r"^    image: (.+)$")
+# A one-shot that runs its app's image by extending the app
+_EXTENDS_APP_RE = re.compile(
+    r"^    extends: \{file: docker-compose\.yml, service: ([A-Za-z0-9._-]+)\}$"
+)
 _DEPENDS_ON_RE = re.compile(r"^    depends_on:$")
 _DEPENDENCY_RE = re.compile(r"^      (?:- )?([A-Za-z0-9._-]+):?$")
 _REGISTRY_IMAGE_RE = re.compile(r"^\$\{IMAGE_REGISTRY:-[^}]*\}/([a-z0-9-]+):")
@@ -46,6 +51,8 @@ def _services(path: Path) -> dict[str, dict[str, object]]:
             continue
         elif image := _IMAGE_RE.match(line):
             current["image"] = image.group(1)
+        elif extended := _EXTENDS_APP_RE.match(line):
+            current["extends"] = extended.group(1)
         elif _DEPENDS_ON_RE.match(line):
             in_depends_on = True
         elif in_depends_on and (dependency := _DEPENDENCY_RE.match(line)):
@@ -57,10 +64,14 @@ def _services(path: Path) -> dict[str, dict[str, object]]:
 
 def _runners(*, component: str) -> set[str]:
     """Return every compose service that runs component's registry image, pinned one-shots aside."""
-    image = build_dev_images.SERVICE_REPO_DIRS.get(component, component)
+    image = component
+    services = {**_services(COMPOSE_FILE), **_services(COMPOSE_ONE_SHOTS_FILE)}
     runners = set()
-    for service, config in _services(COMPOSE_FILE).items():
-        match = _REGISTRY_IMAGE_RE.match(str(config.get("image", "")))
+    for service, config in services.items():
+        extended = services.get(str(config.get("extends", "")), {})
+        match = _REGISTRY_IMAGE_RE.match(
+            str(config.get("image", extended.get("image", "")))
+        )
         if match and match.group(1) == image and not _PINNED_ONE_SHOT_RE.match(service):
             runners.add(service)
     return runners
@@ -87,23 +98,6 @@ def test_a_local_build_repoints_every_service_that_runs_its_image():
     assert wrong == {}
 
 
-def test_the_committed_override_repoints_every_service_that_runs_a_component():
-    # A per-source app's instances extend docker-compose.yml and never read the override
-    override = _services(_OVERRIDE_FILE)
-    wrong = {}
-    for component in build_dev_images.buildable_components():
-        for service in sorted(_runners(component=component) - set(PER_SOURCE_APP_KEYS)):
-            got = override.get(service, {}).get("image")
-            if got != f"{component}:local":
-                wrong[service] = got
-
-    assert wrong == {}
-
-
-def test_the_committed_override_names_no_per_source_app() -> None:
-    assert set(_services(_OVERRIDE_FILE)) & set(PER_SOURCE_APP_KEYS) == set()
-
-
 def test_a_recorded_build_reads_back_as_the_components_it_put_on_local(
     tmp_path: Path,
 ) -> None:
@@ -116,18 +110,21 @@ def test_a_recorded_build_reads_back_as_the_components_it_put_on_local(
     ]
 
 
-def test_a_record_of_nothing_built_is_deleted(tmp_path: Path) -> None:
+def test_a_record_of_nothing_built_is_an_empty_overlay(tmp_path: Path) -> None:
+    # `make dev` names the record in the compose call after the build, so it must exist
     path = tmp_path / "docker-compose.local.yml"
-    path.write_text(data="services:\n", encoding="utf-8")
+    path.write_text(
+        data=build_dev_images.overlay_text(components=["dfe-engine"]), encoding="utf-8"
+    )
 
     build_dev_images._record(built=[], path=path)
 
-    assert not (path.exists())
+    assert path.read_text(encoding="utf-8").splitlines()[-1] == "services: {}"
     assert build_dev_images.overlay_components(path=path) == []
 
 
 def test_a_consumer_started_without_its_component_still_gets_it_built():
-    """hyperdx starts dfe-dashboards on a stack whose engine is off."""
+    """dfe-hyperdx starts dfe-dashboards on a stack whose engine is off."""
     services = _services(COMPOSE_FILE)
     missing = []
     for component in build_dev_images.buildable_components():
@@ -143,7 +140,7 @@ def test_a_consumer_started_without_its_component_still_gets_it_built():
 
 
 def test_dev_images_are_packaged_with_no_build_arg_the_release_does_not_set():
-    """hyperdx:local was built in browser-local mode, with authentication off."""
+    """dfe-hyperdx:local was built in browser-local mode, with authentication off."""
     for component in build_dev_images.buildable_components():
         command = build_dev_images._package_command(
             context=Path("ctx"), dockerfile=Path("ctx/Dockerfile"), service=component
@@ -152,3 +149,38 @@ def test_dev_images_are_packaged_with_no_build_arg_the_release_does_not_set():
         assert "--build-arg" not in command, component
         assert command[-1] == "ctx"
         assert f"{component}:local" in command
+
+
+def _engine_block(*, components: list[str]) -> list[str]:
+    """The lines of the dfe-engine service in the overlay built for `components`."""
+    lines = build_dev_images.overlay_text(components=components).splitlines()
+    start = lines.index("  dfe-engine:")
+    block = []
+    for line in lines[start + 1 :]:
+        if not (line.startswith("    ")):
+            break
+        block.append(line)
+    return block
+
+
+@pytest.mark.parametrize(
+    ("components", "engine_image"),
+    [
+        pytest.param(["dfe-engine"], True, id="the_engine_itself"),
+        pytest.param(["dfe-loader"], False, id="another_app"),
+        pytest.param(["dfe-ui", "dfe-fetcher"], False, id="several_apps"),
+    ],
+)
+def test_a_local_build_empties_the_engines_stack_images(
+    components: list[str], engine_image: bool
+) -> None:
+    block = _engine_block(components=components)
+
+    assert '      DFE_ENGINE_STACK_IMAGES: ""' in block
+    assert ("    image: dfe-engine:local" in block) is engine_image
+
+
+def test_an_overlay_of_nothing_built_leaves_the_stack_images_alone() -> None:
+    text = build_dev_images.overlay_text(components=[])
+
+    assert "DFE_ENGINE_STACK_IMAGES" not in text

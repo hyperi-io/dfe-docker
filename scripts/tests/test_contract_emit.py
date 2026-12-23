@@ -22,6 +22,7 @@ the source text is not the thing to assert about.
 
 import os
 import shutil
+import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -46,6 +47,8 @@ _APPS = (
 _CONTENT_MOUNT = "/app/content"
 _CONTENT_VOLUME = "dfe-engine-content"
 _CONTRACT_ROOT = f"{_CONTENT_MOUNT}/contract"
+# The emitter's app, as its command reads it. Compose keeps `$$` escaped in the model
+_APP_VAR = "$$CONTRACT_APP"
 _ENGINE_SERVICE = "dfe-engine"
 # The host `env/` tree inside the engine, where it writes each app's custom keys.
 _APP_ENV_MOUNT = "/app/app-env"
@@ -78,7 +81,6 @@ def _resolved(
     """Run the resolver for one profile and read back the assignments it wrote, its caller holding the `dotenv` fixture so the developer's .env changes nothing."""
     written = tmp_path / ".tmp" / "profile.mk"
     monkeypatch.setattr(resolve_profile, "PROFILE_MK", written)
-    monkeypatch.delenv(resolve_profile.ENGINE_CONTENT_DIR_VAR, raising=False)
     monkeypatch.setitem(os.environ, "DFE_PROFILE", profile)
     assert resolve_profile.main() == 0
     values: dict[str, str] = {}
@@ -130,12 +132,16 @@ def test_an_app_that_cannot_emit_does_not_stop_the_engine(
     app: str, services: dict[str, dict]
 ) -> None:
     """scalo exits non-zero on a write it cannot make, hence the wrapper."""
-    command = "".join(services[f"contract-{app}"]["command"])
+    emitter = services[f"contract-{app}"]
+    command = "".join(emitter["command"])
 
-    assert f"{app} config-schema --dir {_CONTRACT_ROOT}/{app}" in command
-    assert command.lstrip().startswith("if ")
+    assert emitter["environment"]["CONTRACT_APP"] == app
+    assert (
+        f'"{_APP_VAR}" config-schema --dir "{_CONTRACT_ROOT}/{_APP_VAR}.new"' in command
+    )
+    assert "\nif " in command
     assert "else" in command
-    assert services[f"contract-{app}"]["entrypoint"] == ["/bin/sh", "-c"]
+    assert emitter["entrypoint"] == ["/bin/sh", "-c"]
 
 
 @pytest.mark.parametrize("app", _APPS)
@@ -147,9 +153,8 @@ def test_the_contract_names_the_ref_that_produced_it(
     command = "".join(emitter["command"])
 
     assert emitter["environment"]["CONTRACT_REF"] == services[app]["image"]
-    assert "CONTRACT_REF" in command
-    assert f'"app":"{app}"' in command
-    assert f"{_CONTRACT_ROOT}/{app}/source.json" in command
+    assert f'"{_APP_VAR}" "$$CONTRACT_REF"' in command
+    assert f'"{_CONTRACT_ROOT}/{_APP_VAR}.new/source.json"' in command
 
 
 def test_the_engine_waits_for_every_contract_and_requires_none(
@@ -170,7 +175,7 @@ def test_the_engine_reads_the_directory_the_one_shots_wrote(
 ) -> None:
     engine = services[_ENGINE_SERVICE]
 
-    assert engine["environment"]["DFE_APP_CONTRACT_DIR"] == _CONTRACT_ROOT
+    assert engine["environment"]["DFE_ENGINE_APP_CONTRACT_DIR"] == _CONTRACT_ROOT
     assert _CONTENT_MOUNT in {volume["target"] for volume in engine["volumes"]}
 
 
@@ -178,7 +183,7 @@ def test_a_tier_that_projects_nothing_leaves_the_engine_no_contract_directory() 
     """The resolver's EMPTY has to survive: `${VAR-...}`, never `${VAR:-...}`."""
     services = _model(**{resolve_profile.ENGINE_CONTRACT_DIR_VAR: ""})
 
-    assert services[_ENGINE_SERVICE]["environment"]["DFE_APP_CONTRACT_DIR"] == ""
+    assert services[_ENGINE_SERVICE]["environment"]["DFE_ENGINE_APP_CONTRACT_DIR"] == ""
 
 
 def test_the_engine_is_told_where_to_write_a_custom_env(
@@ -187,7 +192,7 @@ def test_the_engine_is_told_where_to_write_a_custom_env(
     """The directory it is given has to BE the bind mount, or it writes nowhere."""
     engine = services[_ENGINE_SERVICE]
 
-    assert engine["environment"]["DFE_DEPLOYMENT_APP_ENV_DIR"] == _APP_ENV_MOUNT
+    assert engine["environment"]["DFE_ENGINE_DEPLOYMENT_APP_ENV_DIR"] == _APP_ENV_MOUNT
     writable = {
         volume["target"]
         for volume in engine["volumes"]
@@ -282,7 +287,7 @@ def test_a_profile_without_core_hands_the_engine_no_contract_directory(
 ) -> None:
     """With core off nothing is rendered, so no app's contract is read either."""
     monkeypatch.setitem(os.environ, "DFE_CORE_ENABLED", "false")
-    values = _resolved("slim-kafka", tmp_path, monkeypatch)
+    values = _resolved("single", tmp_path, monkeypatch)
 
     assert values[resolve_profile.ENGINE_CONTRACT_DIR_VAR] == ""
 
@@ -299,3 +304,68 @@ def test_the_contract_key_is_written_whatever_the_answer(
     values = _resolved(profile, tmp_path, monkeypatch)
 
     assert resolve_profile.ENGINE_CONTRACT_DIR_VAR in values
+
+
+_FAKE_APP = """#!/bin/sh
+# Stands in for the app binary: `config-schema --dir D` writes one file, or fails as told.
+[ -n "$FAKE_FAIL" ] && exit 1
+mkdir -p "$3" && echo new > "$3/schema.json"
+# Leaves D unwritable, so the emitter's own source.json cannot be written into it.
+[ -z "$FAKE_READ_ONLY" ] || chmod a-w "$3"
+"""
+
+
+@pytest.mark.parametrize(
+    ("fake", "left"),
+    [
+        pytest.param({}, ["schema.json", "source.json"], id="emits"),
+        pytest.param({"FAKE_FAIL": "1"}, None, id="fails"),
+        pytest.param({"FAKE_READ_ONLY": "1"}, None, id="source-unwritable"),
+    ],
+)
+@pytest.mark.parametrize("app", _APPS)
+def test_an_emission_replaces_the_last_one_whole_or_leaves_none(
+    app: str,
+    services: dict[str, dict],
+    tmp_path: Path,
+    fake: dict[str, str],
+    left: list[str] | None,
+) -> None:
+    """The volume outlives the release, so a failed emission must not leave the last one."""
+    if shutil.which("sh") is None:
+        pytest.skip("the emitter's command is a POSIX shell script")
+    if "FAKE_READ_ONLY" in fake and os.geteuid() == 0:
+        pytest.skip("root writes into a read-only directory")
+    content = tmp_path / "content"
+    published = content / "contract" / app
+    published.mkdir(parents=True)
+    (published / "stale.json").write_text("old", encoding="utf-8")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    (bindir / app).write_text(_FAKE_APP, encoding="utf-8")
+    (bindir / app).chmod(0o755)
+    emitter = services[f"contract-{app}"]
+    script = (
+        "".join(emitter["command"])
+        .replace("$$", "$")
+        .replace(_CONTENT_MOUNT, str(content))
+    )
+    environment = {
+        "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}",
+        "CONTRACT_APP": app,
+        "CONTRACT_REF": "ref",
+        **fake,
+    }
+
+    result = subprocess.run(
+        ["sh", "-c", script], capture_output=True, env=environment, text=True
+    )
+    staged = content / "contract" / f"{app}.new"
+    if staged.exists():
+        staged.chmod(0o755)
+
+    assert result.returncode == 0, result.stderr
+    if left is None:
+        assert not published.exists()
+    else:
+        assert sorted(path.name for path in published.iterdir()) == left

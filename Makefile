@@ -8,6 +8,8 @@
 
 .DEFAULT_GOAL := help
 export PYTHONPYCACHEPREFIX := $(CURDIR)/.tmp/pycache
+# The parse writes generated compose files into .tmp/, which a fresh checkout lacks
+$(shell mkdir -p .tmp)
 
 # Read only when present, because make builds a missing include before any goal
 # and `make help` must not mint secrets. Goals that need .env depend on it.
@@ -22,38 +24,24 @@ export CLICKHOUSE_PASSWORD
 export CLICKHOUSE_URL
 export CLICKHOUSE_USERNAME
 
-# Host UID/GID passed to live-mode containers (docker-compose.live.yml) that
-# write to bind-mounted host dirs (dfe-engine config/schemas), so files are owned
-# by the host user rather than the image user and writes don't hit permission
-# errors. The GID is also the group every stack adds to dfe-engine, which is how
-# it writes env/<app>.custom.env into the checkout.
+# Strips the spaces an inline comment leaves before the `#` in a pin, which compose rejects as "invalid reference format"
+$(foreach pin,$(filter DFE_%_VERSION DFE_%_VERSION_TAG,$(.VARIABLES)),$(eval $(pin) := $(strip $($(pin)))))
+
+# The host user, which dfe-ui runs as under LIVE_UI=1, both proxies under console TLS and check-proxy's Envoy always, so what they write or read in the checkout stays its own. Its GID is also the group every stack adds to dfe-engine, which is how it writes env/<app>.custom.env into the checkout
 export DFE_DEV_UID := $(shell id -u)
 export DFE_DEV_GID := $(shell id -g)
 
-# Live-edit mode: `make dev LIVE=1` layers docker-compose.live.yml, which
-# bind-mounts dfe-engine config/schemas from DFE_SRC_ROOT so edits land without
-# a rebuild. COMPOSE_FILE chains the overlay for every plain `docker compose`
-# call this make run spawns; the targets that pass -f explicitly (ci, down,
-# clean) ignore COMPOSE_FILE by design, so the registry path stays untouched.
-# External data location: DFE_DATA_ROOT (env, else .env) rehomes every stateful
-# volume onto that path via docker-compose.storage.yml. STORAGE_FLAGS carries it
-# onto the explicit `-f` targets (ci, ci-pull), which must relocate storage too.
+# DFE_DATA_ROOT (env, else .env) rehomes every stateful volume onto that path via compose/storage.yml. STORAGE_FLAGS carries it onto the targets that pass -f themselves
 DFE_DATA_ROOT ?= $(shell sed -n 's/^DFE_DATA_ROOT=//p' .env 2>/dev/null)
 ifneq ($(strip $(DFE_DATA_ROOT)),)
     export DFE_DATA_ROOT
-    STORAGE_CHAIN := :docker-compose.storage.yml
-    STORAGE_FLAGS := -f docker-compose.storage.yml
+    STORAGE_CHAIN := :compose/storage.yml
+    STORAGE_FLAGS := -f compose/storage.yml
 endif
 
-# Goals that work without a resolved service profile. The check-* targets belong
-# here because their whole point is running on a fresh checkout -- resolving a
-# profile first would make them fail for the reason they exist to detect.
-#
-# down/clean belong here too: neither references PROFILE_FLAGS or ACTIVE_SERVICES
-# any more (both sweep every profile), and requiring a resolvable profile to STOP
-# a stack is the same lockout the compose secret comments argue against -- set
-# DFE_PROFILE to something that does not exist and you could not tear down.
-BOOTSTRAP_GOALS := init env-files creds certs dev-posture help stack dial modes down clean demo-stop limits check check-compose check-hardfail check-dockerfile check-docs check-locks check-proxy check-python check-tests
+# Goals that run without a resolved profile, so a fresh checkout can be checked
+# and a stack on a broken profile can still be stopped.
+BOOTSTRAP_GOALS := init env-files creds certs up demo dev-posture e2e-posture e2e-posture-off e2e-posture-check help stack dial modes down clean demo-stop limits check check-compose check-hardfail check-dockerfile check-docs check-locks check-proxy check-python check-tests print-default-profile print-demo-stream publish-compose
 
 # Resolve the active profile only when a goal actually needs the compose stack
 ifneq (,$(filter-out $(BOOTSTRAP_GOALS),$(or $(MAKECMDGOALS),help)))
@@ -73,25 +61,19 @@ ifneq (,$(filter-out $(BOOTSTRAP_GOALS),$(or $(MAKECMDGOALS),help)))
         endif
         ACTIVE_SERVICES := $(filter $(SERVICES),$(DFE_SERVICES))
     endif
-    # `make dev LOCAL="dfe-engine dfe-ui"` builds only those and keeps the rest
-    # on the registry pins: the build writes docker-compose.local.yml for the
-    # built components and the compose call names its files explicitly, which
-    # keeps the auto-loaded all-local override out. Empty LOCAL is plain dev.
+    # The overlay every dev compose call names, which the build writes to put what it built on `:local`. LOCAL="dfe-engine dfe-ui" builds only those
     LOCAL ?=
-    LOCAL_OVERLAY := docker-compose.local.yml
-    # The pull runs before the build writes any overlay, so it names none either
-    # way and resolves every image to its registry pin. The auto-loaded override
-    # otherwise sends it after a `:local` tag nothing has built yet, reached
-    # through an image consumer (dfe-hunt-runner runs dfe-engine's image), so it
-    # bites even when the profile holds no DFE service of its own.
-    # DEV_PULL_FLAGS and DEV_FLAGS expand at use time: UI_FLAGS is filled below.
-    DEV_PULL_FLAGS = -f docker-compose.yml $(STORAGE_FLAGS) $(UI_FLAGS) $(LIVE_UI_FLAGS)
+    LOCAL_OVERLAY := .tmp/docker-compose.local.yml
+    # Empty until a build writes it, so no dev chain names a missing file
+    $(if $(wildcard $(LOCAL_OVERLAY)),,$(file > $(LOCAL_OVERLAY),services: {}))
+    # Expanded at use time, since UI_FLAGS is filled below. The pull runs before the build, so it names no overlay and every image resolves to its registry pin
+    DEV_PULL_FLAGS = -f docker-compose.yml $(STORAGE_FLAGS) $(UI_FLAGS) $(LIVE_UI_FLAGS) $(LIVE_ENGINE_FLAGS)
+    DEV_FLAGS = -f docker-compose.yml -f $(LOCAL_OVERLAY) $(STORAGE_FLAGS) $(UI_FLAGS) $(LIVE_UI_FLAGS) $(LIVE_ENGINE_FLAGS)
     # `LIVE_UI=1` runs dfe-ui from the checkout, so there is no dfe-ui image to build.
     LIVE_UI_SKIP := $(if $(strip $(LIVE_UI)),dfe-ui)
     ifeq ($(strip $(LOCAL)),)
-        # DFE_SERVICES names a per-source app's instances and never the app, so the apps the profile runs per source are built beside it. The build records what it made in the overlay file, which `make apply` reads to keep an instance on its local image
+        # DFE_SERVICES names a per-source app's instances and never the app, so the apps the profile runs per source are built beside it. The build records what it made in the overlay, which `make apply` reads to keep an instance on its local image
         DEV_BUILD := $(filter-out $(LIVE_UI_SKIP),$(ACTIVE_SERVICES)) $(DFE_PER_SOURCE_APPS)
-        DEV_FLAGS :=
         DEV_OVERLAY_ARG := --record $(LOCAL_OVERLAY)
     else
         # Validated against the buildable set rather than the resolved stack: a
@@ -113,37 +95,20 @@ ifneq (,$(filter-out $(BOOTSTRAP_GOALS),$(or $(MAKECMDGOALS),help)))
             $(error LIVE_UI=1 runs dfe-ui from your checkout with `next dev`, so there is no dfe-ui image to build. Drop dfe-ui from LOCAL)
         endif
         DEV_BUILD := $(LOCAL)
-        # The local overlay takes the committed override's slot, keeping the
-        # default chain's relative order so `LIVE=1` resolves the engine volumes
-        # the same way with and without LOCAL.
-        DEV_FLAGS = -f docker-compose.yml -f $(LOCAL_OVERLAY)
-        ifneq ($(strip $(LIVE)),)
-            DEV_FLAGS += -f docker-compose.live.yml
-        endif
-        DEV_FLAGS += $(STORAGE_FLAGS) $(UI_FLAGS) $(LIVE_UI_FLAGS)
         DEV_OVERLAY_ARG := --overlay $(LOCAL_OVERLAY)
     endif
 endif
 
 # ---------------------------------------------------------------------------
-# Web UI exposure
-#
-# Two dials, because "external" means different things on the two boxes compose
-# deploys to. DFE_BIND_SCOPE=localhost (the default, a developer workstation)
-# publishes every UI on 127.0.0.1 so the host sees them and the LAN does not;
-# DFE_BIND_SCOPE=all publishes on 0.0.0.0 for a small/VM deploy. It resolves to
-# DFE_UI_BIND_HOST, the address compose interpolates into every UI port mapping.
-# Ingest (DFE_INGRESS_BIND_HOST) and the operator ports (DFE_BIND_HOST) keep
-# their own audiences and are untouched by it.
-#
-# Every UI publishes by default. An opt-out drops that service's ports mapping,
-# which compose merging cannot do by override -- hence a `!reset` fragment per
-# UI, chained here the same way STORAGE_CHAIN chains the storage overlay.
-# DFE_INFRA_UIS_EXTERNAL=false is the kill switch: it unpublishes every
-# INFRA-class UI at once and beats their individual flags. dfe-ui and the engine
-# API are PRODUCT class and answer only to their own.
-#
-# Below the profile block because DFE_AUTH_RESOLVED comes from .tmp/profile.mk, so the profile key and the env var can never disagree about whether the auth proxies are in play. The bootstrap goals skip that include and read it empty, which is the auth-off branch, the safe direction for a target that only stops a stack or checks a file.
+# Console TLS is on unless DFE_PROXY_TLS=false: docs/configuration.md, "Console TLS".
+# Exported, so every helper a recipe runs reads the answer make acted on and not a key .env may lack.
+# ---------------------------------------------------------------------------
+DFE_PROXY_TLS ?= true
+export DFE_PROXY_TLS
+
+# ---------------------------------------------------------------------------
+# Web UI exposure: docs/operating.md, "Web UIs: one scope dial, one kill switch".
+# Below the profile block, because DFE_AUTH_RESOLVED comes from .tmp/profile.mk.
 # ---------------------------------------------------------------------------
 DFE_BIND_SCOPE ?= localhost
 ifeq ($(strip $(DFE_BIND_SCOPE)),localhost)
@@ -154,16 +119,9 @@ else
     $(error DFE_BIND_SCOPE must be `localhost` or `all`, got '$(strip $(DFE_BIND_SCOPE))')
 endif
 
-# `all` publishes the UIs on addresses this box cannot infer, and two services
-# build absolute URLs from DFE_EXTERNAL_ORIGIN -- dfe-proxy's frame-ancestors
-# policy for the embedded HyperDX views, and next-auth's redirects. At loopback
-# both name the browser's own machine, so the console comes up with its
-# observability views blocked.
-#
-# Only the goals that start or self-test the stack ask for it. The bootstrap
-# goals are exempt for the reason BOOTSTRAP_GOALS gives: needing a key to stop a
-# stack, or to check a file, is a lockout.
-ORIGIN_GOALS := dev ci up apply infra post test-source test-flows
+# DFE_BIND_SCOPE=all needs DFE_EXTERNAL_ORIGIN on the goals that start or self-test
+# the stack: docs/configuration.md, "External origin".
+ORIGIN_GOALS := dev ci up apply infra post test-source test-flows test-gnmi print-compose-env
 # The e2e suites start a stack per test and probe the console at DFE_EXTERNAL_ORIGIN's host under console TLS, so there they need what a start goal needs.
 E2E_GOALS := test-e2e test-resilience
 ifeq ($(strip $(DFE_PROXY_TLS)),true)
@@ -176,12 +134,12 @@ ifeq ($(strip $(DFE_BIND_SCOPE)),all)
     ifneq (,$(filter $(ORIGIN_GOALS),$(or $(MAKECMDGOALS),help)))
         ORIGIN_UNUSABLE := $(if $(strip $(DFE_EXTERNAL_ORIGIN)),$(filter $(strip $(DFE_EXTERNAL_ORIGIN)),$(LOOPBACK_ORIGINS)),unset)
         ifneq ($(ORIGIN_UNUSABLE),)
-            $(error DFE_BIND_SCOPE=all publishes the UIs beyond loopback, so DFE_EXTERNAL_ORIGIN must name the address browsers use -- it is $(if $(strip $(DFE_EXTERNAL_ORIGIN)),'$(strip $(DFE_EXTERNAL_ORIGIN))',unset). HyperDX's frame-ancestors policy and every next-auth redirect are built from it, so the console loads with its observability views blocked and sends logins back to the wrong host. Set DFE_EXTERNAL_ORIGIN=http://<the address browsers use> in .env or the environment, or leave DFE_BIND_SCOPE=localhost)
+            $(error DFE_BIND_SCOPE=all publishes the UIs beyond loopback, so DFE_EXTERNAL_ORIGIN must name the address browsers use -- it is $(if $(strip $(DFE_EXTERNAL_ORIGIN)),'$(strip $(DFE_EXTERNAL_ORIGIN))',unset). dfe-hyperdx's frame-ancestors policy and every next-auth redirect are built from it, so the console loads with its observability views blocked and sends logins back to the wrong host. Set DFE_EXTERNAL_ORIGIN=$(if $(filter true,$(strip $(DFE_PROXY_TLS))),https,http)://<the address browsers use> in .env or the environment, or leave DFE_BIND_SCOPE=localhost)
         endif
     endif
 endif
 
-# Compose appends `:<port>` to each of these (next-auth's NEXTAUTH_URL, HyperDX's FRONTEND_URL, the oauth2-proxy callbacks), so a value that already carries a port, a path or a query builds a URL no browser can parse: dfe-ui answers 500 on `https://host:3000:3000`. DFE_EXTERNAL_ORIGIN and DFE_HYPERDX_APP_URL also feed dfe-proxy's frame-ancestors source list, where a `;` in the value starts a new directive. Each must be a scheme and a host only, on every stack and with TLS on or off.
+# Compose appends `:<port>` to each of these (next-auth's NEXTAUTH_URL, dfe-hyperdx's FRONTEND_URL, the oauth2-proxy callbacks), so a value that already carries a port, a path or a query builds a URL no browser can parse: dfe-ui answers 500 on `https://host:3000:3000`. DFE_EXTERNAL_ORIGIN and DFE_HYPERDX_APP_URL also feed dfe-proxy's frame-ancestors source list, where a `;` in the value starts a new directive. Each must be a scheme and a host only, on every stack and with TLS on or off.
 APPENDED_ORIGINS := DFE_EXTERNAL_ORIGIN DFE_HYPERDX_APP_URL DFE_OAUTH2_PROXY_EXTERNAL_ORIGIN
 # The value without the surrounding quotes compose strips and make keeps.
 origin_value = $(patsubst "%",%,$(patsubst '%',%,$(strip $($(1)))))
@@ -248,32 +206,68 @@ endef
 
 UI_CHAIN :=
 UI_FLAGS :=
+
+# The services whose host ports the exposure dials take away. dfe-proxy carries the console and dfe-hyperdx-proxy both dfe-hyperdx origins
+UNPUBLISHED :=
 ifeq ($(strip $(DFE_UI_EXTERNAL)),false)
-    $(eval $(call chain_fragment,docker-compose.unpublish-dfe-ui.yml))
+    UNPUBLISHED += dfe-proxy
 endif
 ifeq ($(strip $(DFE_ENGINE_API_EXTERNAL)),false)
-    $(eval $(call chain_fragment,docker-compose.unpublish-engine-api.yml))
+    UNPUBLISHED += dfe-engine
 endif
 
 # Infra class. With the auth profile armed each infra UI moves BEHIND its
 # oauth2-proxy, so its own port is unpublished either way and the gate lands on
 # the proxy instead.
 ifeq ($(strip $(DFE_AUTH_RESOLVED)),true)
-    $(eval $(call chain_fragment,docker-compose.unpublish-kafbat.yml))
-    $(eval $(call chain_fragment,docker-compose.unpublish-hyperdx.yml))
+    UNPUBLISHED += kafka-ui dfe-hyperdx-proxy
     ifneq ($(KAFBAT_GATED),)
-        $(eval $(call chain_fragment,docker-compose.unpublish-auth-kafbat.yml))
+        UNPUBLISHED += oauth2-proxy-kafbat
     endif
     ifneq ($(HYPERDX_GATED),)
-        $(eval $(call chain_fragment,docker-compose.unpublish-auth-hyperdx.yml))
+        UNPUBLISHED += oauth2-proxy-hyperdx oauth2-proxy-hyperdx-api
     endif
 else
     ifneq ($(KAFBAT_GATED),)
-        $(eval $(call chain_fragment,docker-compose.unpublish-kafbat.yml))
+        UNPUBLISHED += kafka-ui
     endif
     ifneq ($(HYPERDX_GATED),)
-        $(eval $(call chain_fragment,docker-compose.unpublish-hyperdx.yml))
+        UNPUBLISHED += dfe-hyperdx-proxy
     endif
+endif
+
+# The line break $(file) writes between a fragment's lines
+define newline
+
+
+endef
+
+# The console's dfe-hyperdx embed goes with dfe-hyperdx, auth or not, keeping the console's line. dfe-proxy's own reset drops both and a second key would be duplicate YAML
+EMBED_UNPUBLISHED := $(if $(filter dfe-proxy,$(UNPUBLISHED)),,$(HYPERDX_GATED))
+
+ifneq ($(strip $(UNPUBLISHED))$(EMBED_UNPUBLISHED),)
+    $(file > .tmp/docker-compose.unpublish.yml,# Generated by make$(newline)services:)
+    $(foreach service,$(UNPUBLISHED),$(file >> .tmp/docker-compose.unpublish.yml,  $(service):$(newline)    ports: !reset []))
+    ifneq ($(EMBED_UNPUBLISHED),)
+        $(file >> .tmp/docker-compose.unpublish.yml,  dfe-proxy:$(newline)    ports: !override$(newline)      - $${DFE_UI_BIND_HOST:-127.0.0.1}:$${DFE_UI_PORT:-3000}:8080)
+    endif
+    $(eval $(call chain_fragment,.tmp/docker-compose.unpublish.yml))
+endif
+
+# A receiver listener's host port publishes once its key is set. The listener itself is enabled in the receiver's config
+RECEIVER_LISTENERS := BEATS:5044 GRPC:6000 HEC:8088 OTLP_GRPC:4317 OTLP_HTTP:4318 SYSLOG_UDP:514/udp SYSLOG_TCP:514 SYSLOG_TLS:6514 NETFLOW:2055/udp IPFIX:4739/udp SFLOW:6343/udp
+RECEIVER_PORTS_SET := $(strip $(foreach listener,$(RECEIVER_LISTENERS),$(if $(strip $(DFE_RECEIVER_$(firstword $(subst :, ,$(listener)))_PORT)),$(listener))))
+
+ifneq ($(RECEIVER_PORTS_SET),)
+    $(file > .tmp/docker-compose.receiver-ports.yml,# Generated by make$(newline)services:$(newline)  dfe-receiver:$(newline)    ports:)
+    $(foreach listener,$(RECEIVER_PORTS_SET),$(file >> .tmp/docker-compose.receiver-ports.yml,      - $${DFE_INGRESS_BIND_HOST:-0.0.0.0}:$${DFE_RECEIVER_$(firstword $(subst :, ,$(listener)))_PORT}:$(lastword $(subst :, ,$(listener)))))
+    $(eval $(call chain_fragment,.tmp/docker-compose.receiver-ports.yml))
+endif
+
+# A host directory mounts read only into dfe-fetcher once DFE_FETCHER_INPUT_DIR is set, for a `sources.file` source to read. `create_host_path: false` makes a mistyped path fail the start instead of mounting an empty directory Docker made
+ifneq ($(strip $(DFE_FETCHER_INPUT_DIR)),)
+    $(file > .tmp/docker-compose.fetcher-input.yml,# Generated by make$(newline)services:$(newline)  dfe-fetcher:$(newline)    volumes:$(newline)      - type: bind$(newline)        source: $${DFE_FETCHER_INPUT_DIR}$(newline)        target: /mnt/input$(newline)        read_only: true$(newline)        bind:$(newline)          create_host_path: false)
+    $(eval $(call chain_fragment,.tmp/docker-compose.fetcher-input.yml))
 endif
 
 # One service per app instance dfe-engine has rendered a config for, generated
@@ -283,17 +277,13 @@ ifeq ($(strip $(DFE_INSTANCES_RESOLVED)),true)
     $(eval $(call chain_fragment,.tmp/docker-compose.instances.yml))
 endif
 
-# Container stdout to the collector. Off wherever the collector is, because the
-# fluentd driver cannot be read back by `docker compose logs` and would cost an
-# operator that with nothing collecting at the other end. Empty for the bootstrap
-# goals, which reads as off -- the safe direction for a target that only stops a
-# stack or checks a file.
+# Container stdout to the collector only where one runs, since the driver would queue lines for an endpoint nothing listens on (the bootstrap goals resolve empty, which reads as off)
 DFE_CONTAINER_LOGS_ENABLED ?= true
 ifeq ($(strip $(DFE_OTEL_RESOLVED))-$(strip $(DFE_CONTAINER_LOGS_ENABLED)),true-true)
-    $(eval $(call chain_fragment,docker-compose.container-logs.yml))
+    $(eval $(call chain_fragment,compose/container-logs.yml))
 endif
 
-# Live console edits: `make dev LIVE_UI=1` runs dfe-ui as `next dev` over DFE_SRC_ROOT/dfe-ui (docker-compose.live-ui.yml). It rides the dev paths only, like LIVE=1, so the registry goals (ci, up, apply without DEV) never run a dev server. It chains after the container-logs fragment because it puts dfe-ui back on the default log driver.
+# LIVE_UI=1 runs dfe-ui as `next dev` on the dev goals only (docs/live-console.md). It chains after the container-logs fragment because it puts dfe-ui back on the default log driver.
 # The Node image comes from the checkout's own Dockerfile rather than a second pin here, read without a shell so a path with a quote in it stays a path.
 LIVE_UI_GOALS := dev dev-build apply apply-services
 ifneq ($(strip $(LIVE_UI)),)
@@ -304,8 +294,8 @@ ifneq ($(strip $(LIVE_UI)),)
     LIVE_UI_ORIGIN_HOST := $(call origin_host,DFE_EXTERNAL_ORIGIN)
     LIVE_UI_ORIGIN_NAME := $(and $(filter-out localhost [%,$(LIVE_UI_ORIGIN_HOST)),$(subst .,,$(subst 0,,$(subst 1,,$(subst 2,,$(subst 3,,$(subst 4,,$(subst 5,,$(subst 6,,$(subst 7,,$(subst 8,,$(subst 9,,$(LIVE_UI_ORIGIN_HOST)))))))))))))
     export DFE_UI_DEV_HOST := $(if $(LIVE_UI_ORIGIN_NAME),$(LIVE_UI_ORIGIN_HOST),0.0.0.0)
-    LIVE_UI_CHAIN := :docker-compose.live-ui.yml
-    LIVE_UI_FLAGS := -f docker-compose.live-ui.yml
+    LIVE_UI_CHAIN := :compose/live-ui.yml
+    LIVE_UI_FLAGS := -f compose/live-ui.yml
     # Refused here rather than at compose interpolation, which `make dev` reaches only after `down` has stopped the stack.
     ifneq (,$(filter $(LIVE_UI_GOALS),$(MAKECMDGOALS)))
         ifeq ($(strip $(DFE_UI_NODE_IMAGE)),)
@@ -314,15 +304,22 @@ ifneq ($(strip $(LIVE_UI)),)
     endif
 endif
 
+# LIVE_ENGINE=1 runs dfe-engine over DFE_SRC_ROOT/dfe-engine's source on the same dev goals, restarting it on each change (docs/live-console.md). Its image still supplies the dependencies.
+ifneq ($(strip $(LIVE_ENGINE)),)
+    LIVE_ENGINE_CHAIN := :compose/live-engine.yml
+    LIVE_ENGINE_FLAGS := -f compose/live-engine.yml
+    ifneq (,$(filter $(LIVE_UI_GOALS),$(MAKECMDGOALS)))
+        ifeq ($(wildcard $(call origin_value,DFE_SRC_ROOT)/dfe-engine/src/dfe_engine/__init__.py),)
+            $(error LIVE_ENGINE=1 mounts DFE_SRC_ROOT/dfe-engine/src/dfe_engine, but DFE_SRC_ROOT='$(call origin_value,DFE_SRC_ROOT)' holds no dfe-engine checkout. Set DFE_SRC_ROOT to the directory holding it)
+        endif
+    endif
+endif
+
 # ---------------------------------------------------------------------------
-# Console TLS (opt-in)
-#
-# DFE_PROXY_TLS=true chains docker-compose.tls.yml, which serves the console, the HyperDX embed and both HyperDX origins over TLS with one certificate. Outside a dev posture the engine marks its OIDC cookies Secure, so a sign-in on any hostname but localhost needs it.
-#
-# The engine trusts X-Forwarded-Proto from dfe-proxy's address alone, so that address is fixed: the last host of DFE_NETWORK_SUBNET, with every other container allocated from the first half. Make cannot do the address arithmetic, so scripts/proxy_tls.py does.
+# Console TLS: docs/configuration.md, "Console TLS".
+# scripts/proxy_tls.py does the subnet arithmetic make cannot.
 # ---------------------------------------------------------------------------
 # Exactly `true` or `false`, so a `True` or a `1` fails here rather than quietly serving plain http. Empty reads as false.
-DFE_PROXY_TLS ?= false
 ifneq ($(filter-out true false,$(strip $(DFE_PROXY_TLS)))$(word 2,$(DFE_PROXY_TLS)),)
     $(error DFE_PROXY_TLS must be `true` or `false`, got '$(strip $(DFE_PROXY_TLS))')
 endif
@@ -332,6 +329,13 @@ DFE_PROXY_CERT_DIR ?= ./certs
 # The directory goes into a quoted shell argument, so one holding a quote is refused before the shell sees it
 CERT_DIR_REFUSAL = $(if $(findstring ',$(DFE_PROXY_CERT_DIR)),$(error DFE_PROXY_CERT_DIR='$(DFE_PROXY_CERT_DIR)' holds a single quote, which ends the quoted shell argument it is passed in. Set DFE_PROXY_CERT_DIR to a path without one))
 ifeq ($(strip $(DFE_PROXY_TLS)),true)
+    # With no origin set the console is reached on this box, a name the certificate `make` mints holds. Set after the DFE_BIND_SCOPE=all guard, which still stops an unset origin
+    ifeq ($(strip $(DFE_EXTERNAL_ORIGIN)),)
+        export DFE_EXTERNAL_ORIGIN := https://localhost
+    endif
+    # The e2e suites verify the console's certificate against the CA `make certs` minted beside it. A CA-issued pair has no ca.crt, so those verify against the system trust store
+    DFE_PROXY_CA_BUNDLE ?= $(wildcard $(DFE_PROXY_CERT_DIR)/ca.crt)
+    export DFE_PROXY_CA_BUNDLE
     # Private space outside Docker's stock pools (172.17-31/16, 192.168/20) and the fleet's 172.16.0.0/12 pool.
     DFE_NETWORK_SUBNET ?= 10.207.0.0/24
     export DFE_NETWORK_SUBNET
@@ -339,32 +343,47 @@ ifeq ($(strip $(DFE_PROXY_TLS)),true)
     PROXY_NETWORK := $(shell python3 scripts/proxy_tls.py network '$(strip $(DFE_NETWORK_SUBNET))')
     export DFE_PROXY_IP := $(word 1,$(PROXY_NETWORK))
     export DFE_NETWORK_IP_RANGE := $(word 2,$(PROXY_NETWORK))
-    $(eval $(call chain_fragment,docker-compose.tls.yml))
+    $(eval $(call chain_fragment,compose/tls.yml))
 endif
 
 # Only the start goals need the certificate, for the reason ORIGIN_GOALS gives. The auth refusal is in the .tmp/profile.mk recipe instead, because it reads DFE_AUTH_RESOLVED and this pass may still hold the previous run's
 PROXY_TLS_START := $(and $(filter true,$(strip $(DFE_PROXY_TLS))),$(filter $(ORIGIN_GOALS),$(or $(MAKECMDGOALS),help)))
 ifneq ($(PROXY_TLS_START),)
     ifeq ($(filter https://%,$(call origin_value,DFE_EXTERNAL_ORIGIN)),)
-        $(error DFE_PROXY_TLS=true serves the console over https only, so DFE_EXTERNAL_ORIGIN must start with https:// and it is $(if $(strip $(DFE_EXTERNAL_ORIGIN)),'$(strip $(DFE_EXTERNAL_ORIGIN))',unset). next-auth builds every redirect from it and the proxy no longer answers plain http. Set DFE_EXTERNAL_ORIGIN=https://<the hostname the certificate names>)
+        $(error DFE_PROXY_TLS=true serves the console over https only, so DFE_EXTERNAL_ORIGIN must start with https:// and it is $(if $(strip $(DFE_EXTERNAL_ORIGIN)),'$(strip $(DFE_EXTERNAL_ORIGIN))',unset). next-auth builds every redirect from it and the proxy no longer answers plain http. Set DFE_EXTERNAL_ORIGIN=https://<the hostname the certificate names>, or DFE_PROXY_TLS=false to serve plain http)
     endif
     ifneq ($(call origin_value,DFE_HYPERDX_APP_URL),)
         ifeq ($(filter https://%,$(call origin_value,DFE_HYPERDX_APP_URL)),)
-            $(error DFE_PROXY_TLS=true serves HyperDX over https, so DFE_HYPERDX_APP_URL must start with https:// or be unset. It is '$(strip $(DFE_HYPERDX_APP_URL))')
+            $(error DFE_PROXY_TLS=true serves dfe-hyperdx over https, so DFE_HYPERDX_APP_URL must start with https:// or be unset. It is '$(strip $(DFE_HYPERDX_APP_URL))'. Set DFE_PROXY_TLS=false to serve plain http)
+        endif
+    endif
+    ifneq ($(call origin_value,DFE_OAUTH2_PROXY_EXTERNAL_ORIGIN),)
+        ifeq ($(filter https://%,$(call origin_value,DFE_OAUTH2_PROXY_EXTERNAL_ORIGIN)),)
+            $(error DFE_PROXY_TLS=true serves the oauth2-proxy gates over https, so DFE_OAUTH2_PROXY_EXTERNAL_ORIGIN must start with https:// or be unset. It is '$(strip $(DFE_OAUTH2_PROXY_EXTERNAL_ORIGIN))'. Set DFE_PROXY_TLS=false to serve plain http)
         endif
     endif
 endif
 
-# These goals recreate services on the network that already exists with no `make down` first; the e2e suites keep ClickHouse, and so its network, between tests. Docker cannot re-address a live network, so a stack whose network predates a DFE_PROXY_TLS flip would leave every recreated service Exited.
+# dfe-proxy's TLS ingest listener (config/proxy/envoy.tls.yaml) publishes once its key is set. The plain config has no such listener, so the key without the dial is refused on the goals that start a stack
+ifneq ($(strip $(DFE_RECEIVER_HTTPS_PORT)),)
+    ifeq ($(strip $(DFE_PROXY_TLS)),true)
+        $(file > .tmp/docker-compose.receiver-https.yml,# Generated by make$(newline)services:$(newline)  dfe-proxy:$(newline)    ports:$(newline)      - $${DFE_INGRESS_BIND_HOST:-0.0.0.0}:$${DFE_RECEIVER_HTTPS_PORT}:8443)
+        $(eval $(call chain_fragment,.tmp/docker-compose.receiver-https.yml))
+    else ifneq (,$(filter $(ORIGIN_GOALS),$(MAKECMDGOALS)))
+        $(error DFE_RECEIVER_HTTPS_PORT='$(strip $(DFE_RECEIVER_HTTPS_PORT))' publishes dfe-proxy's TLS ingest listener, which only exists under DFE_PROXY_TLS=true. Set DFE_PROXY_TLS=true and run `make certs`, or unset DFE_RECEIVER_HTTPS_PORT. Plain http ingest stays on DFE_RECEIVER_HTTP_PORT)
+    endif
+endif
+
+# These goals recreate services on the network that exists, with no `make down` first, and the e2e suites keep ClickHouse and its network between tests. Docker cannot re-address a live network, so a stack whose network predates a DFE_PROXY_TLS flip would leave every recreated service Exited.
 NETWORK_REUSE_GOALS := apply apply-services infra $(E2E_GOALS)
 PROXY_NETWORK_REUSE := $(filter $(NETWORK_REUSE_GOALS),$(or $(MAKECMDGOALS),help))
 # Compose names the default network after the project, which is COMPOSE_PROJECT_NAME or this directory.
 PROXY_PROJECT := $(or $(strip $(COMPOSE_PROJECT_NAME)),$(notdir $(CURDIR)))
-# The certificate pair, the subnet and the network as Docker holds it now; the helper prints the first problem and nothing when there is none.
+# The certificate pair, the subnet and the network as Docker holds it now. The helper prints the first problem, and nothing when there is none.
 # A helper that exits non-zero printed no problem because it checked nothing, so that exit becomes the problem and the start is refused.
 ifneq ($(PROXY_TLS_START)$(PROXY_NETWORK_REUSE),)
     $(CERT_DIR_REFUSAL)
-    PROXY_TLS_PROBLEM := $(shell python3 scripts/proxy_tls.py precheck $(if $(PROXY_TLS_START),--certs --overlap) $(if $(PROXY_NETWORK_REUSE),--toggle) --cert-dir '$(DFE_PROXY_CERT_DIR)' --project '$(PROXY_PROJECT)' --subnet '$(strip $(DFE_NETWORK_SUBNET))' --tls $(if $(filter true,$(strip $(DFE_PROXY_TLS))),true,false) || echo "scripts/proxy_tls.py precheck failed before it could check the console TLS setup, so the start is refused rather than assumed safe. Its error is printed above")
+    PROXY_TLS_PROBLEM := $(shell python3 scripts/proxy_tls.py precheck $(if $(PROXY_TLS_START),--certs --mint-host '$(or $(call origin_host,DFE_EXTERNAL_ORIGIN),localhost)' --overlap) $(if $(PROXY_NETWORK_REUSE),--toggle) --cert-dir '$(DFE_PROXY_CERT_DIR)' --project '$(PROXY_PROJECT)' --subnet '$(strip $(DFE_NETWORK_SUBNET))' --tls $(if $(filter true,$(strip $(DFE_PROXY_TLS))),true,false) || echo "scripts/proxy_tls.py precheck failed before it could check the console TLS setup, so the start is refused rather than assumed safe. Its error is printed above")
     ifneq ($(strip $(PROXY_TLS_PROBLEM)),)
         $(error $(PROXY_TLS_PROBLEM))
     endif
@@ -377,16 +396,13 @@ certs: ## Mint a console TLS certificate for DFE_EXTERNAL_ORIGIN's host, localho
 	@$(CERT_DIR_REFUSAL)
 	@python3 scripts/proxy_tls.py mint --cert-dir '$(DFE_PROXY_CERT_DIR)' --host '$(or $(call origin_host,DFE_EXTERNAL_ORIGIN),localhost)'
 
-ifneq ($(strip $(LIVE)),)
-    export COMPOSE_FILE := docker-compose.yml:docker-compose.override.yml:docker-compose.live.yml$(STORAGE_CHAIN)$(UI_CHAIN)$(LIVE_UI_CHAIN)
-else ifneq ($(strip $(STORAGE_CHAIN))$(strip $(UI_CHAIN))$(strip $(LIVE_UI_CHAIN)),)
-    export COMPOSE_FILE := docker-compose.yml:docker-compose.override.yml$(STORAGE_CHAIN)$(UI_CHAIN)$(LIVE_UI_CHAIN)
+# What every plain `docker compose` call this make run spawns reads. The targets that pass -f themselves ignore it
+ifneq ($(strip $(STORAGE_CHAIN))$(strip $(UI_CHAIN))$(strip $(LIVE_UI_CHAIN))$(strip $(LIVE_ENGINE_CHAIN)),)
+    export COMPOSE_FILE := docker-compose.yml$(STORAGE_CHAIN)$(UI_CHAIN)$(LIVE_UI_CHAIN)$(LIVE_ENGINE_CHAIN)
 endif
 
 # The gated infra UIs go to the resolver, so the engine's admin links name only
 # what the host publishes. The per-source apps built locally go too, because the overlay never reaches an instance's `extends`: what LOCAL names, else every one the profile runs on `make dev`, else what the last dev build recorded on any goal but `make ci`.
-#
-# Console TLS refuses the auth profile here, after the resolver has written this run's answer: the oauth2-proxy ports serve no TLS, so an https origin gives them callbacks they cannot answer.
 ifneq ($(strip $(LOCAL)),)
     RESOLVE_LOCAL_ARGS = $(foreach app,$(LOCAL),--local $(app))
 else ifneq ($(filter dev dev-build,$(MAKECMDGOALS)),)
@@ -394,13 +410,10 @@ else ifneq ($(filter dev dev-build,$(MAKECMDGOALS)),)
 else ifeq ($(filter ci,$(MAKECMDGOALS)),)
     RESOLVE_LOCAL_ARGS = --local-overlay $(LOCAL_OVERLAY)
 endif
-# The goals that start or recreate services, the only ones that ask docker compose for the CPU limits the collector reports as cores deployed.
-USAGE_GOALS := dev ci up apply apply-services
+# Goals that start or feed compose, which need its CPU limits
+USAGE_GOALS := dev ci up infra apply apply-services print-compose-env
 .tmp/profile.mk: FORCE
-	@python3 scripts/resolve_profile.py $(if $(KAFBAT_GATED),--unpublished kafbat) $(if $(HYPERDX_GATED),--unpublished hyperdx) $(RESOLVE_LOCAL_ARGS) $(if $(filter $(USAGE_GOALS),$(MAKECMDGOALS)),--usage)
-ifneq ($(PROXY_TLS_START),)
-	@if grep -qx 'export DFE_AUTH_RESOLVED := true' $@; then echo "DFE_PROXY_TLS=true cannot start with the auth profile: oauth2-proxy serves no TLS here, so the https callbacks it registers with the IdP never answer. Set DFE_AUTH_ENABLED=false (or drop auth from the profile) to keep TLS. Set DFE_PROXY_TLS=false to keep the auth profile" >&2; exit 1; fi
-endif
+	@python3 scripts/resolve_profile.py $(if $(KAFBAT_GATED),--unpublished kafbat) $(RESOLVE_LOCAL_ARGS) $(if $(filter $(USAGE_GOALS),$(MAKECMDGOALS)),--usage)
 
 .PHONY: FORCE
 FORCE:
@@ -417,32 +430,19 @@ init: ## Create .env and per-service env/<service>.env files from templates, and
 	@python3 scripts/init.py
 	@python3 scripts/creds.py --write
 
-# Start targets require every per-service env file (dfe-ui reads INTERNAL_API_URL
-# from env/ui.env). Compose marks them optional so `make down` never needs them.
-# The guard creates what is missing (init is non-destructive) rather than refusing,
-# so a release that adds a template does not stop an initialised deployment. The
-# .env prerequisite mints the secrets before a fresh checkout's first start.
+# Start targets need every env/<service>.env, so this creates any a release
+# added. Compose marks them optional so `make down` never needs them.
 .PHONY: env-files
 env-files: .env ## Assert every env/<service>.env exists, creating any the templates have gained
 	@python3 scripts/env_files.py
 
-# `make init` mints the admin and break-glass passwords and prints neither, so
-# this is the hand-over. `make up` and `make dev` end with it; `make ci` does not
-# call it, because its stdout is a build log. `make init` and `make up` pass
-# --write, which also leaves access-summary.md (0600, gitignored) for the operator.
+# The hand-over of the minted logins: docs/developing.md, "Logging in the first time".
 .PHONY: creds
-creds: ## Print the access summary. The admin password prints on a TTY only -- a pipe, a file, a CI log or DFE_CREDS_SHOW=0 gets the .env key instead
+creds: ## Print the access summary. The admin password prints on a TTY only -- a pipe, a file, a CI log or DFE_CREDS_SHOW=0 gets the env/engine.env key instead
 	@python3 scripts/creds.py
 
-# A dev tyre-kick logs in without looking anything up, so `make dev` writes the
-# KNOWN default password and DFE_ENV=dev, the one posture the engine accepts it in.
-# A .env already on a dev posture keeps a non-default password, the replacement
-# `make post` recorded after the engine made the admin change the default.
-# It refuses with exit 2 on any other DFE_ENV, and copies .env to .env.bak-<utc>
-# before overwriting a minted password.
-#
-# `AUTH=real` is the other half: local images running the same authentication flow
-# a deployment gets, so it mints a password and writes a non-dev posture instead.
+# `make dev` writes the known default password and DFE_ENGINE_ENV=dev, and
+# AUTH=real a minted one: docs/developing.md, "Logging in the first time".
 AUTH ?=
 ifeq ($(strip $(AUTH)),real)
     DEV_POSTURE_ARG := --real
@@ -451,60 +451,66 @@ else
 endif
 
 .PHONY: dev-posture
-dev-posture: .env ## Put .env into the dev posture (DFE_ENV=dev, known admin password until the stack replaces it); AUTH=real mints one and writes a non-dev posture instead
+dev-posture: env-files ## Put .env and env/engine.env into the dev posture (DFE_ENGINE_ENV=dev, known admin password until the stack replaces it); AUTH=real mints one and writes a non-dev posture instead
 	@python3 scripts/dev_posture.py $(DEV_POSTURE_ARG)
 
-# `make stack VERSION=X.Y.Z` pins the certified set. `make dial` writes the dial's
-# version.pin to DFE_STACK_VERSION in .env, so `make dial && make stack` pins
-# straight from the deployment dial. An explicit VERSION= on the command line wins.
-# VERSION=latest (rc to include pre-releases) instead pins the newest published
-# stack, read anonymously from the OCI registry. DFE_STACK_REPIN_IMAGES=1 also
-# repins every ghcr.io/hyperi-io image at its component's newest GitHub release,
-# through a gh login that can read the component repos -- development currency,
-# not a deployment. Still digest-pinned either way.
+.PHONY: e2e-posture
+e2e-posture: env-files ## Put .env and env/engine.env into the dfe-ui Playwright suite's posture (DFE_ENGINE_ENV=test, the engine's e2e routes on), keeping both originals for e2e-posture-off
+	@python3 scripts/e2e_posture.py on
+
+.PHONY: e2e-posture-off
+e2e-posture-off: ## Put back the .env and env/engine.env from before e2e-posture
+	@python3 scripts/e2e_posture.py off
+
+.PHONY: e2e-posture-check
+e2e-posture-check: ## Exit 1 naming what is missing unless the env files are in the e2e posture, which the Playwright run checks first
+	@python3 scripts/e2e_posture.py check
+
+# Pinned, latest and the GitHub-release repin: docs/deploying.md, "Staying
+# current". An explicit VERSION= on the command line wins over the dial's pin.
 VERSION ?= $(DFE_STACK_VERSION)
 
 .PHONY: stack
 stack: .env ## Pin image versions into .env from the DFE stack SSoT (VERSION=X.Y.Z[-rc.N], or latest|rc for the newest published stack)
 	@python3 scripts/stack.py $(VERSION)
 
-# The deployment dial (deployment.yaml) is the single SSoT a deployment turns.
-# This renders its docker-vm slice into .env; `make init` still mints the secrets,
-# the dial merges the deploy-controlled keys over them. Canonical superset lives
-# in dfe-infra; a lone dfe-docker clone deploys from deployment.yaml alone.
+# The deployment dial: docs/deploying.md, "The deployment dial".
 .PHONY: dial
-dial: .env ## Render deployment.yaml (the deployment dial) into .env -- docker-vm slice
+dial: .env ## Render deployment.yaml (the deployment dial) into .env and env/engine.env -- docker-vm slice
 	@python3 scripts/render_dial.py
 
-# The two deploy-currency modes, stated in one place: PINNED (make stack + make
-# ci) vs TRACK-LATEST (the ops/daemon-update timer). Reads local files only, so
-# it is safe on a fresh checkout; the live latest-vs-applied number comes from
-# `self_update.py --dry-run`, which this points at.
+# Pinned against track-latest: docs/deploying.md, "Staying current". Reads local
+# files only, so it is safe on a fresh checkout.
 .PHONY: modes
 modes: ## Show the deploy modes -- pinned vs track-latest -- and which one this checkout uses
 	@python3 scripts/show_modes.py
 
 # ---------------------------------------------------------------------------
-# Dev (builds from local source via docker-compose.override.yml)
+# Dev (builds local images from source)
 # ---------------------------------------------------------------------------
 
 # The bind directories must exist before the local volume driver mounts them.
 .PHONY: storage-dirs
 storage-dirs:
 ifneq ($(strip $(DFE_DATA_ROOT)),)
-	@mkdir -p $(addprefix $(DFE_DATA_ROOT)/,clickhouse kafka-redpanda kafka-apache archiver dlq-spool fetcher-cursors engine-config engine-schemas hyperdx-documentdb)
+	@mkdir -p $(addprefix $(DFE_DATA_ROOT)/,clickhouse kafka-apache kafka-redpanda archiver dlq-spool fetcher-cursors transform-elastic-geoip engine-config engine-schemas hyperdx-documentdb)
 endif
 
-# `dev` and `dev-build` clone the component repos from github.com/hyperi-io,
-# over public https with no token. `make ci` runs the same stack from the
-# published images.
+# `down` deletes the demo pack's sources, so `dev` and `ci` run again as a second make with STACK_DOWN set, which resolves the services that are left. COMPOSE_FILE is dropped because it can name a file `down` deleted.
+STACK_IS_DOWN := $(filter command line,$(origin STACK_DOWN))
+# `dev` and `dev-build` clone the public component repos over https with no token.
 .PHONY: dev
-dev: env-files dev-posture down storage-dirs ## Build local DFE images from source and start the dev stack (LOCAL="svc ..." builds only those; AUTH=real for a minted login; LIVE_UI=1 runs the console as `next dev` from DFE_SRC_ROOT/dfe-ui), then print the access summary. Clones the public component repos
+dev: env-files $(if $(STACK_IS_DOWN),,dev-posture down) storage-dirs ## Build local DFE images from source and start the dev stack (LOCAL="svc ..." builds only those; AUTH=real for a minted login; LIVE_UI=1 runs the console as `next dev` from DFE_SRC_ROOT/dfe-ui and LIVE_ENGINE=1 the engine over DFE_SRC_ROOT/dfe-engine's source), then print the access summary. Clones the public component repos
+ifeq ($(STACK_IS_DOWN),)
+	@env -u COMPOSE_FILE $(MAKE) --no-print-directory dev STACK_DOWN=true
+else
+	python3 scripts/port_check.py -- $(DEV_FLAGS) $(PROFILE_FLAGS)
 	docker compose $(DEV_PULL_FLAGS) $(PROFILE_FLAGS) pull
 	$(if $(strip $(DEV_BUILD)),python3 scripts/build_dev_images.py $(DEV_OVERLAY_ARG) $(DEV_BUILD))
 	docker compose $(DEV_FLAGS) $(PROFILE_FLAGS) up -d $(ACTIVE_SERVICES)
 	@$(MAKE) --no-print-directory post || { echo "post: SELF TEST FAILED -- the stack is up, but it did not prove it moves data. Run 'make post' for detail."; exit 1; }
 	@$(MAKE) --no-print-directory creds
+endif
 
 .PHONY: dev-build
 dev-build: ## Build local DFE images from source (no start; honours LOCAL). Clones the public component repos
@@ -512,35 +518,46 @@ dev-build: ## Build local DFE images from source (no start; honours LOCAL). Clon
 	$(if $(strip $(DEV_BUILD)),python3 scripts/build_dev_images.py $(DEV_OVERLAY_ARG) $(DEV_BUILD))
 
 # ---------------------------------------------------------------------------
-# CI / registry images (skips docker-compose.override.yml)
+# CI / registry images
 # ---------------------------------------------------------------------------
 
 # A registry stack runs no local image, so the record of the last dev build goes, or `make apply` would put an instance back on it.
+# Pull before down, so a failed pull leaves the running stack up.
 .PHONY: ci
-ci: env-files down storage-dirs  ## Pull and start infra and registry DFE images. Prints no credentials -- run `make creds` for those
+ci: env-files storage-dirs  ## Pull and start infra and registry DFE images. Prints no credentials -- run `make creds` for those
+ifeq ($(STACK_IS_DOWN),)
 	@rm -f $(LOCAL_OVERLAY)
 	docker compose -f docker-compose.yml $(STORAGE_FLAGS) $(UI_FLAGS) $(PROFILE_FLAGS) pull
 	docker compose -f docker-compose.yml $(STORAGE_FLAGS) $(UI_FLAGS) $(PROFILE_FLAGS) pull $(ACTIVE_SERVICES)
+	@$(MAKE) --no-print-directory down
+	@env -u COMPOSE_FILE $(MAKE) --no-print-directory ci STACK_DOWN=true
+else
+	python3 scripts/port_check.py -- -f docker-compose.yml $(STORAGE_FLAGS) $(UI_FLAGS) $(PROFILE_FLAGS)
 	docker compose -f docker-compose.yml $(STORAGE_FLAGS) $(UI_FLAGS) $(PROFILE_FLAGS) up -d $(ACTIVE_SERVICES)
 	@$(MAKE) --no-print-directory post || { echo "post: SELF TEST FAILED -- the stack is up, but it did not prove it moves data. Run 'make post' for detail."; exit 1; }
+endif
 
-# The operator-facing name for the registry start, and the one the engine prints
-# when it tells someone how to apply a rotated password. It is `ci` plus the
-# hand-over, which is the whole difference between the two.
+# `make up` is a clone's one command: scripts/quickstart.py makes .env, picks the profile and pins the newest published stack, then the sub-make starts it. A sub-make because .tmp/profile.mk is resolved when make parses, before any recipe could write the profile into .env. PROFILE= and VERSION= count only from the make line, so a PROFILE in the shell's environment never moves the stack
+DEFAULT_PROFILE := single
+QUICKSTART_ARGS = --default-profile '$(DEFAULT_PROFILE)' --profile '$(if $(filter command line,$(origin PROFILE)),$(PROFILE))' --version '$(if $(filter command line,$(origin VERSION)),$(VERSION))'
+
+# The operator-facing name for the registry start and the one the engine prints when it tells someone how to apply a rotated password. It is `ci` with the quickstart before it and the hand-over after it
 .PHONY: up
-up: ci ## Start the stack from the pinned registry images, then print the access summary (password on a TTY only) and write access-summary.md
+up: ## Start the stack from the pinned registry images (PROFILE=slim and VERSION=X.Y.Z override the defaults), then print the access summary (password on a TTY only) and write access-summary.md
+	@python3 scripts/quickstart.py prepare up $(QUICKSTART_ARGS)
+	@$(MAKE) --no-print-directory ci
 	@python3 scripts/creds.py --write
 
-# The command dfe-engine's restart and recreate hints name after a config write:
-# resolving the profile regenerates the instances fragment, so it creates a
-# per-source container the engine has just declared, recreates one that exists,
-# and removes one whose source the engine has deleted.
-# DEV=1 recreates from the local images a `make dev` stack runs.
+# The command dfe-engine's restart and recreate hints name: docs/per-source-apps.md.
+# DEV=1 recreates from the local images.
 ifneq ($(strip $(DEV)),)
     APPLY_FLAGS = $(DEV_FLAGS)
 else
     APPLY_FLAGS = -f docker-compose.yml $(STORAGE_FLAGS) $(UI_FLAGS)
 endif
+
+# The apps with a config-check-<app> in compose/one-shots.yml, which a --no-deps recreate would skip
+CONFIG_CHECKED_APPS := dfe-archiver dfe-loader dfe-receiver
 
 .PHONY: apply
 apply: env-files storage-dirs ## Create or recreate the named services after a config write, removing the containers of deleted sources (SERVICES="svc ..."; DEV=1 for a `make dev` stack), the command dfe-engine's hints name. With no SERVICES it only removes, for after a source is deleted
@@ -552,9 +569,10 @@ apply-services:
 	@python3 scripts/instances.py --prune -- $(APPLY_FLAGS) $(PROFILE_FLAGS)
 # The engine names no command after a delete, and an empty SERVICES would recreate the whole stack.
 ifneq ($(strip $(SERVICES)),)
+	@for check in $(addprefix config-check-,$(filter $(CONFIG_CHECKED_APPS),$(ACTIVE_SERVICES))); do docker compose $(APPLY_FLAGS) $(PROFILE_FLAGS) run --rm --no-deps "$$check" || exit 1; done
 	docker compose $(APPLY_FLAGS) $(PROFILE_FLAGS) up -d --force-recreate --no-deps $(ACTIVE_SERVICES)
 endif
-# An added or removed instance moves the CPU limits the collector reports, and compose recreates it only when they did.
+# An added or removed instance moves the CPU limits the collector reports and compose recreates it only when they did
 ifeq ($(strip $(DFE_OTEL_RESOLVED)),true)
 	docker compose $(APPLY_FLAGS) $(PROFILE_FLAGS) up -d --no-deps otel-collector
 endif
@@ -575,15 +593,7 @@ infra: .env storage-dirs ## Start infrastructure services
 	docker compose $(PROFILE_FLAGS) up -d
 
 # ---------------------------------------------------------------------------
-# Validation
-# The same commands CI runs, so a green local run means a green pipeline.
-#
-# Safe on a fresh checkout: no stack SSoT and no credentials needed, and none of
-# them writes a .env. One honest caveat: check-dockerfile pulls the pinned
-# hadolint image while check-tests resolves the pinned pytest, so those two want
-# a network the first time; the rest need none.
-#
-# check-proxy reads the stack SSoT, anonymously through oras, when DFE_PROXY_VERSION is unset, then pulls that Envoy and needs openssl on the host for its throwaway certificate.
+# Validation: the static checks CI runs, docs/checks.md.
 # ---------------------------------------------------------------------------
 
 .PHONY: check
@@ -593,9 +603,7 @@ check: check-compose check-hardfail check-dockerfile check-docs check-proxy chec
 limits: ## Show the resource limits and totals, computed from the resolved config
 	@python3 scripts/show_limits.py
 
-# Pinned so a new ruff release cannot turn this red on an unrelated change, and
-# so a local run lints with the SAME version CI does. CI installs the pin itself
-# and sets RUFF=ruff; override the same way if you have no uvx.
+# Pinned so a local run lints with the ruff CI runs. CI installs the pin and sets RUFF=ruff.
 RUFF_VERSION := 0.15.22
 RUFF ?= uvx ruff@$(RUFF_VERSION)
 
@@ -605,15 +613,13 @@ print-ruff-version:
 
 .PHONY: check-python
 check-python: ## Lint the helper scripts (config in ruff.toml)
-	$(RUFF) check scripts/ ops/
-	$(RUFF) format --check scripts/ ops/
+	$(RUFF) check scripts/ ops/ resources/demo/ resources/demo-*/
+	$(RUFF) format --check scripts/ ops/ resources/demo/ resources/demo-*/
 
-# Pinned for the same reason RUFF is, and installed the same way in CI
-# (PYTEST=pytest). Unit tests over the helper scripts: they
-# touch a tmp_path .env and start nothing, so they belong with the static checks.
-PYTEST_VERSION := 9.1.1
+# Pinned like RUFF, and CI sets PYTEST=pytest.
+PYTEST_VERSION := 9.2.0
 # The seed tests parse resources/seed with the PyYAML scripts/seed.py pins. scripts/tests/test_script_locks.py holds the two pins equal
-PYYAML_VERSION := 6.0.3
+PYYAML_VERSION := 6.0.4
 PYTEST ?= uvx --with pyyaml==$(PYYAML_VERSION) pytest@$(PYTEST_VERSION)
 
 .PHONY: print-pytest-version
@@ -630,7 +636,7 @@ check-tests: ## Run the helper-script unit tests (scripts/tests)
 
 # Each inline-metadata script runs with `uv run --locked`, and Renovate's pep723 manager rewrites a pin but never its lock, so this fails a pin and lock that disagree.
 # Pinned and installed in CI the way RUFF is (LOCK_UV=uv).
-UV_VERSION := 0.13.0
+UV_VERSION := 0.13.6
 LOCK_UV ?= uvx uv@$(UV_VERSION)
 
 .PHONY: print-uv-version
@@ -639,19 +645,50 @@ print-uv-version:
 
 .PHONY: check-locks
 check-locks: ## Assert each inline-metadata script's lock matches its pins (relock with `uv lock --script <script>`)
-	$(LOCK_UV) lock --check --script scripts/demo.py
 	$(LOCK_UV) lock --check --script scripts/seed.py
 	$(LOCK_UV) lock --check --script scripts/test_e2e.py
 	$(LOCK_UV) lock --check --script scripts/test_flows.py
 
-# The resolved chain, for check-compose to compare the `make dev LOCAL=...` file
-# list against. Not a bootstrap goal: the chain depends on DFE_AUTH_RESOLVED.
+# The resolved chain, for check-compose to compare the `make dev` file list against. Not a bootstrap goal: the chain depends on DFE_AUTH_RESOLVED.
 .PHONY: print-compose-file
 print-compose-file:
 	@echo "COMPOSE_FILE=$(COMPOSE_FILE)"
 
+# The .env lines installer.py writes for a plain compose up
+empty :=
+space := $(empty) $(empty)
+comma := ,
+# The live UI chain is a `make dev` matter and stays out
+.PHONY: print-compose-env
+print-compose-env:
+	$(info COMPOSE_FILE=docker-compose.yml$(STORAGE_CHAIN)$(UI_CHAIN))
+	$(info COMPOSE_PROFILES=$(subst $(space),$(comma),$(strip $(filter-out --profile,$(PROFILE_FLAGS)))))
+	$(info DFE_DEV_GID=$(DFE_DEV_GID))
+	$(info DFE_DEV_UID=$(DFE_DEV_UID))
+	$(info DFE_UI_BIND_HOST=$(DFE_UI_BIND_HOST))
+	$(if $(filter true,$(strip $(DFE_PROXY_TLS))),$(foreach key,DFE_NETWORK_IP_RANGE DFE_NETWORK_SUBNET DFE_PROXY_CERT_DIR DFE_PROXY_IP,$(info $(key)=$($(key)))))
+	@:
+
+# The profile `make up` and the image start when none is chosen
+.PHONY: print-default-profile
+print-default-profile:
+	@echo $(DEFAULT_PROFILE)
+
+# The replay script, protocol and rate both demos stream with
+.PHONY: print-demo-stream
+print-demo-stream:
+	@echo $(DEMO_GENERATOR) $(DEMO_PROTOCOL) $(DEMO_RATE)
+
+# Release compose files, for VERSION's stack or the pinned one
+PUBLISH_DIR ?= .tmp/publish
+# The dfe-docker image the demo's helpers run
+PUBLISH_IMAGE ?= ghcr.io/hyperi-io/dfe-docker
+.PHONY: publish-compose
+publish-compose: ## Write the stack and demo compose files a release publishes into PUBLISH_DIR and check them (VERSION=X.Y.Z, PUBLISH_IMAGE=<dfe-docker image>)
+	@python3 scripts/publish_compose.py --out-dir '$(PUBLISH_DIR)' --image '$(PUBLISH_IMAGE)' --stack '$(if $(filter command line,$(origin VERSION)),$(VERSION))'
+
 .PHONY: check-compose
-check-compose: ## Resolve compose on the registry, dev and live paths, both Kafka backends
+check-compose: ## Resolve compose on the registry, dev, LIVE_UI, LIVE_ENGINE and LOCAL paths, both Kafka backends
 	@python3 scripts/check_compose.py
 
 .PHONY: check-hardfail
@@ -662,25 +699,17 @@ check-hardfail: ## Assert an unpinned stack refuses to start instead of pulling 
 check-docs: ## Assert every relative link in the docs set still resolves
 	@python3 scripts/check_docs.py
 
-# `--failure-threshold error` matches the house gate (hyperi-ci's
-# quality/hadolint.py gates on error severity only). Warning/info/style still
-# print, they just do not fail -- which is the point: the estate's routine noise
-# (DL3008 apt-pin, DL4006 pipefail) is all warning-tier, so a threshold of
-# `info` turns every one of those into a blocked build and pushes people towards
-# blanket ignores. Suppressed findings tell you nothing; visible ones do.
-#
-# hadolint version tracks tools.hadolint in hyperi-ci's config/versions.yaml
-# (currently v2.14.0). We additionally pin the DIGEST, which that SSoT does not
-# yet do -- see hyperi-ci#66.
-.PHONY: check-dockerfile
-check-dockerfile: ## Lint the dev builder Dockerfile (hadolint gates on error severity)
-	docker run --rm -i hadolint/hadolint:v2.14.0@sha256:27086352fd5e1907ea2b934eb1023f217c5ae087992eb59fde121dce9c9ff21e hadolint --failure-threshold error - < docker/dfe-rust-builder.Dockerfile
+# Gates on error severity, as hyperi-ci's hadolint step does, so warnings print
+# without failing. The version tracks tools.hadolint in hyperi-ci's config/versions.yaml.
+HADOLINT_IMAGE := hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d
 
-# Validate mode loads every listener, cluster and TLS context, so a config that would crash-loop either proxy fails here instead.
-#
-# The Envoy is the one the stack runs: DFE_PROXY_VERSION when set, else the pin scripts/stack.py reads from the stack manifest at VERSION, which falls back to deployment.example.yaml's version.pin.
-#
-# The TLS variants read their certificate at validation, so a throwaway P-384 pair is minted into a scratch directory. Envoy runs as the make user, as both proxies do under TLS, because the image's own user cannot read a 0600 key.
+.PHONY: check-dockerfile
+check-dockerfile: ## Lint the dev builder and dfe-docker image Dockerfiles (hadolint gates on error severity)
+	docker run --rm -i $(HADOLINT_IMAGE) hadolint --failure-threshold error - < docker/dfe-rust-builder.Dockerfile
+	docker run --rm -i $(HADOLINT_IMAGE) hadolint --failure-threshold error - < docker/dfe-docker.Dockerfile
+
+# Validates both proxy configs on the Envoy the stack runs, with a throwaway
+# P-384 pair for the TLS variants: docs/checks.md.
 ENVOY_REPO := envoyproxy/envoy
 # Run in the recipe, since $(shell) drops the exit status and a failed lookup would validate on an empty tag
 PROXY_VERSION_COMMAND = $(if $(strip $(DFE_PROXY_VERSION)),echo '$(strip $(DFE_PROXY_VERSION))',python3 scripts/stack.py --print DFE_PROXY_VERSION $(VERSION))
@@ -705,7 +734,7 @@ check-proxy: ## Validate the Envoy proxy configs, plain and TLS, on the Envoy th
 # Testing
 # ---------------------------------------------------------------------------
 
-# The suite starts each test's stack from its own -f list. Under console TLS that stack needs the TLS fragment and the network it pins, so the suite takes every fragment `make ci` chains, the exposure opt-outs and container logs included; with TLS off it keeps its own list. DFE_E2E_COMPOSE_FILES follows either way, and the suite skips the empty entries the colons leave.
+# The suite starts each test's stack from its own -f list. Under console TLS that stack needs the TLS fragment and the network it pins, so the suite takes every fragment `make ci` chains, the exposure opt-outs and container logs included. With TLS off it keeps its own list. DFE_E2E_COMPOSE_FILES follows either way, and the suite skips the empty entries the colons leave.
 E2E_COMPOSE_FILES = $(if $(filter true,$(strip $(DFE_PROXY_TLS))),$(UI_CHAIN)):$(strip $(DFE_E2E_COMPOSE_FILES))
 
 # The scripts that import packages beyond the standard library declare them inline (PEP 723) and lock them beside the script, so uv installs exactly the hashed set and a host needs only uv.
@@ -725,12 +754,15 @@ test-resilience: ## Outage tests: stop a service under load and prove the rest s
 test-flows: ## Flow shapes against a running stack (needs DFE_ENGINE_REPO; FLOW_ARGS passes flags)
 	@$(UV) run --locked --script ./scripts/test_flows.py $(FLOW_ARGS)
 
-# The post-deploy source test: add a source through the console and prove every
-# hop. The runner is dfe-infra's, the same one `dfe-ops acceptance --suite
-# source` calls, so both targets test one definition of the steps.
+# The post-deploy source test, on dfe-infra's runner: docs/checks.md.
 .PHONY: test-source
 test-source: ## Post-deploy source test against a running stack (needs DFE_INFRA_DIR + DFE_ENGINE_REPO; SOURCE_ARGS passes flags)
 	@python3 ./scripts/test_source.py $(SOURCE_ARGS)
+
+# The gNMI acceptance test: docs/gnmi.md.
+.PHONY: test-gnmi
+test-gnmi: ## gNMI telemetry reaches the otel tables, from a device emulator on a running stack (GNMI_ARGS passes flags)
+	@python3 ./scripts/test_gnmi.py $(GNMI_ARGS)
 
 # For a host that keeps a stack running and updates itself on a timer: it ends
 # with the standing stack back up and deletes everything it created.
@@ -739,25 +771,24 @@ proof: ## Unattended acceptance: test-e2e, restore the stack (make ci), then tes
 	@python3 ./scripts/proof.py
 
 # ---------------------------------------------------------------------------
-# Power-on self test
-# Runs automatically after `make dev` / `make ci`. Opt OUT with
-# DFE_POST_ENABLED=false -- a self test you have to remember to run is not one.
-# The ingest claim is transport-agnostic: it injects at the ingest edge and reads
-# ClickHouse, so it behaves identically on the kafka and kafka-less (grpc)
-# profiles.
-#
-# `make post` exits non-zero on failure and the auto-run after dev/ci aborts the
-# target with it, so a stack that cannot move data is never handed over as ready.
+# Power-on self test: docs/self-test.md
 # ---------------------------------------------------------------------------
 
 .PHONY: post
 post: ## Prove the RUNNING stack moves data end to end (DFE_POST_ENABLED=false to skip)
-	@python3 ./scripts/post.py
+	@env DFE_POST_SERVICES='$(strip $(SERVICES))' python3 ./scripts/post.py
 
 # ---------------------------------------------------------------------------
-# Seed
-# The starter set in resources/seed, created through the engine API on a RUNNING stack, plus fake events for its hunt to find. hunts also creates the rules in the same seed.py run, because the engine refuses a hunt whose rule does not exist. One run means a login asked for at the terminal is asked for once. sources, rules and hunts create only what the engine lacks, but events sends its records again on every run.
+# Seed: docs/seeding.md
 # ---------------------------------------------------------------------------
+
+.PHONY: orgs
+orgs: ## Create the resources/seed orgs the running engine lacks
+	@$(UV) run --locked --script ./scripts/seed.py orgs
+
+.PHONY: accounts
+accounts: ## Create the resources/seed orgs and accounts the running engine lacks, recording each new account's minted password in env/engine.env for `make creds`
+	@$(UV) run --locked --script ./scripts/seed.py accounts
 
 .PHONY: sources
 sources: ## Create the resources/seed sources the running engine lacks, deploying each
@@ -768,7 +799,7 @@ rules: ## Create the resources/seed rules the running engine lacks
 	@$(UV) run --locked --script ./scripts/seed.py rules
 
 .PHONY: hunts
-hunts: ## Create the resources/seed rules and hunts the running engine lacks
+hunts: ## Create the resources/seed orgs, rules and hunts the running engine lacks
 	@$(UV) run --locked --script ./scripts/seed.py hunts
 
 .PHONY: events
@@ -776,26 +807,34 @@ events: ## Send the fake resources/seed events through the receiver, after `make
 	@$(UV) run --locked --script ./scripts/seed.py events
 
 # ---------------------------------------------------------------------------
-# Demo
-# Raw firewall and switch syslog through the RUNNING stack, on whichever profile runs dfe-transform-elastic. The Sources are resources/demo/demo.yaml's, created through the engine API, and dfe-transform-elastic in agentless mode detects each line's vendor and lands it in that vendor's table.
+# Demo: docs/evaluating.md, "Raw syslog, parsed per device"
 # ---------------------------------------------------------------------------
 
-# The replay script inside the dfe-transform-elastic checkout, fetched at the tag DFE_TRANSFORM_ELASTIC_VERSION pins or read from DFE_SRC_ROOT/dfe-transform-elastic.
+# The replay script inside the dfe-transform-elastic checkout, fetched at the tag DFE_TRANSFORM_ELASTIC_VERSION pins or, with DEV=1, read from DFE_SRC_ROOT/dfe-transform-elastic
 DEMO_GENERATOR ?= scripts/replay_syslog.py
 DEMO_PROTOCOL ?= tcp
 DEMO_RATE ?= 20
-# The stream's container, one per compose project, so a second `make demo` replaces it and `make down` finds it.
+# The stream's container, one per compose project, so a second `make demo` replaces it and `make down` finds it
 DEMO_CONTAINER := $(PROXY_PROJECT)-demo-syslog-stream
-# The generator is standard-library Python and dfe-transform-elastic's image has none, so it runs here, pinned like the hadolint image above.
-DEMO_PYTHON_IMAGE := python:3.14-slim-trixie@sha256:35caba83af2fe6da9a5d922f9b0156f21d1246a48278c58a08bd253303ba42e8
+# Keeps the archive to its retention and size cap while the demo runs, one per compose project
+DEMO_PRUNER := $(PROXY_PROJECT)-demo-archive-prune
+# The generator is standard-library Python and dfe-transform-elastic's image has none, so it runs here, pinned like the hadolint image above
+DEMO_PYTHON_IMAGE := python:3.15-slim-trixie@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e
 
+# On a clone with no stack this is the whole path: make up, then the stream. A running stack is left as it is and a profile with no dfe-transform-elastic is refused before anything starts. The stream runs under a bare python3: demo.py reads its Sources through the engine's PyYAML and drives docker, make and git
 .PHONY: demo
-demo: env-files ## Stream live firewall syslog through the running stack until `make demo-stop`, detected per line by dfe-transform-elastic and landed one table per vendor (DEMO_RATE, DEMO_PROTOCOL=tcp|udp; DEV=1 for a `make dev` stack). A second run replaces the stream
-	@$(UV) run --locked --script ./scripts/demo.py --container '$(DEMO_CONTAINER)' --generator '$(DEMO_GENERATOR)' --image '$(DEMO_PYTHON_IMAGE)' --protocol '$(DEMO_PROTOCOL)' --rate '$(DEMO_RATE)' $(if $(strip $(DEV)),--dev)
+demo: ## Start the stack when it is not running, then stream live firewall syslog through it, detected per line by dfe-transform-elastic into one table per vendor beside two fetchers pulling into their own, until `make demo-stop` or a receiver restart (Sources in resources/demo/sources, PROFILE=, VERSION=, DEMO_RATE, DEMO_PROTOCOL=tcp|udp, DEV=1 for a `make dev` stack)
+	@python3 scripts/quickstart.py prepare demo $(QUICKSTART_ARGS) $(if $(strip $(DEV)),--dev)
+	@python3 scripts/quickstart.py running || { $(MAKE) --no-print-directory ci && python3 scripts/creds.py --write; }
+	@$(MAKE) --no-print-directory demo-run
+
+.PHONY: demo-run
+demo-run: env-files
+	@python3 ./scripts/demo.py --container '$(DEMO_CONTAINER)' --generator '$(DEMO_GENERATOR)' --image '$(DEMO_PYTHON_IMAGE)' --protocol '$(DEMO_PROTOCOL)' --pruner '$(DEMO_PRUNER)' --rate '$(DEMO_RATE)' $(if $(strip $(DEV)),--dev)
 
 .PHONY: demo-stop
-demo-stop: ## Stop and remove the `make demo` stream
-	docker rm --force $(DEMO_CONTAINER)
+demo-stop: ## Remove the whole `make demo` pack: the stream, the archive pruner, the sources it created, the console dashboards and searches, and the archived files (the tables stay)
+	@python3 ./scripts/demo.py --remove --container '$(DEMO_CONTAINER)' --pruner '$(DEMO_PRUNER)' --image '$(DEMO_PYTHON_IMAGE)' $(if $(strip $(DEV)),--dev) || echo 'demo-stop: part of the demo pack was not removed, see above. `make down` goes on regardless'
 
 # ---------------------------------------------------------------------------
 # Lifecycle
@@ -807,19 +846,14 @@ ps: ## Show running containers, and warn about a deleted source's container stil
 	docker compose ps
 	@python3 scripts/instances.py --stale -- $(APPLY_FLAGS) $(PROFILE_FLAGS)
 
-# Tears down across EVERY profile, not just the active one. It used to pass only
-# the active profile's services, which meant switching profiles left the previous
-# profile's containers running -- still holding host ports, and still answering
-# health probes for a pipeline that was no longer wired up. Anything discovering
-# services by probing then found the stray. Volumes survive; `make clean` is the
-# one that deletes data.
+# Tears down every profile and keeps volumes. `make clean` deletes data.
 .PHONY: down
-down: demo-stop ## Stop and remove containers across all profiles, and the `make demo` stream (keeps volumes)
+down: demo-stop ## Stop and remove containers across all profiles and the `make demo` pack (keeps volumes)
 	docker compose -f docker-compose.yml --profile "*" down --remove-orphans
 
 # The engine's volume goes with its sources, so the instance indexes it wrote into env/ go too.
 .PHONY: clean
-clean: demo-stop ## Stop and remove all containers and volumes across every profile, the `make demo` stream, and dfe-engine's per-source instance indexes
+clean: demo-stop ## Stop and remove all containers and volumes across every profile, the `make demo` pack and dfe-engine's per-source instance indexes
 	docker compose -f docker-compose.yml --profile "*" down -v --remove-orphans
 	rm -f env/*.instances
 
@@ -831,3 +865,6 @@ clean: demo-stop ## Stop and remove all containers and volumes across every prof
 help: ## Show this help
 	@grep -hE '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
     	awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-15s\033[0m %s\n", $$1, $$2}'
+	@printf '\nProfiles (PROFILE=<name>), working set and sum of container limits:\n'
+	@printf '  \033[36m%-15s\033[0m %s\n' 'slim' 'gRPC, core data path. 2.1 GiB working set, 11 GiB of limits'
+	@printf '  \033[36m%-15s\033[0m %s\n' 'single' 'Kafka, every per-source app. 2.5 GiB working set, 15.8 GiB of limits'

@@ -37,20 +37,18 @@ class InstanceServicesCase(TypedDict):
 
 
 class PerSourceAppsCase(TypedDict):
-    """The keys a profile declares, the tier and transport it runs and the apps it resolves to."""
+    """The keys a profile declares, whether its tier renders and the apps it resolves to."""
 
     declared: dict[str, str]
     expected: list[str]
     renders: bool
-    transport: str
 
 
 class PerSourceAppsRefusalCase(TypedDict):
-    """The keys a profile declares that the resolver refuses, its transport and what the refusal says."""
+    """The keys a profile declares that the resolver refuses and what the refusal says."""
 
     declared: dict[str, object]
     message: str
-    transport: str
 
 
 class ResolvedExportCase(TypedDict):
@@ -79,24 +77,17 @@ INSTANCE_SERVICES_CASES = [
     ),
 ]
 PER_SOURCE_APPS_CASES = [
-    PerSourceAppsCase(declared={}, expected=[], renders=True, transport="kafka"),
-    PerSourceAppsCase(
-        declared={"fetcher_enabled": "false"},
-        expected=[],
-        renders=True,
-        transport="grpc",
-    ),
+    PerSourceAppsCase(declared={}, expected=[], renders=True),
+    PerSourceAppsCase(declared={"fetcher_enabled": "false"}, expected=[], renders=True),
     PerSourceAppsCase(
         declared={"fetcher_enabled": "True", "transform_vrl_enabled": "true"},
         expected=[FETCHER, VRL],
         renders=True,
-        transport="grpc",
     ),
     PerSourceAppsCase(
         declared={"transform_elastic_enabled": "true"},
         expected=[ELASTIC],
         renders=True,
-        transport="grpc",
     ),
     PerSourceAppsCase(
         declared={
@@ -107,42 +98,34 @@ PER_SOURCE_APPS_CASES = [
         },
         expected=[FETCHER, ELASTIC, VECTOR, VRL],
         renders=True,
-        transport="kafka",
     ),
     PerSourceAppsCase(
         declared={"fetcher_enabled": "true", "transform_vector_enabled": "true"},
         expected=[],
         renders=False,
-        transport="kafka",
     ),
 ]
 PER_SOURCE_APPS_REFUSAL_CASES = [
     PerSourceAppsRefusalCase(
         declared={"fetcher_enabled": "yes"},
         message="'fetcher_enabled' must be true or false",
-        transport="kafka",
     ),
     PerSourceAppsRefusalCase(
         declared={"transform_vrl_enabled": {"enabled": "true"}},
         message="'transform_vrl_enabled' must be true or false",
-        transport="kafka",
     ),
 ]
 RESOLVED_EXPORT_CASES = [
-    ResolvedExportCase(expected="", profile="slim-grpc"),
-    ResolvedExportCase(expected="", profile="slim-kafka"),
+    ResolvedExportCase(expected="", profile="slim"),
     ResolvedExportCase(
-        expected=f"{FETCHER} {ELASTIC} {VECTOR} {VRL}", profile="single-grpc"
-    ),
-    ResolvedExportCase(
-        expected=f"{FETCHER} {ELASTIC} {VECTOR} {VRL}", profile="single-kafka"
+        expected=f"{FETCHER} {ELASTIC} {VECTOR} {VRL}", profile="single"
     ),
 ]
 
 
 def _index(*, app: str, names: list[str]) -> None:
     """Write one app's instance index where the resolver reads it, as dfe-engine does."""
-    path = instances.index_file(app)
+    path = instances.index_file(service=app)
     path.parent.mkdir(exist_ok=True, parents=True)
     path.write_text("".join(f"{name}\n" for name in names), encoding="utf-8")
 
@@ -168,7 +151,7 @@ class TestInstanceServices:
         services = resolve_profile._instance_services(
             enabled=case["enabled"],
             local=[],
-            profile="single-kafka",
+            profile="single",
             renders=case["renders"],
         )
 
@@ -185,13 +168,13 @@ class TestInstanceServices:
         services = resolve_profile._instance_services(
             enabled=enabled,
             local=[],
-            profile="single-kafka",
+            profile="single",
             renders=True,
         )
 
         assert services == [f"{enabled[0]}-aws-cloudtrail"]
         error = capsys.readouterr().err
-        assert ":single-kafka - WARNING: dfe-engine declared instances" in error
+        assert ":single - WARNING: dfe-engine declared instances" in error
         assert f"- {app} (sources okta-audit, okta-system): set {key}: true" in error
         fragment = instances.COMPOSE_INSTANCES_FILE.read_text(encoding="utf-8")
         assert f"  {app}-okta-audit:" not in fragment
@@ -205,7 +188,7 @@ class TestInstanceServices:
         services = resolve_profile._instance_services(
             enabled=[],
             local=[],
-            profile="slim-grpc",
+            profile="slim",
             renders=True,
         )
 
@@ -220,7 +203,7 @@ class TestInstanceServices:
             resolve_profile._instance_services(
                 enabled=[FETCHER],
                 local=[],
-                profile="single-kafka",
+                profile="single",
                 renders=True,
             )
 
@@ -231,7 +214,7 @@ class TestInstanceServices:
         resolve_profile._instance_services(
             enabled=[FETCHER, VRL],
             local=["dfe-engine", VRL],
-            profile="single-kafka",
+            profile="single",
             renders=True,
         )
 
@@ -244,8 +227,8 @@ class TestPerSourceApps:
     @pytest.mark.parametrize("case", PER_SOURCE_APPS_CASES)
     def test_matches_expected(self, case: PerSourceAppsCase) -> None:
         apps = resolve_profile.per_source_apps(
-            profile={"transport": case["transport"], **case["declared"]},
-            profile_name=f"single-{case['transport']}",
+            profile=case["declared"],
+            profile_name="single",
             renders=case["renders"],
         )
 
@@ -255,9 +238,7 @@ class TestPerSourceApps:
     def test_refuses(self, case: PerSourceAppsRefusalCase) -> None:
         with pytest.raises(resolve_profile.ProfileError, match=case["message"]):
             resolve_profile.per_source_apps(
-                profile={"transport": case["transport"], **case["declared"]},
-                profile_name=f"single-{case['transport']}",
-                renders=True,
+                profile=case["declared"], profile_name="single", renders=True
             )
 
 
@@ -277,10 +258,10 @@ class TestResolveProfile:
     ) -> None:
         _index(app=FETCHER, names=["aws-cloudtrail"])
 
-        values = _resolve(monkeypatch=monkeypatch, profile="slim-grpc")
+        values = _resolve(monkeypatch=monkeypatch, profile="slim")
 
         error = capsys.readouterr().err
-        assert ":slim-grpc - WARNING: dfe-engine declared instances of apps" in error
+        assert ":slim - WARNING: dfe-engine declared instances of apps" in error
         assert "Set the key on the profile to run them, or delete those sources" in (
             error
         )
@@ -296,29 +277,29 @@ class TestResolveProfile:
     def test_a_dev_run_puts_every_instance_it_runs_on_its_local_image(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        _index(app=FETCHER, names=["aws-cloudtrail"])
+        _index(app=ELASTIC, names=["demo-syslog"])
         _index(app=VRL, names=["cisco-ios"])
         monkeypatch.delenv("DFE_CORE_ENABLED", raising=False)
-        monkeypatch.setenv("DFE_PROFILE", "single-grpc")
+        monkeypatch.setenv("DFE_PROFILE", "single")
 
         assert resolve_profile.main(argv=["--local-per-source"]) == 0
 
         text = instances.COMPOSE_INSTANCES_FILE.read_text(encoding="utf-8")
-        assert f"      service: {FETCHER}\n    image: {FETCHER}:local\n" in text
+        assert f"      service: {ELASTIC}\n    image: {ELASTIC}:local\n" in text
         assert f"      service: {VRL}\n    image: {VRL}:local\n" in text
 
     @pytest.mark.usefixtures("dotenv")
     def test_an_apply_keeps_the_instances_the_dev_build_recorded_on_its_local_image(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        _index(app=FETCHER, names=["aws-cloudtrail"])
+        _index(app=ELASTIC, names=["demo-syslog"])
         _index(app=VRL, names=["cisco-ios"])
         recorded = tmp_path / "docker-compose.local.yml"
         recorded.write_text(
             data=overlay_text(components=["dfe-engine", VRL]), encoding="utf-8"
         )
         monkeypatch.delenv("DFE_CORE_ENABLED", raising=False)
-        monkeypatch.setenv("DFE_PROFILE", "single-grpc")
+        monkeypatch.setenv("DFE_PROFILE", "single")
 
         assert resolve_profile.main(argv=["--local-overlay", str(recorded)]) == 0
 
@@ -330,9 +311,9 @@ class TestResolveProfile:
     def test_an_apply_with_no_recorded_build_runs_the_registry_images(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        _index(app=FETCHER, names=["aws-cloudtrail"])
+        _index(app=ELASTIC, names=["demo-syslog"])
         monkeypatch.delenv("DFE_CORE_ENABLED", raising=False)
-        monkeypatch.setenv("DFE_PROFILE", "single-grpc")
+        monkeypatch.setenv("DFE_PROFILE", "single")
 
         absent = tmp_path / "docker-compose.local.yml"
         assert resolve_profile.main(argv=["--local-overlay", str(absent)]) == 0
@@ -344,10 +325,10 @@ class TestResolveProfile:
     def test_refuses_a_per_source_app_as_a_service(
         self, monkeypatch: pytest.MonkeyPatch, app: str, key: str
     ) -> None:
-        monkeypatch.setenv("DFE_PROFILE", "single-kafka")
+        monkeypatch.setenv("DFE_PROFILE", "single")
         data = {
             "profiles": {
-                "single-kafka": {
+                "single": {
                     "services": {app: {"config_path": "loader/kafka.yaml"}},
                     "transport": "kafka",
                 }

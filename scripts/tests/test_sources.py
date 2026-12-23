@@ -11,6 +11,8 @@
 The engine names each source's instance `dfe-transform-<engine>-<source>`, binds it on the bus to `<source>_land` under a consumer group of the same name, then reads back the requests the suite sends it. The committed e2e-tests.yaml is read too, so a source test the suite would refuse fails here first.
 """
 
+import re
+import shutil
 from pathlib import Path
 from typing import TypedDict
 
@@ -19,6 +21,7 @@ import yaml
 
 import _pipeline
 import _sources
+import check_compose
 import instances
 import resolve_profile
 from _common import COMPOSE_FILE, REPO_ROOT, SERVICE_PROFILES_FILE
@@ -44,10 +47,10 @@ VECTOR = _sources.Source(engine="vector", files=(), name="e2evector")
 VRL = _sources.Source(engine="vrl", files=(("transforms", PROGRAM),), name="e2evrl")
 # What dfe-engine is told about the paths of its own tier, whichever profile the test runs
 _ENGINE_PATHS = {
-    "DFE_APP_CONTRACT_DIR": "/app/content/contract",
-    "DFE_DEPLOYMENT_APP_CONFIG_BASE_DIR": "/app/app-config-base",
-    "DFE_DEPLOYMENT_APP_CONFIG_DIR": "/app/app-config",
-    "DFE_DEPLOYMENT_APP_CONFIG_MOUNT": "/etc/dfe/apps",
+    "DFE_ENGINE_APP_CONTRACT_DIR": "/app/content/contract",
+    "DFE_ENGINE_DEPLOYMENT_APP_CONFIG_BASE_DIR": "/app/app-config-base",
+    "DFE_ENGINE_DEPLOYMENT_APP_CONFIG_DIR": "/app/app-config",
+    "DFE_ENGINE_DEPLOYMENT_APP_CONFIG_MOUNT": "/etc/dfe/apps",
 }
 
 
@@ -101,6 +104,13 @@ class EngineOverrideCase(TypedDict):
     environment: dict[str, str]
     expected: str
     volumes: list[str]
+
+
+class EngineTransportCase(TypedDict):
+    """A test's transport and the bus settings dfe-engine is handed for it."""
+
+    expected: dict[str, str]
+    transport: str
 
 
 class HintedServicesCase(TypedDict):
@@ -278,8 +288,7 @@ CREATE_REQUEST_CASES = [
     ),
 ]
 ENABLED_APPS_CASES = [
-    EnabledAppsCase(expected=[], profile="slim-grpc"),
-    EnabledAppsCase(expected=[], profile="slim-kafka"),
+    EnabledAppsCase(expected=[], profile="slim"),
     EnabledAppsCase(
         expected=[
             "dfe-fetcher",
@@ -287,62 +296,45 @@ ENABLED_APPS_CASES = [
             "dfe-transform-vector",
             "dfe-transform-vrl",
         ],
-        profile="single-grpc",
-    ),
-    EnabledAppsCase(
-        expected=[
-            "dfe-fetcher",
-            "dfe-transform-elastic",
-            "dfe-transform-vector",
-            "dfe-transform-vrl",
-        ],
-        profile="single-kafka",
+        profile="single",
     ),
 ]
 ENGINE_ENVIRONMENT_CASES = [
     EngineEnvironmentCase(
         expected={
             **_ENGINE_PATHS,
-            "DFE_KAFKA_BOOTSTRAP_SERVERS": "",
-            "DFE_PROFILE": "docker-single",
-            "DFE_TRANSPORT_BUS_PRESENT": "false",
-            "DFE_TRANSPORT_DEFAULT": "direct",
+            "DFE_ENGINE_KAFKA_BOOTSTRAP_SERVERS": "kafka:9092",
+            "DFE_ENGINE_PROFILE": "docker-single",
+            "DFE_ENGINE_TRANSPORT_BUS_PRESENT": "true",
+            "DFE_ENGINE_TRANSPORT_DEFAULT": "bus",
         },
-        profile="single-grpc",
-        transport="grpc",
-    ),
-    EngineEnvironmentCase(
-        expected={
-            **_ENGINE_PATHS,
-            "DFE_KAFKA_BOOTSTRAP_SERVERS": "kafka:9092",
-            "DFE_PROFILE": "docker-single",
-            "DFE_TRANSPORT_BUS_PRESENT": "true",
-            "DFE_TRANSPORT_DEFAULT": "bus",
-        },
-        profile="single-kafka",
+        profile="single",
         transport="kafka",
     ),
     EngineEnvironmentCase(
         expected={
             **_ENGINE_PATHS,
-            "DFE_KAFKA_BOOTSTRAP_SERVERS": "",
-            "DFE_PROFILE": "docker-slim",
-            "DFE_TRANSPORT_BUS_PRESENT": "false",
-            "DFE_TRANSPORT_DEFAULT": "direct",
+            "DFE_ENGINE_KAFKA_BOOTSTRAP_SERVERS": "",
+            "DFE_ENGINE_PROFILE": "docker-slim",
+            "DFE_ENGINE_TRANSPORT_BUS_PRESENT": "false",
+            "DFE_ENGINE_TRANSPORT_DEFAULT": "direct",
         },
-        profile="slim-grpc",
+        profile="slim",
         transport="grpc",
     ),
 ]
 ENGINE_OVERRIDE_CASES = [
     EngineOverrideCase(environment={}, expected="", volumes=[]),
     EngineOverrideCase(
-        environment={"DFE_TRANSPORT_DEFAULT": "bus", "DFE_HYPERDX_ENABLED": "true"},
+        environment={
+            "DFE_ENGINE_TRANSPORT_DEFAULT": "bus",
+            "DFE_ENGINE_HYPERDX_ENABLED": "true",
+        },
         expected=(
             "  dfe-engine:\n"
             "    environment:\n"
-            '      DFE_HYPERDX_ENABLED: "true"\n'
-            '      DFE_TRANSPORT_DEFAULT: "bus"\n'
+            '      DFE_ENGINE_HYPERDX_ENABLED: "true"\n'
+            '      DFE_ENGINE_TRANSPORT_DEFAULT: "bus"\n'
         ),
         volumes=[],
     ),
@@ -354,6 +346,24 @@ ENGINE_OVERRIDE_CASES = [
             "      - ./config/loader/grpc.yaml:/app/app-config-base/dfe-loader.yaml:ro\n"
         ),
         volumes=["./config/loader/grpc.yaml:/app/app-config-base/dfe-loader.yaml:ro"],
+    ),
+]
+ENGINE_TRANSPORT_CASES = [
+    EngineTransportCase(
+        expected={
+            "DFE_KAFKA_BOOTSTRAP_SERVERS": "",
+            "DFE_TRANSPORT_BUS_PRESENT": "false",
+            "DFE_TRANSPORT_DEFAULT": "direct",
+        },
+        transport="grpc",
+    ),
+    EngineTransportCase(
+        expected={
+            "DFE_KAFKA_BOOTSTRAP_SERVERS": "kafka:9092",
+            "DFE_TRANSPORT_BUS_PRESENT": "true",
+            "DFE_TRANSPORT_DEFAULT": "bus",
+        },
+        transport="kafka",
     ),
 ]
 HINTED_SERVICES_CASES = [
@@ -832,7 +842,7 @@ class TestCreateRequest:
 
         assert body == {
             "display_name": f"E2E {name}",
-            "header": {"type": "common-header/timeseries", "version": "1.0.1"},
+            "header": {"type": "common-header/timeseries", "version": "1.0.4"},
             "match": {"field": "_source", "operator": "equals", "value": name},
             "schema": case["schema"],
             "source": name,
@@ -854,7 +864,7 @@ class TestCreateRequest:
 
         again = _sources.create_request(source=VRL)
 
-        assert again["header"]["version"] == "1.0.1"
+        assert again["header"]["version"] == "1.0.4"
         assert again["schema"]["meta_schema"] == "meta/syslog"
 
 
@@ -875,20 +885,20 @@ class TestEnabledApps:
 
     def test_refuses_a_key_the_resolver_refuses(self) -> None:
         text = (
-            "profiles:\n  single-grpc:\n    transport: grpc\n"
+            "profiles:\n  slim:\n    transport: grpc\n"
             "    transform_elastic_enabled: yes\n"
         )
 
         with pytest.raises(resolve_profile.ProfileError, match="must be true or false"):
-            _sources.enabled_apps(profile_name="single-grpc", text=text)
+            _sources.enabled_apps(profile_name="slim", text=text)
 
     def test_a_profile_with_the_core_footprint_off_runs_none(self) -> None:
         text = (
-            "profiles:\n  single-kafka:\n    transport: kafka\n    core: false\n"
+            "profiles:\n  single:\n    transport: kafka\n    core: false\n"
             "    transform_vrl_enabled: true\n"
         )
 
-        assert _sources.enabled_apps(profile_name="single-kafka", text=text) == []
+        assert _sources.enabled_apps(profile_name="single", text=text) == []
 
 
 class TestEngineBaseVolumes:
@@ -934,7 +944,7 @@ class TestEngineEnvironment:
         declared = set(_engine_service()["environment"])
 
         environment = _sources.engine_environment(
-            profile_name="single-kafka", transport="kafka"
+            profile_name="single", transport="kafka"
         )
 
         assert set(environment) <= declared
@@ -963,7 +973,7 @@ class TestEngineOverride:
 
     def test_compose_reads_both_blocks_under_the_engine_service(self) -> None:
         override = _sources.engine_override(
-            environment={"DFE_TRANSPORT_DEFAULT": "bus"},
+            environment={"DFE_ENGINE_TRANSPORT_DEFAULT": "bus"},
             service="dfe-engine",
             volumes=[
                 "./config/loader/grpc.yaml:/app/app-config-base/dfe-loader.yaml:ro"
@@ -975,7 +985,7 @@ class TestEngineOverride:
         assert parsed == {
             "services": {
                 "dfe-engine": {
-                    "environment": {"DFE_TRANSPORT_DEFAULT": "bus"},
+                    "environment": {"DFE_ENGINE_TRANSPORT_DEFAULT": "bus"},
                     "volumes": [
                         "./config/loader/grpc.yaml:/app/app-config-base/dfe-loader.yaml:ro"
                     ],
@@ -1028,37 +1038,16 @@ class TestKafkaBootstrap:
 
 
 class TestEngineTransport:
-    @pytest.mark.parametrize(
-        ("transport", "expected"),
-        [
-            (
-                "grpc",
-                {
-                    "DFE_KAFKA_BOOTSTRAP_SERVERS": "",
-                    "DFE_TRANSPORT_BUS_PRESENT": "false",
-                    "DFE_TRANSPORT_DEFAULT": "direct",
-                },
-            ),
-            (
-                "kafka",
-                {
-                    "DFE_KAFKA_BOOTSTRAP_SERVERS": "kafka:9092",
-                    "DFE_TRANSPORT_BUS_PRESENT": "true",
-                    "DFE_TRANSPORT_DEFAULT": "bus",
-                },
-            ),
-        ],
-    )
-    def test_follows_the_tests_transport(
-        self, transport: str, expected: dict[str, str]
-    ) -> None:
-        assert _sources.engine_transport(transport=transport) == expected
+    @pytest.mark.parametrize("case", ENGINE_TRANSPORT_CASES)
+    def test_matches_expected(self, case: EngineTransportCase) -> None:
+        settings = _sources.engine_transport(transport=case["transport"])
+
+        assert settings == case["expected"]
 
     @pytest.mark.parametrize("transport", ["grpc", "kafka"])
     def test_agrees_with_the_tier_the_profile_exports(self, transport: str) -> None:
         tier = resolve_profile.engine_tier(
             configured_broker="",
-            content_dir="",
             profile_name=f"slim-{transport}",
             renders=False,
             transport=transport,
@@ -1141,9 +1130,10 @@ class TestParse:
             assert {source.app for source in sources} <= set(enabled), test["name"]
         assert sorted(test["name"] for test in tests) == [
             "kafka-outage",
-            "loader-outage-grpc-transform-vrl",
-            "transform-vrl-kill-grpc",
-            "transform-vrl-outage-grpc",
+            "loader-outage-kafka-transform-vrl",
+            "transform-vrl-kill-kafka",
+            "transform-vrl-outage-kafka",
+            "transform-vrl-sigterm-kafka",
         ]
 
     def test_every_committed_vrl_source_test_owes_the_stamp(self) -> None:
@@ -1319,3 +1309,113 @@ class TestUploadRequests:
 
     def test_a_source_with_no_files_uploads_nothing(self, tmp_path: Path) -> None:
         assert _sources.upload_requests(project_dir=tmp_path, source=VECTOR) == []
+
+
+class TestSuiteEnvTree:
+    """The suite's engine writes its instance index and custom keys outside the checkout's env/."""
+
+    def test_the_engine_mounts_the_env_tree_it_is_given(self, tmp_path: Path) -> None:
+        if shutil.which("docker") is None:
+            pytest.skip("`docker compose config` renders the model this asserts on")
+        env_dir = tmp_path / "suite-env"
+        override = "services:\n" + _sources.engine_override(
+            environment={},
+            service="dfe-engine",
+            volumes=[_sources.app_env_volume(env_dir=env_dir)],
+        )
+        environ, _ = check_compose._check_env()
+
+        model = check_compose._config_json(
+            env=environ, files=[COMPOSE_FILE.name], fragment=override
+        )
+
+        assert model is not None
+        mounts = {
+            volume["target"]: volume.get("source", "")
+            for volume in model["services"]["dfe-engine"]["volumes"]
+        }
+        assert mounts[_sources.APP_ENV_MOUNT] == str(env_dir)
+
+    def test_an_instance_reads_its_custom_keys_from_that_tree(
+        self, tmp_path: Path
+    ) -> None:
+        env_dir = tmp_path / "suite-env"
+
+        text = instances.fragment({"dfe-transform-vrl": ["e2evrl"]}, env_dir=env_dir)
+
+        assert f"path: {env_dir}/dfe-transform-vrl-e2evrl.custom.env" in text
+        assert f"path: {env_dir}/dfe-transform-vrl.custom.env" in text
+        assert not re.search(rf"path: {instances.ENV_DIR.name}/\S+\.custom\.env", text)
+
+    def test_the_index_is_read_from_that_tree(self, tmp_path: Path) -> None:
+        env_dir = tmp_path / "suite-env"
+        env_dir.mkdir()
+        (env_dir / "dfe-transform-vrl.instances").write_text("e2evrl\n", "utf-8")
+
+        assert _sources.indexed(sources=[VRL], env_dir=env_dir) == {
+            "dfe-transform-vrl": ["e2evrl"]
+        }
+
+
+class TestSuiteCustomKeys:
+    """The suite's apps take the custom keys their own engine wrote, never the found stack's."""
+
+    @pytest.mark.parametrize(
+        ("service", "keys"),
+        [
+            ("dfe-loader", {"SUITE_KEY": "suite"}),
+            ("dfe-loader-a", {"SUITE_KEY": "suite", "INSTANCE_KEY": "instance"}),
+            ("config-check-dfe-loader", {"SUITE_KEY": "suite"}),
+        ],
+        ids=["app", "per-source instance", "config check"],
+    )
+    def test_the_apps_read_custom_keys_from_the_suite_tree(
+        self, tmp_path: Path, service: str, keys: dict[str, str]
+    ) -> None:
+        if shutil.which("docker") is None:
+            pytest.skip("`docker compose config` renders the model this asserts on")
+        found = REPO_ROOT / "env" / "dfe-loader.custom.env"
+        if found.exists():
+            pytest.skip(f"{found} already exists in this checkout")
+        suite_env = tmp_path / "suite-env"
+        suite_env.mkdir()
+        (suite_env / "dfe-loader.custom.env").write_text("SUITE_KEY=suite\n", "utf-8")
+        (suite_env / "dfe-loader-a.custom.env").write_text(
+            "INSTANCE_KEY=instance\n", "utf-8"
+        )
+        fragment = tmp_path / "instances.yml"
+        instances.write({"dfe-loader": ["a"]}, env_dir=suite_env, path=fragment)
+        made_dir = not found.parent.exists()
+        found.parent.mkdir(parents=True, exist_ok=True)
+        found.write_text("FOUND_KEY=found\n", encoding="utf-8")
+        try:
+            override = _sources.suite_env_override(
+                compose_text=COMPOSE_FILE.read_text(encoding="utf-8"),
+                env_dir=suite_env,
+            )
+            environ, _ = check_compose._check_env()
+            model = check_compose._config_json(
+                env=environ,
+                files=[COMPOSE_FILE.name, str(fragment)],
+                fragment=override,
+            )
+        finally:
+            found.unlink()
+            if made_dir:
+                found.parent.rmdir()
+
+        assert model is not None
+        environment = model["services"][service]["environment"]
+        assert {key: environment.get(key) for key in keys} == keys
+        assert "FOUND_KEY" not in environment
+
+    def test_every_app_with_custom_keys_is_covered(self, tmp_path: Path) -> None:
+        text = COMPOSE_FILE.read_text(encoding="utf-8")
+        override = _sources.suite_env_override(compose_text=text, env_dir=tmp_path)
+
+        apps = set(re.findall(r"path: env/([a-z-]+)\.custom\.env", text))
+        assert apps
+        for app in apps:
+            assert f"path: {tmp_path}/{app}.custom.env" in override
+        assert "path: env/dfe-loader.custom.env" not in override
+        assert "path: env/loader.env" in override

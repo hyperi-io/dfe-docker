@@ -31,7 +31,7 @@ import pytest
 
 import instances
 import resolve_profile
-from _common import COMPOSE_LOCAL_FILE, PROFILE_MK, _required_compose_vars
+from _common import PROFILE_MK, _required_compose_vars
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -44,14 +44,9 @@ _KAFBAT = {
     "purpose": "Topics, consumer groups and lag",
     "probe_url": "http://kafka-ui:8080",
 }
-_HYPERDX = {
-    "name": "Search",
-    "purpose": "Logs, metrics and traces",
-    "probe_url": "http://dfe-hyperdx-proxy:8090",
-}
 
 # A profile per transport. The matrix sets each footprint env var it varies and the env var wins over the profile's key
-_TRANSPORT_PROFILES = {"kafka": "slim-kafka", "grpc": "slim-grpc"}
+_TRANSPORT_PROFILES = {"kafka": "single", "grpc": "slim"}
 
 # Placeholders for the settings an armed auth profile refuses to resolve without.
 _AUTH_SETTINGS = {
@@ -75,6 +70,7 @@ _RESOLUTION_KEYS = (
     "DFE_EXTERNAL_ORIGIN",
     "DFE_OAUTH2_PROXY_EXTERNAL_ORIGIN",
     "DFE_HYPERDX_APP_URL",
+    "DFE_PROXY_TLS",
     "KAFBAT_PORT",
     "DFE_HYPERDX_APP_PORT",
     "DFE_OIDC_ALLOWED_GROUPS",
@@ -85,12 +81,8 @@ _RESOLUTION_KEYS = (
 _ENGINE_FIELDS = {"name", "purpose", "url", "probe_url"}
 
 
-def _kafbat(url: str) -> dict[str, str]:
+def _kafbat(*, url: str) -> dict[str, str]:
     return {**_KAFBAT, "url": url}
-
-
-def _hyperdx(url: str) -> dict[str, str]:
-    return {**_HYPERDX, "url": url}
 
 
 def _exports(*, path: Path) -> dict[str, str]:
@@ -165,8 +157,8 @@ def _links(
 @pytest.mark.parametrize("auth", [False, True], ids=["open", "auth"])
 @pytest.mark.parametrize(
     "unpublished",
-    [(), ("kafbat",), ("hyperdx",), ("hyperdx", "kafbat")],
-    ids=["all-published", "kafbat-gated", "hyperdx-gated", "infra-killed"],
+    [(), ("kafbat",)],
+    ids=["all-published", "kafbat-gated"],
 )
 @pytest.mark.parametrize("hyperdx", [False, True], ids=["no-hyperdx", "hyperdx"])
 @pytest.mark.parametrize("kafbat", [False, True], ids=["no-kafbat", "kafbat"])
@@ -201,11 +193,9 @@ def test_a_ui_is_listed_exactly_where_it_runs_and_is_published(
 
     browser = origin or "http://localhost"
     want = []
-    # No broker, no Kafka UI: the grpc transport never starts Kafbat.
+    # Kafbat needs the kafka transport, dfe-ui frames hyperdx
     if transport == "kafka" and kafbat and "kafbat" not in unpublished:
-        want.append(_kafbat(f"{browser}:8081"))
-    if hyperdx and "hyperdx" not in unpublished:
-        want.append(_hyperdx(f"{browser}:8090"))
+        want.append(_kafbat(url=f"{browser}:8081"))
     assert links == want
     assert [_engine_refusals(entry) for entry in links] == [[] for _ in links]
 
@@ -213,16 +203,8 @@ def test_a_ui_is_listed_exactly_where_it_runs_and_is_published(
 @pytest.mark.parametrize(
     ("profile", "want"),
     [
-        ("slim-grpc", [_hyperdx("http://localhost:8090")]),
-        (
-            "slim-kafka",
-            [_kafbat("http://localhost:8081"), _hyperdx("http://localhost:8090")],
-        ),
-        ("single-grpc", [_hyperdx("http://localhost:8090")]),
-        (
-            "single-kafka",
-            [_kafbat("http://localhost:8081"), _hyperdx("http://localhost:8090")],
-        ),
+        ("slim", []),
+        ("single", [_kafbat(url="http://localhost:8081")]),
     ],
 )
 def test_every_profile_lists_what_its_footprint_runs(
@@ -235,14 +217,14 @@ def test_every_profile_lists_what_its_footprint_runs(
     assert _links(monkeypatch=monkeypatch, tmp_path=tmp_path, profile=profile) == want
 
 
-def test_behind_the_auth_profile_both_links_take_the_proxy_origin(
+def test_behind_the_auth_profile_the_link_takes_the_proxy_origin(
     dotenv: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """The browser comes back on the proxy's callback, so that is where it is sent."""
     links = _links(
         monkeypatch=monkeypatch,
         tmp_path=tmp_path,
-        profile="slim-kafka",
+        profile="single",
         DFE_HYPERDX_ENABLED="true",
         DFE_EXTERNAL_ORIGIN=_ORIGIN,
         DFE_OAUTH2_PROXY_EXTERNAL_ORIGIN=_PROXY_ORIGIN,
@@ -250,30 +232,44 @@ def test_behind_the_auth_profile_both_links_take_the_proxy_origin(
         **_AUTH_SETTINGS,
     )
 
-    assert links == [
-        _kafbat(f"{_PROXY_ORIGIN}:8081"),
-        _hyperdx(f"{_PROXY_ORIGIN}:8090"),
-    ]
+    assert links == [_kafbat(url=f"{_PROXY_ORIGIN}:8081")]
 
 
-def test_without_auth_hyperdx_takes_its_own_app_url(
-    dotenv: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize(
+    ("tls", "auth", "origin", "url"),
+    [
+        ("false", False, _ORIGIN, f"{_ORIGIN}:8081"),
+        ("true", False, "https://dfe.example.test", f"{_ORIGIN}:8081"),
+        ("true", False, "", "http://localhost:8081"),
+        ("true", True, _PROXY_ORIGIN, f"{_PROXY_ORIGIN}:8081"),
+    ],
+    ids=["tls-off", "tls-open", "tls-open-default-origin", "tls-auth"],
+)
+def test_under_console_tls_only_the_gated_link_is_https(
+    auth: bool,
+    dotenv: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    origin: str,
+    tls: str,
+    tmp_path: Path,
+    url: str,
 ) -> None:
-    """With no proxy running, the proxy origin names nothing and the app URL wins."""
+    """Kafbat itself serves plain http, so the link to it is https only where its oauth2-proxy serves it."""
+    environment = {"DFE_PROXY_TLS": tls}
+    if auth:
+        environment.update(_AUTH_SETTINGS)
+        environment["DFE_OAUTH2_PROXY_EXTERNAL_ORIGIN"] = origin
+    elif origin:
+        environment["DFE_EXTERNAL_ORIGIN"] = origin
+
     links = _links(
         monkeypatch=monkeypatch,
         tmp_path=tmp_path,
-        profile="slim-kafka",
-        DFE_HYPERDX_ENABLED="true",
-        DFE_EXTERNAL_ORIGIN=_ORIGIN,
-        DFE_OAUTH2_PROXY_EXTERNAL_ORIGIN=_PROXY_ORIGIN,
-        DFE_HYPERDX_APP_URL=_HYPERDX_APP_URL,
+        profile="single",
+        **environment,
     )
 
-    assert links == [
-        _kafbat(f"{_ORIGIN}:8081"),
-        _hyperdx(f"{_HYPERDX_APP_URL}:8090"),
-    ]
+    assert links == [_kafbat(url=url)]
 
 
 def test_a_moved_host_port_moves_the_link_and_not_the_probe(
@@ -282,15 +278,11 @@ def test_a_moved_host_port_moves_the_link_and_not_the_probe(
     links = _links(
         monkeypatch=monkeypatch,
         tmp_path=tmp_path,
-        profile="single-kafka",
+        profile="single",
         KAFBAT_PORT="18081",
-        DFE_HYPERDX_APP_PORT="18090",
     )
 
-    assert links == [
-        _kafbat("http://localhost:18081"),
-        _hyperdx("http://localhost:18090"),
-    ]
+    assert links == [_kafbat(url="http://localhost:18081")]
 
 
 def test_a_trailing_slash_on_the_origin_is_not_carried_into_the_url(
@@ -299,11 +291,11 @@ def test_a_trailing_slash_on_the_origin_is_not_carried_into_the_url(
     links = _links(
         monkeypatch=monkeypatch,
         tmp_path=tmp_path,
-        profile="slim-grpc",
+        profile="single",
         DFE_EXTERNAL_ORIGIN=f"{_ORIGIN}/",
     )
 
-    assert links == [_hyperdx(f"{_ORIGIN}:8090")]
+    assert links == [_kafbat(url=f"{_ORIGIN}:8081")]
 
 
 def test_the_origin_is_read_from_dotenv_where_an_operator_sets_it(
@@ -311,14 +303,14 @@ def test_the_origin_is_read_from_dotenv_where_an_operator_sets_it(
 ) -> None:
     """Compose reads .env for the port bindings, so the links read the same file."""
     dotenv.write_text(
-        f"DFE_EXTERNAL_ORIGIN={_ORIGIN}\nDFE_HYPERDX_APP_PORT=18090\n",
+        f"DFE_EXTERNAL_ORIGIN={_ORIGIN}\nKAFBAT_PORT=18081\n",
         encoding="utf-8",
         newline="\n",
     )
 
-    links = _links(monkeypatch=monkeypatch, tmp_path=tmp_path, profile="slim-grpc")
+    links = _links(monkeypatch=monkeypatch, profile="single", tmp_path=tmp_path)
 
-    assert links == [_hyperdx(f"{_ORIGIN}:18090")]
+    assert links == [_kafbat(url=f"{_ORIGIN}:18081")]
 
 
 def test_an_unpublished_name_the_resolver_does_not_know_is_refused(
@@ -329,7 +321,7 @@ def test_an_unpublished_name_the_resolver_does_not_know_is_refused(
         _links(
             monkeypatch=monkeypatch,
             tmp_path=tmp_path,
-            profile="single-kafka",
+            profile="single",
             unpublished=("kafka-ui",),
         )
 
@@ -339,10 +331,13 @@ def test_an_unpublished_name_the_resolver_does_not_know_is_refused(
 @pytest.mark.parametrize(
     ("entry", "refusal"),
     [
-        ({**_hyperdx("http://localhost:8090"), "icon": "x"}, "unknown field 'icon'"),
-        (_hyperdx("http://someone@localhost:8090"), "url carries credentials"),
-        (_hyperdx("localhost:8090"), "url is not an absolute http(s) URL"),
-        ({**_hyperdx("http://localhost:8090"), "purpose": " "}, "purpose is missing"),
+        ({**_kafbat(url="http://localhost:8081"), "icon": "x"}, "unknown field 'icon'"),
+        (_kafbat(url="http://someone@localhost:8081"), "url carries credentials"),
+        (_kafbat(url="localhost:8081"), "url is not an absolute http(s) URL"),
+        (
+            {**_kafbat(url="http://localhost:8081"), "purpose": " "},
+            "purpose is missing",
+        ),
     ],
 )
 def test_the_shape_check_refuses_what_the_engine_refuses(
@@ -370,8 +365,6 @@ _PLACEHOLDER = "0.0.0-admin-links-test"
 # Keys whose value in the developer's shell would otherwise reach make or compose.
 _FOREIGN_PREFIXES = ("DFE_", "KAFBAT_", "KAFKA_", "HYPERDX_", "CLICKHOUSE_", "COMPOSE_")
 _MAKE_STATE = ("MAKEFLAGS", "MAKELEVEL", "MFLAGS")
-# Written by a make run, so never copied from the checkout into the scratch one.
-_GENERATED = {COMPOSE_LOCAL_FILE.name}
 
 
 def _compose_renders() -> bool:
@@ -406,9 +399,8 @@ def checkout(tmp_path: Path) -> Path:
     (tmp_path / "service_profiles.yaml").write_text(
         data=committed.stdout, encoding="utf-8", newline="\n"
     )
-    for compose in REPO_ROOT.glob("docker-compose*.yml"):
-        if compose.name not in _GENERATED:
-            shutil.copy(compose, tmp_path / compose.name)
+    shutil.copy(REPO_ROOT / "docker-compose.yml", tmp_path / "docker-compose.yml")
+    shutil.copytree(REPO_ROOT / "compose", tmp_path / "compose")
     shutil.copytree(REPO_ROOT / "config", tmp_path / "config")
     shutil.copytree(
         REPO_ROOT / "scripts",
@@ -420,7 +412,7 @@ def checkout(tmp_path: Path) -> Path:
 
 
 def _through_make(*, cwd: Path, **settings: str) -> tuple[str, str]:
-    """Return (the .tmp/profile.mk value, the engine's DFE_ADMIN_LINKS) for one make run."""
+    """Return (the .tmp/profile.mk value, the engine's DFE_ENGINE_ADMIN_LINKS) for one make run."""
     environment = {
         key: value
         for key, value in os.environ.items()
@@ -428,6 +420,7 @@ def _through_make(*, cwd: Path, **settings: str) -> tuple[str, str]:
     }
     pins = _required_compose_vars(files=(cwd / "docker-compose.yml",))
     environment.update({name: _PLACEHOLDER for name in pins})
+    environment["DFE_PROXY_TLS"] = "false"
     environment.update(settings)
     result = subprocess.run(
         ["make", "--no-print-directory", "-f", "probe.mk", _PROBE_GOAL],
@@ -444,50 +437,59 @@ def _through_make(*, cwd: Path, **settings: str) -> tuple[str, str]:
     engine = json.loads(result.stdout)["services"]["dfe-engine"]["environment"]
     written = cwd / PROFILE_MK.relative_to(REPO_ROOT)
     resolved = _exports(path=written)[resolve_profile.ADMIN_LINKS_VAR]
-    return resolved, engine["DFE_ADMIN_LINKS"]
+    return resolved, engine["DFE_ENGINE_ADMIN_LINKS"]
 
 
 _SINGLE_ALL = {
-    "DFE_PROFILE": "single-kafka",
+    "DFE_PROFILE": "single",
     "DFE_BIND_SCOPE": "all",
     "DFE_EXTERNAL_ORIGIN": _ORIGIN,
 }
-_BOTH_ON_ORIGIN = [_kafbat(f"{_ORIGIN}:8081"), _hyperdx(f"{_ORIGIN}:8090")]
+_KAFBAT_ON_ORIGIN = [_kafbat(url=f"{_ORIGIN}:8081")]
 
 
 @_needs_compose
 @pytest.mark.parametrize(
     ("settings", "want"),
     [
-        ({}, [_hyperdx("http://localhost:8090")]),
-        (_SINGLE_ALL, _BOTH_ON_ORIGIN),
+        ({}, [_kafbat(url="http://localhost:8081")]),
+        (_SINGLE_ALL, _KAFBAT_ON_ORIGIN),
         ({**_SINGLE_ALL, "DFE_INFRA_UIS_EXTERNAL": "false"}, []),
-        (
-            {**_SINGLE_ALL, "DFE_KAFBAT_UI_EXTERNAL": "false"},
-            [_hyperdx(f"{_ORIGIN}:8090")],
-        ),
-        (
-            {**_SINGLE_ALL, "DFE_HYPERDX_UI_EXTERNAL": "false"},
-            [_kafbat(f"{_ORIGIN}:8081")],
-        ),
+        ({**_SINGLE_ALL, "DFE_KAFBAT_UI_EXTERNAL": "false"}, []),
+        ({**_SINGLE_ALL, "DFE_HYPERDX_UI_EXTERNAL": "false"}, _KAFBAT_ON_ORIGIN),
         (
             {
                 **_SINGLE_ALL,
                 **_AUTH_SETTINGS,
                 "DFE_OAUTH2_PROXY_EXTERNAL_ORIGIN": _PROXY_ORIGIN,
             },
-            [_kafbat(f"{_PROXY_ORIGIN}:8081"), _hyperdx(f"{_PROXY_ORIGIN}:8090")],
+            [_kafbat(url=f"{_PROXY_ORIGIN}:8081")],
         ),
         ({**_SINGLE_ALL, **_AUTH_SETTINGS, "DFE_INFRA_UIS_EXTERNAL": "false"}, []),
+        (
+            {"DFE_PROFILE": "single", "DFE_PROXY_TLS": "true"},
+            [_kafbat(url="http://localhost:8081")],
+        ),
+        (
+            {
+                **_SINGLE_ALL,
+                **_AUTH_SETTINGS,
+                "DFE_EXTERNAL_ORIGIN": _PROXY_ORIGIN,
+                "DFE_PROXY_TLS": "true",
+            },
+            [_kafbat(url=f"{_PROXY_ORIGIN}:8081")],
+        ),
     ],
     ids=[
-        "default-slim-grpc",
-        "single-kafka-scope-all",
-        "single-kafka-infra-killed",
-        "single-kafka-kafbat-unpublished",
-        "single-kafka-hyperdx-unpublished",
-        "single-kafka-auth",
-        "single-kafka-auth-infra-killed",
+        "default-single",
+        "single-scope-all",
+        "single-infra-killed",
+        "single-kafbat-unpublished",
+        "single-hyperdx-unpublished",
+        "single-auth",
+        "single-auth-infra-killed",
+        "single-tls-open",
+        "single-tls-auth",
     ],
 )
 def test_the_engine_receives_the_list_make_resolves_intact(

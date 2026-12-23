@@ -12,10 +12,14 @@ The stack manifest is picked by TAG. An OCI repo carries `sha-<commit>` build ta
 
 A DFE image is picked by RELEASE, and version order is not release order there: a release tagged above the line it sits in must not win.
 
-The network calls are the seam: `list_tags`, `list_releases` and `marked_latest_release` are repointed at fixed data, so what is pinned here is the selection, not the registry's or GitHub's current contents.
+The network calls are what is faked: `list_tags`, `list_releases` and `marked_latest_release` are repointed at fixed data, so what is pinned here is the selection, not the registry's or GitHub's current contents.
 """
 
-from __future__ import annotations
+import http.server
+import threading
+from collections.abc import Iterator
+from pathlib import Path
+from typing import TypedDict
 
 import pytest
 
@@ -33,6 +37,136 @@ _DFE_TAGS = [
     "v1.19.36",
     "sha-ca635f78",
 ]
+
+
+class MarkedLatestReleaseCase(TypedDict):
+    """What GitHub answers an anonymous lookup and what comes back."""
+
+    body: bytes
+    expected: str | None
+    raises: str
+    status: int
+
+
+class OrasCommandCase(TypedDict):
+    """The tools on PATH and how the oras command starts."""
+
+    expected: list[str]
+    on_path: set[str]
+
+
+class _GithubAnswers(http.server.BaseHTTPRequestHandler):
+    """Answer each path from the server's table, 404 for anything else."""
+
+    def do_GET(self) -> None:  # noqa: N802
+        status, body = self.server.answers.get(self.path, (404, b"{}"))
+        self.send_response(status)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+
+MARKED_LATEST_RELEASE_CASES = [
+    MarkedLatestReleaseCase(
+        body=b'{"tag_name": "v1.2.3"}', expected="v1.2.3", raises="", status=200
+    ),
+    MarkedLatestReleaseCase(body=b"{}", expected=None, raises="", status=404),
+    MarkedLatestReleaseCase(
+        body=b"{}", expected=None, raises="GitHub answered 403", status=403
+    ),
+    MarkedLatestReleaseCase(
+        body=b"<html>", expected=None, raises="cannot read", status=200
+    ),
+]
+ORAS_COMMAND_CASES = [
+    OrasCommandCase(expected=["oras"], on_path={"docker", "oras"}),
+    OrasCommandCase(expected=["docker", "run", "--rm", "--user"], on_path={"docker"}),
+]
+
+
+@pytest.fixture
+def github(monkeypatch: pytest.MonkeyPatch) -> Iterator[http.server.HTTPServer]:
+    """A local HTTP server standing where GitHub's API is, with no `gh` on PATH."""
+
+    def no_gh(tool: str) -> None:
+        return None
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _GithubAnswers)
+    server.answers = {}
+    thread = threading.Thread(daemon=True, target=server.serve_forever)
+    thread.start()
+    monkeypatch.setattr(
+        _registry, "_GITHUB_API", f"http://127.0.0.1:{server.server_port}"
+    )
+    monkeypatch.setattr(_registry.shutil, "which", no_gh)
+    yield server
+    server.shutdown()
+    server.server_close()
+    thread.join()
+
+
+class TestMarkedLatestRelease:
+    @pytest.mark.parametrize("case", MARKED_LATEST_RELEASE_CASES)
+    def test_matches_expected(
+        self, github: http.server.HTTPServer, case: MarkedLatestReleaseCase
+    ) -> None:
+        github.answers["/repos/o/r/releases/latest"] = (case["status"], case["body"])
+
+        if case["raises"]:
+            with pytest.raises(_registry.RegistryError, match=case["raises"]):
+                _registry.marked_latest_release(repo="o/r")
+            return
+
+        assert _registry.marked_latest_release(repo="o/r") == case["expected"]
+
+
+class TestListReleases:
+    def test_anonymous_lookup_reads_every_page(
+        self, github: http.server.HTTPServer, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(_registry, "_GITHUB_PAGE_SIZE", 2)
+        github.answers["/repos/o/r/releases?per_page=2&page=1"] = (
+            200,
+            b'[{"tag_name": "v3"}, {"tag_name": "v2"}]',
+        )
+        github.answers["/repos/o/r/releases?per_page=2&page=2"] = (
+            200,
+            b'[{"tag_name": "v1"}]',
+        )
+
+        tags = [release["tag_name"] for release in _registry.list_releases(repo="o/r")]
+
+        assert tags == ["v3", "v2", "v1"]
+
+    def test_a_missing_repo_raises(self, github: http.server.HTTPServer) -> None:
+        with pytest.raises(_registry.RegistryError, match="no readable releases"):
+            _registry.list_releases(repo="o/absent")
+
+
+class TestImagesVersion:
+    def test_the_digest_follows_the_pins_not_their_order(self) -> None:
+        first = _registry.images_version(pins=["B=2", "A=1"], version="2.2.1")
+        reordered = _registry.images_version(pins=["A=1", "B=2"], version="2.2.1")
+        changed = _registry.images_version(pins=["A=1", "B=3"], version="2.2.1")
+
+        assert first.startswith("2.2.1+images.")
+        assert first == reordered
+        assert first != changed
+
+    def test_it_is_not_a_rankable_version(self) -> None:
+        version = _registry.images_version(pins=["A=1"], version="2.2.1")
+
+        with pytest.raises(_registry.RegistryError, match="not a semver tag"):
+            _registry._sort_key(version=version)
+
+
+def _tools_on_path(*, monkeypatch: pytest.MonkeyPatch, on_path: set[str]) -> None:
+    def _which(tool: str) -> str | None:
+        return f"/bin/{tool}" if tool in on_path else None
+
+    monkeypatch.setattr(_registry.shutil, "which", _which)
 
 
 def _fixed_tags(tags: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
@@ -65,6 +199,20 @@ def test_a_prerelease_is_skipped_unless_asked_for(
 
     assert _registry.latest_tag(repo=_MANIFEST) == "2.2.0"
     assert _registry.latest_tag(prereleases="include", repo=_MANIFEST) == "2.3.0-rc.2"
+
+
+def test_a_recut_is_a_release_that_outranks_the_one_it_recuts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fixed_tags(["2.2.2", "2.2.2-fix.2", "2.2.2-fix.1", "2.2.3-rc.1"], monkeypatch)
+    assert _registry.latest_tag(repo=_MANIFEST) == "2.2.2-fix.2"
+    assert _registry.latest_tag(prereleases="include", repo=_MANIFEST) == "2.2.3-rc.1"
+
+    _fixed_tags(["2.2.2-fix.1", "2.2.3"], monkeypatch)
+    assert _registry.latest_tag(repo=_MANIFEST) == "2.2.3"
+
+    _fixed_tags(["2.2.2-fix.1"], monkeypatch)
+    assert _registry.latest_tag(repo=_MANIFEST) == "2.2.2-fix.1"
 
 
 def test_a_release_outranks_its_own_prereleases(
@@ -232,3 +380,88 @@ def test_the_manifest_repo_honours_the_override(
 
     monkeypatch.setenv("DFE_STACK_MANIFEST_REPO", "registry.local/mirror/dfe-stack")
     assert _registry.manifest_repo() == "registry.local/mirror/dfe-stack"
+
+
+_DIGEST = "sha256:" + "0f" * 32
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        '{"digest": "sha256:short"}',
+        '{"digest": "sha256:' + "0F" * 32 + '"}',
+        '{"digest": "sha512:' + "0f" * 64 + '"}',
+        '{"digest": ""}',
+        '{"digest": 7}',
+        '{"mediaType": "application/vnd.oci.image.manifest.v1+json"}',
+        "not json",
+    ],
+    ids=[
+        "short",
+        "uppercase",
+        "other-algorithm",
+        "empty",
+        "not-a-string",
+        "missing",
+        "unreadable",
+    ],
+)
+def test_a_digest_not_of_the_sha256_shape_is_refused(
+    monkeypatch: pytest.MonkeyPatch, stdout: str
+) -> None:
+    _fixed_descriptor(stdout, monkeypatch)
+
+    with pytest.raises(_registry.RegistryError, match="returned no digest"):
+        _registry.resolve_digest(reference=f"{_MANIFEST}:2.2.1")
+
+
+def test_a_sha256_digest_is_returned(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fixed_descriptor(f'{{"digest": "{_DIGEST}", "size": 512}}', monkeypatch)
+
+    assert _registry.resolve_digest(reference=f"{_MANIFEST}:2.2.1") == _DIGEST
+
+
+def _fixed_descriptor(stdout: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    def _oras_command() -> list[str]:
+        return ["oras"]
+
+    def _run(*, cmd: list[str]) -> _registry.subprocess.CompletedProcess:
+        return _registry.subprocess.CompletedProcess(
+            args=cmd, returncode=0, stderr="", stdout=stdout
+        )
+
+    monkeypatch.setattr(_registry, "oras_command", _oras_command)
+    monkeypatch.setattr(_registry, "_run", _run)
+
+
+class TestOrasCommand:
+    @pytest.mark.parametrize("case", ORAS_COMMAND_CASES)
+    def test_matches_expected(
+        self, monkeypatch: pytest.MonkeyPatch, case: OrasCommandCase
+    ) -> None:
+        _tools_on_path(monkeypatch=monkeypatch, on_path=case["on_path"])
+
+        command = _registry.oras_command()
+
+        assert command[: len(case["expected"])] == case["expected"]
+        assert (command[-1] == _registry.ORAS_IMAGE) == (command[0] == "docker")
+        assert "@sha256:" in _registry.ORAS_IMAGE
+
+    def test_a_pull_mounts_its_output_directory(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        _tools_on_path(monkeypatch=monkeypatch, on_path={"docker"})
+
+        command = _registry.oras_command(mount=tmp_path)
+
+        assert f"{tmp_path}:{_registry.OUT_DIR}" in command
+
+    def test_no_oras_and_no_docker_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _tools_on_path(monkeypatch=monkeypatch, on_path=set())
+
+        with pytest.raises(
+            _registry.RegistryError, match="neither `oras` nor `docker`"
+        ):
+            _registry.oras_command()

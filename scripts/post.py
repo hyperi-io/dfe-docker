@@ -16,7 +16,7 @@ INGEST: uniquely-marked events put in at the ingest edge come out as those exact
 rows in ClickHouse. SELF-MONITORING: when the profile runs a collector, the
 stack's own telemetry is landing FRESH in the otel database, every service that
 pushes is in it under its own name (the hunt runner with its own hunt metrics),
-and each named service's stdout is landing under its own name. OBSERVABILITY: HyperDX holds the sources this deployment
+and each named service's stdout is landing under its own name. OBSERVABILITY: dfe-hyperdx holds the sources this deployment
 seeds it and the dashboards the engine ships, read over the compose network
 through the proxy that fronts it. CONSOLE: those same marked rows read back
 through the engine query API that dfe-ui uses, so the data is not merely stored but
@@ -40,8 +40,8 @@ runs when you remember to ask for it is not a power-on self test.
 
 An engine that issues its bootstrap admin a password to replace at first login
 refuses that account every route but the change itself. POST makes the change,
-records the new password in .env where `make creds` and the next run read it, and
-logs in again.
+records the new password in env/engine.env where the engine, `make creds` and the
+next run read it, then logs in again.
 
 Exit codes:
   0  every claim the active profile can make, held (or POST is switched off)
@@ -63,6 +63,7 @@ import datetime
 import functools
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -79,15 +80,21 @@ import _detection  # noqa: E402
 import instances  # noqa: E402
 from _common import (  # noqa: E402
     ACCESS_SUMMARY_FILE,
-    DOTENV_FILE,
     DOTENV_CEILING,
+    DOTENV_FILE,
+    ENGINE_COMPONENT,
     FALSY,
-    _dotenv_values,
+    INGEST_TOKEN_FILE,
+    _env_file,
+    _env_file_values,
     _load_dotenv,
+    _load_env_file,
     _print,
     _profile_mk_value,
-    _resolved_services,
+    _rel_path,
+    in_stack,
 )
+from _common import _resolved_services as _profile_services  # noqa: E402
 from _pipeline import (  # noqa: E402
     MARKER_EXPRESSIONS,
     _decoded,
@@ -98,6 +105,7 @@ from _pipeline import (  # noqa: E402
     ch_query,
     escape_literal,
     http_delete,
+    http_delete_json,
     http_get,
     http_get_json,
     http_post,
@@ -107,8 +115,8 @@ from _pipeline import (  # noqa: E402
     otel_fresh_counts,
     poll_until,
 )
-from creds import write_summary  # noqa: E402
-from init import GENERATED_SECRETS, _generate_secret, _setting_key  # noqa: E402
+from creds import access_values, write_summary  # noqa: E402
+from init import GENERATED_SECRETS, _mint, _setting_key  # noqa: E402
 
 # Kept small on purpose. This proves the path works; the e2e suite is what
 # exercises volume. A self test that writes thousands of rows into a production
@@ -156,16 +164,16 @@ LOADER_TOPIC_INTERVAL_SECONDS = 5.0
 TRANSPORT_BUS_KEY = "DFE_TRANSPORT_BUS_PRESENT"
 
 TARGET_DB = "dfe"
-# The engine's catch-all landing table, DFE_CLICKHOUSE_LANDING_TABLE. A deployment
-# that moved it points POST at the same name through DFE_POST_TABLE.
+# The engine's catch-all landing table behind its core `main` source, which DFE_POST_TABLE overrides
 TARGET_TABLE = "main"
 
 # Schema control. dfe-engine applies every ClickHouse object and every bootstrap
 # topic at its own startup and names a `schema` check on /readyz that is true
 # only once that pass converged. The window covers a cold ClickHouse, which the
-# engine retries for DFE_CLICKHOUSE_BOOTSTRAP_WAIT_SECONDS (180) first.
+# engine retries for DFE_ENGINE_CLICKHOUSE_BOOTSTRAP_WAIT_SECONDS (180) first.
 ENGINE_SERVICE = "dfe-engine"
 SCHEMA_READY_CHECK = "schema"
+READY_STATUS = "ready"
 # The route that reports the pass. It arrived with schema control in engine
 # v1.21.0, so an engine that 404s it has no schema check to wait on.
 SCHEMA_STATUS_PATH = "/api/v1/system/schema"
@@ -194,7 +202,7 @@ CONTAINER_LOG_SERVICES = ("dfe-engine", "dfe-loader", "dfe-receiver")
 
 # The services whose OWN metrics have to reach the otel database, as name prefixes
 # so a per-source instance (dfe-transform-vrl-filebeat) is covered by its app.
-# dfe-ui carries the OTel API and no SDK, so it does not push.
+# dfe-ui pushes over OTLP/HTTP like the rest
 OTEL_PUSHER_PREFIXES = (
     "dfe-archiver",
     "dfe-engine",
@@ -205,7 +213,11 @@ OTEL_PUSHER_PREFIXES = (
     "dfe-transform-elastic",
     "dfe-transform-vector",
     "dfe-transform-vrl",
+    "dfe-ui",
 )
+# The first dfe-ui release that pushes metrics
+UI_VERSION_KEY = "DFE_UI_VERSION"
+UI_PUSHES_METRICS_FROM = (1, 7, 40)
 # Metrics only: traces are sampled at 0.05, so a service missing from them is a
 # sampling outcome rather than one that is not exporting.
 OTEL_METRICS_TABLES = (
@@ -220,10 +232,10 @@ OTEL_SERVICE_TIMEOUT_SECONDS = 180.0
 HUNT_RUNNER_SERVICE = "dfe-hunt-runner"
 HUNT_RUNNER_METRICS = ("dfe_hunt_backlog", "dfe_hunt_tick_duration_seconds")
 
-# HyperDX assertion. The team is created by the first identified request, its
+# dfe-hyperdx assertion. The team is created by the first identified request, its
 # sources are seeded with it, and the dashboard provisioner runs on a one-minute
 # cron -- so this polls rather than probing once.
-HYPERDX_SERVICE = "hyperdx"
+HYPERDX_SERVICE = "dfe-hyperdx"
 HYPERDX_SEEDED_SOURCES = (
     "clickhouse_system",
     "hunts",
@@ -235,9 +247,9 @@ HYPERDX_SEEDED_SOURCES = (
 HYPERDX_TIMEOUT_SECONDS = 180.0
 HYPERDX_INTERVAL_SECONDS = 5.0
 
-# HyperDX and the engine answer on UI-class ports, and whether those reach the
+# dfe-hyperdx and the engine answer on UI-class ports, and whether those reach the
 # host is a deployment dial: DFE_HYPERDX_UI_EXTERNAL=false publishes neither
-# HyperDX origin, and a published UI port binds DFE_UI_BIND_HOST rather than the
+# dfe-hyperdx origin, and a published UI port binds DFE_UI_BIND_HOST rather than the
 # ingest address. Both APIs are therefore read over the compose network, where the
 # addresses are the container ports and hold on every exposure setting.
 API_EXEC_SERVICE = "dfe-engine"
@@ -248,12 +260,18 @@ HYPERDX_NETWORK_BASE = "http://dfe-hyperdx-proxy:8000"
 # Long enough for docker to start the exec on a loaded host, on top of whatever
 # the request itself is given.
 API_EXEC_MARGIN_SECONDS = 10
+# The bundled broker, kept off Redpanda's Enterprise features
+BROKER_SERVICE = "kafka-redpanda"
+# Set, the broker runs Enterprise features under that licence
+BROKER_LICENCE_VAR = "REDPANDA_LICENSE"
 
-# Where the console password is read from, and where a forced change writes the new one back.
-ADMIN_PASSWORD_KEY = "DFE_AUTH_LOCAL_ADMIN_PASSWORD"
+# The console login's name, and its password, which a forced change writes back to the same file.
+ADMIN_NAME_KEY = "DFE_ENGINE_AUTH_LOCAL_ADMIN_NAME"
+ADMIN_PASSWORD_KEY = "DFE_ENGINE_AUTH_LOCAL_ADMIN_PASSWORD"
 # The owner's own password change, the one call the engine serves an account that
 # is still on the password it was issued.
 CHANGE_PASSWORD_PATH = "/auth/accounts/reset-password"
+_FORCED_CHANGE_BANNER = "## Changed at login when the engine forced a password change"
 
 # Console assertion. dfe-ui holds no ClickHouse credential of its own -- it reads
 # through the engine's query API -- so exercising that API with the break-glass
@@ -268,8 +286,13 @@ UI_QUERY_INTERVAL_SECONDS = 3.0
 # "created while the runner was already up" a claim worth making.
 HUNT_SERVICES = ("dfe-engine", "dfe-hunt-runner")
 HUNT_TARGET_TABLE = "detection"
-# The org the hunt runs for, made for the claim when the engine holds none.
-HUNT_CUSTOMER = "post"
+# The org the hunt runs for, where a record naming no org lands
+HUNT_CUSTOMER = "acme"
+# Every script shares it: once one exists, HTTP needs a bearer
+INGEST_CREDENTIAL = "dfe-docker"
+INGEST_ORG = "acme"
+# The receiver re-reads its bearer tokens every 60 seconds
+INGEST_TOKEN_WAIT_SECONDS = 150.0
 # Failed root logins are the detection, and each near miss breaks one half of it.
 HUNT_WHERE = (
     "toString(_json.event_type) = 'login_failure' "
@@ -289,38 +312,48 @@ HUNT_EVENTS = {
 # router in place; nothing here waits on a deploy controller. The window is
 # built from those parts in `_routing_timeout_seconds`.
 ROUTING_SERVICES = ("dfe-engine", "dfe-receiver", "dfe-loader")
-# One name for every run, so a run that dies before its cleanup leaves at most one set behind, which the next run removes first.
-ROUTING_SOURCE = "postroute"
+# False keeps a password POST rotates in this process alone: the e2e suite's engines are thrown away and env/engine.env is the found stack's.
+RECORD_ROTATION = True
+# The services `make` was given in SERVICES, set by the post target, empty for the whole profile.
+POST_SERVICES_ENV = "DFE_POST_SERVICES"
+# A name of the run's own, so the claim only ever removes a source it created. Lowercase letters and digits, which both the engine and an unquoted ClickHouse identifier accept.
+ROUTING_SOURCE_PREFIX = "postroute"
+ROUTING_SOURCE_PATTERN = re.compile(rf"{ROUTING_SOURCE_PREFIX}[0-9a-f]{{8}}")
+# A routing source or table of that shape this old was left by a run that died before its cleanup. Well past the longest a run holds one, as two runs can overlap on one stack.
+ROUTING_STALE_AFTER_SECONDS = 3600
 RECEIVER_CONFIG_POLL_SECONDS = 5.0
 ROUTING_INTERVAL_SECONDS = 3.0
 # The engine deletes a source's two topics before it answers, each delete allowed
 # 30s after a 10s topic listing, which a broker that does not answer uses in full.
 ROUTING_DELETE_TIMEOUT_SECONDS = 90
+# Twice dfe-loader's default buffer.flush_age_secs of 5, so a batch held at delete time has landed.
+ROUTING_QUIET_SECONDS = 10
+ROUTING_QUIET_TIMEOUT_SECONDS = 60
 # `.tmp/profile.mk`'s answer to "does the engine render this tier's app config": the claim is only makeable where it does
 APP_CONFIG_DIR_KEY = "DFE_ENGINE_APP_CONFIG_DIR"
 
-# Compose defaults that mean "nobody ran `make init`". They are deterministic and
-# committed, so a stack running them has a signing key and a database password
-# that anyone with the repo already knows.
+# Values that mean "nobody ran `make init`", a committed compose default or nothing
+# at all, so a stack running them has a signing key and a database password that
+# anyone with the repo already knows.
 #
 # Each maps to the service that consumes it, so a secret is only enforced when the
-# service using it is actually running. Failing a HyperDX password on a profile
-# with no HyperDX told an operator "the stack is up, but it did not prove it moves
+# service using it is actually running. Failing a dfe-hyperdx password on a profile
+# with no dfe-hyperdx told an operator "the stack is up, but it did not prove it moves
 # data" for a reason with nothing to do with data.
 WEAK_SECRET_DEFAULTS = {
-    "DFE_UI_NEXTAUTH_SECRET": ("RUN-make-init-TO-GENERATE-A-REAL-SECRET", "dfe-ui"),
-    "HYPERDX_POSTGRES_PASSWORD": ("hyperdx", "hyperdx"),
-    "HYPERDX_EXPRESS_SESSION_SECRET": (
-        "RUN-make-init-TO-GENERATE-A-REAL-SECRET",
-        "hyperdx",
-    ),
-    # Empty, not a sentinel: HyperDX refuses to start on a malformed key.
-    "HYPERDX_TOKEN_ENCRYPTION_KEY": ("", "hyperdx"),
+    "NEXTAUTH_SECRET": ("", "dfe-ui"),
+    "HYPERDX_DOCUMENTDB_PASSWORD": ("hyperdx", "dfe-hyperdx"),
+    # Unset, the fork signs sessions with a key published in upstream's source
+    "EXPRESS_SESSION_SECRET": ("", "dfe-hyperdx"),
+    # Unset, dfe-hyperdx stores third-party tokens in plain text
+    "TOKEN_ENCRYPTION_KEY": ("", "dfe-hyperdx"),
+    # Unset, the engine signs its tokens with this placeholder from its own published source
+    "DFE_ENGINE_API_JWT_SECRET": ("dev-secret-key-change-in-production", "dfe-engine"),
     # Empty leaves the app's user on a password the engine mints, which the app never sees.
     "DFE_HUNT_RUNNER_CLICKHOUSE_PASSWORD": ("", "dfe-hunt-runner"),
     "DFE_LOADER_CLICKHOUSE_PASSWORD": ("", "dfe-loader"),
     "DFE_OTEL_WRITER_CLICKHOUSE_PASSWORD": ("", "otel-collector"),
-    "DFE_QUERY_READER_CLICKHOUSE_PASSWORD": ("", "hyperdx"),
+    "DFE_QUERY_READER_CLICKHOUSE_PASSWORD": ("", "dfe-hyperdx"),
 }
 
 
@@ -339,6 +372,17 @@ SKIPPED = Claim(asserted=False, failed=0)
 HELD = Claim(asserted=True, failed=0)
 
 
+def _secret_values() -> dict[str, str]:
+    """Return the environment with each env/<component>.env secret as the file `make init` mints it into sets it."""
+    values = dict(os.environ)
+    for name, keys in GENERATED_SECRETS.items():
+        if name == DOTENV_FILE.name:
+            continue
+        found = _env_file_values(component=name.removesuffix(".env"))
+        values.update({key: found.get(key, "") for key in keys})
+    return values
+
+
 def _weak_secrets() -> list[tuple[str, str]]:
     """Return (name, value) for every in-use secret still at its built-in default.
 
@@ -347,11 +391,12 @@ def _weak_secrets() -> list[tuple[str, str]]:
     case that matters.
     """
     running = set(_resolved_services())
+    values = _secret_values()
     weak = []
     for name, (default, service) in sorted(WEAK_SECRET_DEFAULTS.items()):
         if running and service not in running:
             continue
-        value = os.environ.get(name, "").strip()
+        value = values.get(name, "").strip()
         if not (value) or value == default:
             weak.append((name, value or default))
 
@@ -385,6 +430,10 @@ class ApiUnreachable(Exception):
     """An API on the compose network could not be reached at all."""
 
 
+class BrokerLicenceError(Exception):
+    """The running broker could not report which Enterprise features it uses."""
+
+
 # Run inside API_EXEC_SERVICE by `_exec_request`, which is why the request arrives
 # in an environment variable rather than on the command line. It prints the status
 # on the first line and the body after it, and exits non-zero when there was no
@@ -399,6 +448,8 @@ import urllib.request
 spec = json.loads(os.environ["DFE_POST_API_REQUEST"])
 body = spec["body"].encode() if spec["body"] else None
 request = urllib.request.Request(spec["url"], data=body, method=spec["method"])
+for name, value in spec.get("headers", {}).items():
+    request.add_header(name, value)
 if body is not None:
     request.add_header("Content-Type", "application/json")
 if spec["token"]:
@@ -469,6 +520,60 @@ def _container_started(name: str) -> int | None:
     return int(started.replace(tzinfo=datetime.UTC).timestamp())
 
 
+def _broker_licence_info() -> dict | None:
+    """Return the bundled broker's `rpk cluster license info` JSON, or None when it is not running. Raises BrokerLicenceError when compose or rpk cannot say."""
+    listed = subprocess.run(
+        ["docker", "compose", "ps", "--quiet", BROKER_SERVICE],
+        capture_output=True,
+        check=False,
+        encoding="utf-8",
+        errors="replace",
+        text=True,
+        timeout=API_EXEC_MARGIN_SECONDS,
+    )
+    if listed.returncode != 0:
+        raise BrokerLicenceError(f"docker compose ps failed: {listed.stderr.strip()!r}")
+    ids = listed.stdout.split()
+    if not (ids):
+        return None
+    command = ["rpk", "cluster", "license", "info", "--format", "json"]
+    result = subprocess.run(
+        ["docker", "exec", ids[0], *command],
+        capture_output=True,
+        check=False,
+        encoding="utf-8",
+        errors="replace",
+        text=True,
+        timeout=API_EXEC_MARGIN_SECONDS,
+    )
+    if result.returncode != 0:
+        raise BrokerLicenceError(
+            f"{' '.join(command)} exited {result.returncode}: {result.stderr.strip()!r}"
+        )
+    try:
+        info = json.loads(result.stdout)
+    except json.JSONDecodeError as error:
+        raise BrokerLicenceError(
+            f"{' '.join(command)} gave no JSON, so no feature list: {error!r}"
+        ) from error
+    if not (isinstance(info, dict)):
+        raise BrokerLicenceError(f"{' '.join(command)} gave no feature list: {info!r}")
+    return info
+
+
+def _broker_enterprise_features() -> list[str] | None:
+    """Return the Enterprise features the bundled broker has in use, or None when it is not running. Raises BrokerLicenceError when compose or rpk cannot say."""
+    info = _broker_licence_info()
+    if info is None:
+        return None
+    features = info.get("enterprise_features_in_use")
+    if not (isinstance(features, list)):
+        raise BrokerLicenceError(
+            f"rpk cluster license info gave no feature list: {info!r}"
+        )
+    return [str(feature) for feature in features]
+
+
 def _log_window(name: str) -> str:
     """The Timestamp clause that scopes one container's log rows to its current run.
 
@@ -483,27 +588,33 @@ def _log_window(name: str) -> str:
 
 
 def _exec_request(
-    *, method: str, url: str, payload: dict | None, timeout: int, token: str
+    *,
+    headers: dict[str, str] | None = None,
+    method: str,
+    payload: dict | None,
+    timeout: int,
+    token: str,
+    url: str,
 ) -> tuple[int, str]:
-    """Make one request from INSIDE the stack, returning (status, body text)."""
+    """Make one request from INSIDE the stack, returning (status, body text).
+
+    A caller already on the stack's network runs the request script on its own interpreter rather than in the engine's container.
+    """
     spec = {
         "body": json.dumps(payload) if payload is not None else "",
+        "headers": (headers) or ({}),
         "method": method,
         "timeout": timeout,
         "token": token,
         "url": url,
     }
+    runner = (
+        [sys.executable]
+        if in_stack()
+        else ["docker", "exec", "-e", API_REQUEST_KEY, api_container(), "python"]
+    )
     result = subprocess.run(
-        [
-            "docker",
-            "exec",
-            "-e",
-            API_REQUEST_KEY,
-            api_container(),
-            "python",
-            "-c",
-            _EXEC_REQUEST_SCRIPT,
-        ],
+        [*runner, "-c", _EXEC_REQUEST_SCRIPT],
         capture_output=True,
         check=False,
         # Named on argv and valued here: argv shows in `ps`, and the spec carries
@@ -554,24 +665,119 @@ def _api_get_json(
 
 
 def _api_post_json(
-    url: str, payload: dict, token: str = "", timeout: int = 30
+    url: str,
+    payload: dict,
+    token: str = "",
+    timeout: int = 30,
+    headers: dict[str, str] | None = None,
 ) -> tuple[int, typing.Any]:
     """POST JSON and return (status, decoded body), over whichever transport reaches it."""
     if not (_over_network(url)):
-        return http_post_json(url, payload, token=token, timeout=timeout)
+        return http_post_json(
+            url, payload, token=token, timeout=timeout, headers=headers
+        )
     status, body = _exec_request(
-        method="POST", url=url, payload=payload, timeout=timeout, token=token
+        headers=headers,
+        method="POST",
+        url=url,
+        payload=payload,
+        timeout=timeout,
+        token=token,
     )
     return status, _decoded(body)
 
 
-def _api_delete(url: str, token: str = "", timeout: int = 10) -> int:
+def _api_delete(
+    url: str,
+    token: str = "",
+    timeout: int = 10,
+    headers: dict[str, str] | None = None,
+) -> int:
     """DELETE a resource over whichever transport reaches it, returning the status."""
     if not (_over_network(url)):
-        return http_delete(url, token=token, timeout=timeout)
+        return http_delete(url, token=token, timeout=timeout, headers=headers)
     return _exec_request(
-        method="DELETE", url=url, payload=None, timeout=timeout, token=token
+        headers=headers,
+        method="DELETE",
+        url=url,
+        payload=None,
+        timeout=timeout,
+        token=token,
     )[0]
+
+
+def _api_delete_json(
+    url: str,
+    token: str = "",
+    timeout: int = 10,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, typing.Any]:
+    """DELETE a resource and return (status, decoded body), over whichever transport reaches it."""
+    if not (_over_network(url)):
+        return http_delete_json(url, token=token, timeout=timeout, headers=headers)
+    status, body = _exec_request(
+        headers=headers,
+        method="DELETE",
+        url=url,
+        payload=None,
+        timeout=timeout,
+        token=token,
+    )
+    return status, _decoded(body)
+
+
+# The header an engine reads a re-entered-password grant from, and the 403 code it
+# refuses a change with until one arrives.
+REAUTH_HEADER = "X-DFE-Reauth"
+REAUTH_REQUIRED = "reauth_required"
+
+
+def earn_grant(
+    *, base: str, kind: str, password: str, target: str, token: str
+) -> tuple[dict[str, str] | None, int, typing.Any]:
+    """Re-enter `password` for the engine, returning (header, status, body) with no header when it gave no grant.
+
+    `kind` and `target` name what is about to change, the bare name of an account, org or ingest credential. The password is the caller's own and is never logged. A refusal comes back as its code alone, because a validation error echoes the request and the request holds the password.
+    """
+    status, answer = _api_post_json(
+        f"{base}/auth/reauth",
+        {"kind": kind, "password": password, "target": target},
+        token=token,
+    )
+    grant = answer.get("grant") if isinstance(answer, dict) else None
+    if grant:
+        return {REAUTH_HEADER: grant}, status, answer
+    code = answer.get("code") if isinstance(answer, dict) else None
+    return None, status, {"code": code}
+
+
+def with_grant(
+    *,
+    base: str,
+    kind: str,
+    password: str,
+    send: typing.Callable[[dict[str, str] | None], tuple[int, typing.Any]],
+    target: str,
+    token: str,
+) -> tuple[int, typing.Any]:
+    """Make a guarded request, earning a re-auth grant and sending it once more only if the engine asks for one.
+
+    An engine that predates the grant for this kind never asks, so its request goes out once, as it always did. `send` takes the headers to add (None on the first try) and returns (status, body). When no grant can be earned, or the engine still refuses the retry, the refusal comes back for the caller to report.
+    """
+    status, answer = send(None)
+    asked = (
+        status == 403
+        and isinstance(answer, dict)
+        and answer.get("code") == REAUTH_REQUIRED
+    )
+    if not (asked and password):
+        return status, answer
+    headers, grant_status, grant_answer = earn_grant(
+        base=base, kind=kind, password=password, target=target, token=token
+    )
+    if headers is None:
+        return (grant_status, grant_answer) if grant_status >= 400 else (status, answer)
+    return send(headers)
 
 
 def _wait_ready(url: str) -> bool:
@@ -600,7 +806,9 @@ def _schema_state() -> str | None:
     Read over the compose network, like every other engine call here, so a stack
     whose engine API is unpublished (DFE_ENGINE_API_EXTERNAL=false) still answers.
     The route is asked only when /readyz names no schema check at all, so an
-    engine that names one is judged on it and can never be skipped.
+    engine that names one is judged on it and can never be skipped. A body with
+    a status and no `checks` key is scalo-py's status-only body, where `ready`
+    needs every registered check to pass, the engine's schema check included.
     """
     try:
         _, body = _api_get_json(f"{ENGINE_NETWORK_ORIGIN}/readyz", timeout=5)
@@ -608,6 +816,10 @@ def _schema_state() -> str | None:
         return None
     if not isinstance(body, dict):
         return None
+    if "checks" not in body and "status" in body:
+        return (
+            SCHEMA_CONVERGED if body.get("status") == READY_STATUS else SCHEMA_PENDING
+        )
     checks = body.get("checks") or {}
     if SCHEMA_READY_CHECK in checks:
         return SCHEMA_CONVERGED if checks[SCHEMA_READY_CHECK] else SCHEMA_PENDING
@@ -657,8 +869,8 @@ def _wait_schema_converged() -> int:
     if state != SCHEMA_CONVERGED:
         _print(
             msg=f"FAIL  {ENGINE_SERVICE} did not report its schema converged within "
-            f"{SCHEMA_TIMEOUT_SECONDS:.0f}s -- GET {SCHEMA_STATUS_PATH} on the engine "
-            "carries the cause, object by object"
+            f"{SCHEMA_TIMEOUT_SECONDS:.0f}s -- GET {SCHEMA_STATUS_PATH} on the engine, "
+            "signed in, carries the cause, object by object"
         )
         return 1
     _print(msg=f"PASS  {ENGINE_SERVICE} reports its schema converged")
@@ -736,13 +948,7 @@ def _mutation_failure(database: str, table: str, marker: str) -> str:
 
 
 def _cleanup(database: str, table: str, marker: str) -> None:
-    """Delete this run's synthetic rows, by mutation where a lightweight DELETE is refused.
-
-    A table the engine created before it stopped adding the `_timestamp_optimized`
-    projection still carries it, and ClickHouse refuses a lightweight DELETE there
-    (Code 344) while the table's `lightweight_mutation_projection_mode` is `throw`.
-    A mutation (`ALTER TABLE ... DELETE`) rebuilds the projection with the parts it
-    rewrites, so it is the fallback, and the table's setting is left alone.
+    """Delete this run's synthetic rows from one table.
 
     Tidy-up only: what it could not remove is reported, never failed. Writing to
     the real landing table is deliberate, because a dedicated table would prove a
@@ -751,47 +957,72 @@ def _cleanup(database: str, table: str, marker: str) -> None:
     where = _marker_predicate(database, table, marker)
     if where is None:
         _print(
-            msg=f"      note: no row tagged {marker} in {database}.{table} to remove"
+            msg=f"      note: no row tagged {marker!r} in {database}.{table} to remove"
         )
         return
+    _delete_rows(
+        database=database,
+        marker=marker,
+        table=table,
+        what=f"synthetic row(s) tagged {marker!r}",
+        where=where,
+    )
+
+
+def _delete_rows(
+    *, database: str, marker: str, table: str, what: str, where: str
+) -> None:
+    """Delete the rows `where` selects, by mutation where a lightweight DELETE is refused.
+
+    A table the engine created before it stopped adding the `_timestamp_optimized`
+    projection still carries it, and ClickHouse refuses a lightweight DELETE there
+    (Code 344) while the table's `lightweight_mutation_projection_mode` is `throw`.
+    A mutation (`ALTER TABLE ... DELETE`) rebuilds the projection with the parts it
+    rewrites, so it is the fallback, and the table's setting is left alone.
+
+    `marker` is a value in `where`, which finds an unfinished mutation in `system.mutations`. `what` names the rows in what it prints.
+    """
+
+    def _gone(count: int | None) -> bool:
+        return count == 0
+
+    def _left() -> int | None:
+        return ch_int(sql=f"SELECT count() FROM {database}.{table} WHERE {where}")
 
     how = "lightweight DELETE"
     deleted, answer = ch_execute(
-        f"DELETE FROM {database}.{table} WHERE {where} "
+        sql=f"DELETE FROM {database}.{table} WHERE {where} "
         "SETTINGS lightweight_deletes_sync = 0",
         timeout=CLEANUP_STATEMENT_TIMEOUT_SECONDS,
     )
     if not (deleted) and _refused_for_projections(answer):
         how = "mutation, as the table's projections refuse a lightweight DELETE"
         deleted, answer = ch_execute(
-            f"ALTER TABLE {database}.{table} DELETE WHERE {where} "
+            sql=f"ALTER TABLE {database}.{table} DELETE WHERE {where} "
             "SETTINGS mutations_sync = 0",
             timeout=CLEANUP_STATEMENT_TIMEOUT_SECONDS,
         )
     if not (deleted):
         refusal = answer.splitlines()[0] if answer else "no answer"
         _print(
-            msg=f"      note: {EVENT_COUNT} synthetic row(s) remain in {database}.{table} "
-            f"tagged {marker} -- the {how} was refused: {refusal}"
+            msg=f"      note: the {what} remain in {database}.{table} -- the {how} "
+            f"was refused: {refusal}"
         )
         return
 
     left = poll_until(
-        lambda: ch_int(f"SELECT count() FROM {database}.{table} WHERE {where}"),
-        timeout=CLEANUP_TIMEOUT_SECONDS,
+        done=_gone,
         interval=CLEANUP_INTERVAL_SECONDS,
-        done=lambda count: count == 0,
+        predicate=_left,
+        timeout=CLEANUP_TIMEOUT_SECONDS,
     )
     if left == 0:
-        _print(
-            msg=f"      removed the synthetic rows tagged {marker} from "
-            f"{database}.{table} by {how}"
-        )
+        _print(msg=f"      removed the {what} from {database}.{table} by {how}")
         return
-    failure = _mutation_failure(database, table, marker)
+    failure = _mutation_failure(database=database, marker=marker, table=table)
     _print(
-        msg=f"      note: {left} synthetic row(s) tagged {marker} remain in "
-        f"{database}.{table} {CLEANUP_TIMEOUT_SECONDS:.0f}s after the {how}"
+        msg=f"      note: {left} {what} remain in {database}.{table} "
+        f"{CLEANUP_TIMEOUT_SECONDS:.0f}s after the {how}"
         + (f": {failure}" if failure else " -- system.mutations carries its progress")
     )
 
@@ -847,7 +1078,7 @@ def _verify_self_monitoring() -> Claim:
     if counts is None:
         _print(
             msg=f"FAIL  no {database} table could be read within "
-            f"{OTEL_TIMEOUT_SECONDS:.0f}s -- the collector never wrote its schema"
+            f"{OTEL_TIMEOUT_SECONDS:.0f}s -- dfe-engine has not created the otel tables"
         )
         return Claim(asserted=True, failed=1)
     landed = {table: count for table, count in counts.items() if count}
@@ -870,13 +1101,27 @@ def _verify_self_monitoring() -> Claim:
     return Claim(asserted=True, failed=failed)
 
 
-def _otel_expected_services(*, services: list[str], unapplied: set[str]) -> list[str]:
+def _otel_expected_services(
+    *, services: list[str], unapplied: set[str], ui_version: str = ""
+) -> list[str]:
     """The services whose own metrics have to be in the otel database, less the instances `make apply` has not created."""
+    skip_ui = not (_ui_pushes_metrics(ui_version=ui_version))
     return sorted(
         service
         for service in services
-        if service.startswith(OTEL_PUSHER_PREFIXES) and service not in unapplied
+        if service.startswith(OTEL_PUSHER_PREFIXES)
+        and service not in unapplied
+        and not (skip_ui and service == "dfe-ui")
     )
+
+
+def _ui_pushes_metrics(*, ui_version: str) -> bool:
+    """Return False only for a dfe-ui release tag older than UI_PUSHES_METRICS_FROM, so a local or unparsed build is still checked."""
+    tag = ui_version.split("@", 1)[0].strip().removeprefix("v")
+    parts = tag.split(".")
+    if (len(parts) != 3) or not (all(part.isdigit() for part in parts)):
+        return True
+    return tuple(int(part) for part in parts) >= UI_PUSHES_METRICS_FROM
 
 
 def _otel_reporting_services(*, database: str) -> set[str]:
@@ -890,13 +1135,8 @@ def _otel_reporting_services(*, database: str) -> set[str]:
     return {line.strip() for line in raw.splitlines() if line.strip()}
 
 
-def _unapplied_instances(*, services: list[str]) -> set[str]:
-    """The per-source services among these that this compose project holds no container for, running or stopped."""
-    # An index a profile switch left behind names instances this profile does not run.
-    declared = set(instances.services(instances=instances.declared())) & set(services)
-    if not (declared):
-        return set()
-    # Without the container list none can be shown missing, so every instance stays expected.
+def _compose_services() -> set[str] | None:
+    """The services this compose project holds a container for, running or stopped, or None when compose cannot say."""
     try:
         result = subprocess.run(
             args=["docker", "compose", "ps", "--all", "--format", "{{.Service}}"],
@@ -908,10 +1148,38 @@ def _unapplied_instances(*, services: list[str]) -> set[str]:
             timeout=API_EXEC_MARGIN_SECONDS,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return set()
+        return None
     if result.returncode != 0:
+        return None
+    return set(result.stdout.split())
+
+
+def _resolved_services() -> list[str]:
+    """The profile's services, narrowed to those this project started when `make` was given SERVICES.
+
+    `make ci SERVICES=...` starts the named services and their dependencies, so a
+    claim over the rest of the profile would wait on a container nobody started.
+    """
+    services = _profile_services()
+    if not (os.environ.get(POST_SERVICES_ENV, "").strip()):
+        return services
+    started = _compose_services()
+    if started is None:
+        return services
+    return [service for service in services if service in started]
+
+
+def _unapplied_instances(*, services: list[str]) -> set[str]:
+    """The per-source services among these that this compose project holds no container for, running or stopped."""
+    # An index a profile switch left behind names instances this profile does not run.
+    declared = set(instances.services(instances=instances.declared())) & set(services)
+    if not (declared):
         return set()
-    return declared - set(result.stdout.split())
+    # Without the container list none can be shown missing, so every instance stays expected.
+    started = _compose_services()
+    if started is None:
+        return set()
+    return declared - started
 
 
 def _verify_service_metrics(*, database: str) -> int:
@@ -929,7 +1197,11 @@ def _verify_service_metrics(*, database: str) -> int:
             f'expected here; `make apply SERVICES="{names}"` creates them, with DEV=1 '
             "on a `make dev` stack"
         )
-    expected = _otel_expected_services(services=services, unapplied=unapplied)
+    expected = _otel_expected_services(
+        services=services,
+        unapplied=unapplied,
+        ui_version=os.environ.get(UI_VERSION_KEY, ""),
+    )
     if not (expected):
         _print(
             msg="      note: this profile runs no service that pushes its own metrics"
@@ -1178,18 +1450,27 @@ def _verify_loader_subscription() -> Claim:
             "subscription, so events reach the broker and stop there, or it never "
             "committed what it read. Read its resolved set with `docker compose logs "
             "dfe-loader` (grep 'Resolved Kafka topics') and see the `main_load` entry "
-            "in docs/troubleshooting.md"
+            "in docs/known-issues.md"
         )
         return Claim(asserted=True, failed=1)
     _print(msg=f"PASS  {LOADER_SERVICE} is fetching {', '.join(sorted(topics))}")
     return HELD
 
 
-def _create_routed_source(*, base: str, name: str, token: str) -> str:
-    """Create and deploy a source with a rule of its own. Returns '' or the fault.
+def _routing_source_name() -> str:
+    """Return a routing source name no other run or operator holds."""
+    return f"{ROUTING_SOURCE_PREFIX}{os.urandom(4).hex()}"
+
+
+def _create_routed_source(*, base: str, name: str, token: str) -> tuple[bool, str]:
+    """Create and deploy a source with a rule of its own.
 
     The deploy is what makes the source live: it creates the landing table, ensures
     the topic and pushes the compiled routing into the apps' overlays.
+
+    Returns:
+        Whether the engine stored the source, which makes it this run's to remove,
+        and '' or the fault.
     """
     status, body = _api_post_json(
         f"{base}/sources",
@@ -1197,29 +1478,36 @@ def _create_routed_source(*, base: str, name: str, token: str) -> str:
             "source": name,
             "display_name": "POST routing self test",
             "match": {"field": "_source", "operator": "equals", "value": name},
-            "header": {"type": "common-header/timeseries", "version": "1.0.1"},
+            "header": {"type": "common-header/timeseries", "version": "1.0.4"},
             "schema": {"meta_schema": "meta/syslog", "meta_schema_version": "1.0.0"},
         },
         token=token,
     )
+    # 202 is stored with the apps not yet following, which still makes it ours.
+    created = status in (201, 202)
     if status != 201:
-        return f"POST /sources returned HTTP {status}: {body}"
+        return created, f"POST /sources returned HTTP {status}: {body}"
     status, body = _api_post_json(f"{base}/sources/{name}/deploy", {}, token=token)
     if status != 200 or not (isinstance(body, dict) and body.get("applied")):
-        return f"POST /sources/{name}/deploy returned HTTP {status}: {body}"
+        return created, f"POST /sources/{name}/deploy returned HTTP {status}: {body}"
     if body.get("apps_sync_error"):
-        return f"the apps could not follow the source: {body['apps_sync_error']}"
+        return (
+            created,
+            f"the apps could not follow the source: {body['apps_sync_error']}",
+        )
     for hint in body.get("restart_required") or []:
         _print(msg=f"      {hint}")
-    return ""
+    return created, ""
 
 
-def _verify_routing_applied(*, database: str) -> Claim:
+def _verify_routing_applied(*, catch_all: str, database: str) -> Claim:
     """Prove a source created through the API reaches the RUNNING receiver.
 
     The artefact is a row in the new source's own table, not a file on a volume:
     a rendered config the receiver never re-read would satisfy any check that
     looked at the write instead of the landing.
+
+    `catch_all` is the table the loader writes a record to when its source's own table does not exist.
     """
     if not (_profile_mk_value(key=APP_CONFIG_DIR_KEY)):
         _print(
@@ -1247,21 +1535,33 @@ def _verify_routing_applied(*, database: str) -> Claim:
         )
         return Claim(asserted=True, failed=1)
 
-    name = ROUTING_SOURCE
-    _remove_routed_source(base=base, database=database, name=name, token=token)
+    _sweep_stale_routing(base=base, database=database, token=token)
+    name = _routing_source_name()
     _print(msg=f"Creating source {name!r} and posting one event that matches its rule")
-    fault = _create_routed_source(base=base, name=name, token=token)
+    created, fault = _create_routed_source(base=base, name=name, token=token)
     if fault:
         _print(msg=f"FAIL  {fault}")
-        _remove_routed_source(base=base, database=database, name=name, token=token)
+        if created:
+            _remove_routed_source(base=base, database=database, name=name, token=token)
         return Claim(asserted=True, failed=1)
 
+    marker = _run_id()
     try:
         return Claim(
-            asserted=True, failed=_await_routed_row(database=database, name=name)
+            asserted=True,
+            failed=_await_routed_row(
+                base=base,
+                catch_all=catch_all,
+                database=database,
+                marker=marker,
+                name=name,
+                token=token,
+            ),
         )
     finally:
         _remove_routed_source(base=base, database=database, name=name, token=token)
+        if ch_marker_count(database=database, marker=marker, table=catch_all):
+            _cleanup(database=database, marker=marker, table=catch_all)
 
 
 def _remove_routed_source(*, base: str, database: str, name: str, token: str) -> None:
@@ -1281,8 +1581,41 @@ def _remove_routed_source(*, base: str, database: str, name: str, token: str) ->
     if not (removed):
         _print(msg=f"      note: {database}.{name} is kept while its source remains")
         return
-    # Only a name this claim makes, so the drop can never reach another table.
-    if name != ROUTING_SOURCE:
+    _wait_for_last_insert(database=database, name=name)
+    _drop_routing_table(database=database, name=name)
+
+
+def _wait_for_last_insert(*, database: str, name: str) -> None:
+    """Wait until the loader has written nothing to the table for a quiet window.
+
+    The loader drops a deleted source's route on its next reload, so a batch it
+    already holds can still land after the delete returns.
+    """
+    table = f"{escape_literal(database)}.{escape_literal(name)}"
+    # The loader inserts asynchronously, so the write that can fail is the later flush.
+    sql = (
+        "SELECT count() FROM system.query_log "
+        "WHERE query_kind IN ('Insert', 'AsyncInsertFlush') "
+        f"AND event_time > now() - INTERVAL {ROUTING_QUIET_SECONDS} SECOND "
+        f"AND has(tables, '{table}')"
+    )
+    deadline = time.monotonic() + ROUTING_QUIET_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
+        # query_log is written on a timer, so the newest inserts show only after a flush.
+        ch_query("SYSTEM FLUSH LOGS")
+        # A failed probe answers '', and the drop goes ahead as it did before.
+        if ch_query(sql).strip() in ("", "0"):
+            return
+        time.sleep(2)
+    _print(
+        msg=f"      note: {database}.{name} still took inserts after its source went"
+    )
+
+
+def _drop_routing_table(*, database: str, name: str) -> None:
+    """Drop one routing table, saying so when it does not go."""
+    # Only a name of the shape this claim makes, so the drop can never reach another table.
+    if not (ROUTING_SOURCE_PATTERN.fullmatch(name)):
         return
     dropped, answer = ch_execute(
         f"DROP TABLE IF EXISTS {database}.{name} SYNC",
@@ -1291,6 +1624,72 @@ def _remove_routed_source(*, base: str, database: str, name: str, token: str) ->
     if not (dropped):
         refusal = answer.splitlines()[0] if answer else "no answer"
         _print(msg=f"      note: {database}.{name} was not dropped: {refusal}")
+
+
+def _stale(*, at: float | None, now: float) -> bool:
+    """Whether a routing resource written at `at` was left by a run that died."""
+    return at is not None and now - at >= ROUTING_STALE_AFTER_SECONDS
+
+
+def _routing_sources(*, base: str, token: str) -> dict[str, float | None] | None:
+    """Every routing source the engine holds, with when it was last written, or None when it cannot say."""
+    sources = {}
+    page = ""
+    while True:
+        try:
+            status, body = _api_get_json(
+                token=token,
+                url=f"{base}/sources?search={ROUTING_SOURCE_PREFIX}&page_size=1000{page}",
+            )
+        except ApiUnreachable:
+            return None
+        if (status != 200) or not (isinstance(body, dict)):
+            return None
+        for item in (body.get("items")) or ([]):
+            name = str((item.get("name")) or (""))
+            if not (ROUTING_SOURCE_PATTERN.fullmatch(string=name)):
+                continue
+            try:
+                sources[name] = datetime.datetime.fromisoformat(
+                    str((item.get("updated_at")) or (""))
+                ).timestamp()
+            except ValueError:
+                sources[name] = None
+        next_token = body.get("next_page_token")
+        if not (next_token):
+            return sources
+        page = f"&page_token={quote(safe='', string=str(next_token))}"
+
+
+def _sweep_stale_routing(*, base: str, database: str, token: str) -> None:
+    """Remove the routing sources and tables runs that died before their cleanup left.
+
+    A source or table is swept only when its name has the claim's own shape and it
+    is older than ROUTING_STALE_AFTER_SECONDS, so another run's live source stays.
+    """
+    sources = _routing_sources(base=base, token=token)
+    if sources is None:
+        _print(
+            msg="      note: the engine did not list its sources, so none were swept"
+        )
+        return
+    now = time.time()
+    for name, at in sorted(sources.items()):
+        if _stale(at=at, now=now):
+            _print(msg=f"      removing source {name!r}, left by an earlier run")
+            _remove_routed_source(base=base, database=database, name=name, token=token)
+    rows = ch_query(
+        "SELECT name, toUnixTimestamp(metadata_modification_time) FROM system.tables "
+        f"WHERE database = '{escape_literal(database)}' "
+        f"AND match(name, '^{ROUTING_SOURCE_PATTERN.pattern}$')"
+    )
+    for row in rows.splitlines():
+        name, _, at = row.partition("\t")
+        if name in sources or not (at.strip().isdigit()):
+            continue
+        if _stale(at=float(at), now=now):
+            _print(msg=f"      dropping {database}.{name}, left by an earlier run")
+            _drop_routing_table(database=database, name=name)
 
 
 def _routing_timeout_seconds(*, bus: bool) -> float:
@@ -1311,29 +1710,40 @@ def _routing_timeout_seconds(*, bus: bool) -> float:
     return window
 
 
-def _await_routed_row(*, database: str, name: str) -> int:
+def _await_routed_row(
+    *, base: str, catch_all: str, database: str, marker: str, name: str, token: str
+) -> int:
     """Post to the receiver until a record lands in the new source's own table."""
-    try:
-        service, ingest_url = _ingest_target(table=name)
-    except (NoIngestComponent, IngestNotReady) as reason:
-        _print(msg=f"FAIL  {reason}")
-        return 1
-    marker = _run_id()
-    bus = _tier_has_bus()
-    timeout = _routing_timeout_seconds(bus=bus)
 
     def _landed():
+        nonlocal accepted
         # Re-posted every attempt: before the receiver has re-read its config the
         # record takes the catch-all, so the early posts are the wait rather than
         # a failure.
         try:
-            http_post(ingest_url, marked_event(marker=marker, source=name))
+            status = http_post(
+                body=marked_event(marker=marker, source=name),
+                token=bearer,
+                url=ingest_url,
+            )
         except Exception:  # noqa: BLE001 - a refused post is another attempt
             return 0
-        return ch_marker_count(database, name, marker) or 0
+        if 200 <= status < 300:
+            accepted += 1
+        return ch_marker_count(database=database, marker=marker, table=name) or 0
 
     def _report(attempt, result):
         _print(msg=f"  attempt {attempt}: rows in {database}.{name} = {result}")
+
+    try:
+        service, ingest_url = _ingest_target(table=name)
+        bearer = ingest_token(base=base, ingest_url=ingest_url, token=token)
+    except (NoIngestComponent, IngestNotReady, IngestCredentialError) as reason:
+        _print(msg=f"FAIL  {reason}")
+        return 1
+    accepted = 0
+    bus = _tier_has_bus()
+    timeout = _routing_timeout_seconds(bus=bus)
 
     landed = poll_until(
         _landed,
@@ -1358,20 +1768,58 @@ def _await_routed_row(*, database: str, name: str) -> int:
     _print(
         msg=f"PASS  the receiver routed {name!r} into {database}.{name} ({landed} row(s))"
     )
+    _await_routing_posts(
+        accepted=accepted,
+        catch_all=catch_all,
+        database=database,
+        marker=marker,
+        name=name,
+    )
     return 0
 
 
+def _await_routing_posts(
+    *, accepted: int, catch_all: str, database: str, marker: str, name: str
+) -> None:
+    """Wait until every post the receiver accepted has landed, so none is in flight when the source goes.
+
+    A batch the loader still holds when the source's table is dropped is written to the catch-all table instead.
+    """
+
+    def _all_in(count: int) -> bool:
+        return count >= accepted
+
+    def _landed() -> int:
+        own = ch_marker_count(database=database, marker=marker, table=name) or 0
+        strays = ch_marker_count(database=database, marker=marker, table=catch_all) or 0
+        return own + strays
+
+    landed = poll_until(
+        done=_all_in,
+        interval=ROUTING_INTERVAL_SECONDS,
+        predicate=_landed,
+        timeout=LAND_TIMEOUT_SECONDS,
+    )
+    if landed < accepted:
+        _print(
+            msg=f"      note: {landed} of the {accepted} accepted post(s) reached "
+            f"{database}.{name} or {database}.{catch_all} within "
+            f"{LAND_TIMEOUT_SECONDS:.0f}s, so a late one can still land in "
+            f"{database}.{catch_all}"
+        )
+
+
 def _hyperdx_base() -> str:
-    """The HyperDX API base URL, on the compose network through its own proxy."""
+    """The dfe-hyperdx API base URL, on the compose network through its own proxy."""
     return HYPERDX_NETWORK_BASE
 
 
 def _verify_hyperdx() -> Claim:
-    """Prove HyperDX holds its seeded sources and the release's provisioned dashboards.
+    """Prove dfe-hyperdx holds its seeded sources and the release's provisioned dashboards.
 
     Both are SERVER-side state, which is the whole point: they are what an operator
-    finds on a fresh browser, and what a browser-local HyperDX could never have.
-    Read with a console token, because HyperDX verifies the engine's JWT -- so a
+    finds on a fresh browser, and what a browser-local dfe-hyperdx could never have.
+    Read with a console token, because dfe-hyperdx verifies the engine's JWT -- so a
     pass also proves that trust works end to end.
     """
     if HYPERDX_SERVICE not in set(_resolved_services()):
@@ -1383,18 +1831,18 @@ def _verify_hyperdx() -> Claim:
     engine_base = _engine_base()
     token, status, _, fault = login(base=engine_base)
     if fault and _skip_retired(
-        base=engine_base, status=status, what="HyperDX's seeded state"
+        base=engine_base, status=status, what="dfe-hyperdx's seeded state"
     ):
         return SKIPPED
     if fault:
         _print(
-            msg=f"FAIL  {fault} -- HyperDX verifies that token, so this run cannot "
+            msg=f"FAIL  {fault} -- dfe-hyperdx verifies that token, so this run cannot "
             "read it"
         )
         return Claim(asserted=True, failed=1)
 
     base = _hyperdx_base()
-    # HyperDX creates the team, its sources and its connections on the first
+    # dfe-hyperdx creates the team, its sources and its connections on the first
     # identity-carrying request it serves, and provisions dashboards onto it from a
     # one-minute cron, so the poll below is also what starts the seeding.
     _print(msg=f"Waiting for seeded sources and provisioned dashboards at {base}")
@@ -1439,7 +1887,7 @@ def _verify_hyperdx() -> Claim:
 
     if state is None or isinstance(state[0], int):
         _print(
-            msg=f"FAIL  the HyperDX API at {base} did not accept the console token "
+            msg=f"FAIL  the dfe-hyperdx API at {base} did not accept the console token "
             f"within {HYPERDX_TIMEOUT_SECONDS:.0f}s -- it verifies that token against "
             "the engine's JWKS"
         )
@@ -1450,22 +1898,22 @@ def _verify_hyperdx() -> Claim:
     failed = 0
     if missing:
         _print(
-            msg=f"FAIL  HyperDX is missing seeded source(s) {', '.join(missing)} -- "
+            msg=f"FAIL  dfe-hyperdx is missing seeded source(s) {', '.join(missing)} -- "
             "the shipped dashboards resolve their tiles by these names"
         )
         failed = 1
     else:
         _print(
-            msg=f"PASS  HyperDX holds all {len(HYPERDX_SEEDED_SOURCES)} seeded sources"
+            msg=f"PASS  dfe-hyperdx holds all {len(HYPERDX_SEEDED_SOURCES)} seeded sources"
         )
     if provisioned < 1:
         _print(
-            msg=f"FAIL  HyperDX has no provisioned dashboard within "
+            msg=f"FAIL  dfe-hyperdx has no provisioned dashboard within "
             f"{HYPERDX_TIMEOUT_SECONDS:.0f}s -- the engine's dashboards did not reach it"
         )
         failed = 1
     else:
-        _print(msg=f"PASS  HyperDX carries {provisioned} provisioned dashboard(s)")
+        _print(msg=f"PASS  dfe-hyperdx carries {provisioned} provisioned dashboard(s)")
     return Claim(asserted=True, failed=failed)
 
 
@@ -1490,7 +1938,7 @@ class Login(typing.NamedTuple):
 
 def _console_credential() -> tuple[str, str]:
     """Return (username, password) for POST's login, which is the bootstrap admin's."""
-    username = os.environ.get("DFE_AUTH_LOCAL_ADMIN_NAME", "admin").strip() or "admin"
+    username = os.environ.get(ADMIN_NAME_KEY, "admin").strip() or "admin"
     return username, os.environ.get(ADMIN_PASSWORD_KEY, "").strip()
 
 
@@ -1509,11 +1957,14 @@ def _request_token(*, base: str, username: str, password: str) -> tuple[str, int
     return token, status, body.get("password_change_required") is True
 
 
-def _dotenv_with(*, text: str, key: str, value: str) -> str:
+def _dotenv_with(
+    *, banner: str = _FORCED_CHANGE_BANNER, key: str, text: str, value: str
+) -> str:
     """Return dotenv text with every live assignment of key set to value.
 
     Every live line is rewritten so no reader can pick up a stale duplicate, a
-    commented line is left alone, and a key with no live line is appended.
+    commented line is left alone and a key with no live line is appended under
+    `banner`.
     """
     lines = []
     found = False
@@ -1525,9 +1976,7 @@ def _dotenv_with(*, text: str, key: str, value: str) -> str:
         lines.append(line)
     if not (found):
         lines.append("")
-        lines.append(
-            "## Written at login by `make post` or a seed target, when the engine required a password change."
-        )
+        lines.append(banner)
         lines.append(f"{key}={value}")
     return "\n".join(lines) + "\n"
 
@@ -1559,7 +2008,7 @@ def _refresh_access_summary() -> None:
     if not (ACCESS_SUMMARY_FILE.is_file()):
         return
     try:
-        write_summary(values=_dotenv_values(), path=ACCESS_SUMMARY_FILE)
+        write_summary(values=access_values(), path=ACCESS_SUMMARY_FILE)
     except OSError as error:
         _print(
             msg=f"      note: {ACCESS_SUMMARY_FILE.name} still names the replaced "
@@ -1573,34 +2022,54 @@ def _without_passwords(text: str, new: str, current: str) -> str:
     return masked.replace(current, "<current password>") if current else masked
 
 
+def _logs_in(*, base: str, username: str, password: str) -> bool:
+    """Whether `password` still logs `username` in, False when the engine does not answer."""
+    try:
+        token, status, _ = _request_token(
+            base=base, username=username, password=password
+        )
+    except ApiUnreachable:
+        return False
+    return status == 200 and bool(token)
+
+
 def _replace_issued_password(
     *, base: str, key: str, token: str, username: str, current: str
 ) -> Login:
-    """Replace an issued password with a fresh one, leaving .env on the one the engine holds.
+    """Replace an issued password with a fresh one, leaving env/engine.env on the one the engine holds.
 
-    The new password reaches .env BEFORE the engine is asked to take it, so a
-    change the engine applied is never one nothing recorded. When the engine did
-    not take it, .env is put back as it was.
+    The new password reaches env/engine.env BEFORE the engine is asked to take it, so a change the engine applied is never one nothing recorded. When the engine did not take it, env/engine.env is put back as it was. With RECORD_ROTATION off, env/engine.env is never touched and the new password lives in this process's environment.
     """
-    replacement = _generate_secret(GENERATED_SECRETS[ADMIN_PASSWORD_KEY])
-    dotenv = DOTENV_FILE.resolve()
-    try:
-        original = dotenv.read_text(encoding="utf-8")
-        _replace_file(
-            path=dotenv, text=_dotenv_with(text=original, key=key, value=replacement)
+    replacement = _mint(key=ADMIN_PASSWORD_KEY)
+    shown = _rel_path(path=_env_file(component=ENGINE_COMPONENT))
+    recorded = _env_file(component=ENGINE_COMPONENT).resolve()
+    original = ""
+    kept = f"{shown} keeps the new one as {key}"
+    if RECORD_ROTATION:
+        try:
+            original = recorded.read_text(encoding="utf-8")
+            _replace_file(
+                path=recorded,
+                text=_dotenv_with(text=original, key=key, value=replacement),
+            )
+        except OSError as error:
+            return Login(
+                "",
+                200,
+                username,
+                f"{username!r} must replace the password it was issued, and {key} cannot "
+                f"be recorded in {shown} ({error.strerror}), so nothing was changed",
+            )
+        _print(
+            msg=f"      {username!r} is on an issued password -- replacing it, with the new "
+            f"one recorded as {key} in {shown}"
         )
-    except OSError as error:
-        return Login(
-            "",
-            200,
-            username,
-            f"{username!r} must replace the password it was issued, and {key} cannot "
-            f"be recorded in {DOTENV_FILE.name} ({error.strerror}) -- nothing was changed",
+    else:
+        kept = "this run keeps the new one in its own environment"
+        _print(
+            msg=f"      {username!r} is on an issued password -- replacing it for this "
+            f"run only, leaving {shown} as it is"
         )
-    _print(
-        msg=f"      {username!r} is on an issued password -- replacing it, with the new "
-        f"one recorded as {key} in {DOTENV_FILE.name}"
-    )
 
     try:
         status, body = _api_post_json(
@@ -1629,15 +2098,31 @@ def _replace_issued_password(
     except ApiUnreachable as error:
         new_token, new_status, still_required, login_fault = "", 0, False, str(error)
 
+    if (
+        login_fault
+        and change_fault
+        and not (_logs_in(base=base, username=username, password=current))
+    ):
+        # Neither password is known to work, so the engine may hold the new one.
+        os.environ[key] = replacement
+        fault = (
+            f"{username!r} must replace the password it was issued, and neither the "
+            f"change nor a login settled which one the engine holds: {change_fault} -- "
+            f"{kept}"
+        )
+        if ACCESS_SUMMARY_FILE.is_file():
+            fault += f", and {ACCESS_SUMMARY_FILE.name} still holds the old one"
+        return Login("", 200, username, _without_passwords(fault, replacement, current))
     if login_fault and change_fault:
         restored = ""
-        try:
-            _replace_file(path=dotenv, text=original)
-        except OSError as error:
-            restored = (
-                f" -- and {DOTENV_FILE.name} could not be put back ({error.strerror}), "
-                f"so its {key} names a password the engine does not hold"
-            )
+        if RECORD_ROTATION:
+            try:
+                _replace_file(path=recorded, text=original)
+            except OSError as error:
+                restored = (
+                    f". {shown} could not be put back either ({error.strerror}), "
+                    f"so its {key} names a password the engine does not hold"
+                )
         fault = (
             f"{username!r} must replace the password it was issued and the engine did "
             f"not take the new one: {change_fault}{restored}"
@@ -1645,7 +2130,8 @@ def _replace_issued_password(
         return Login("", 200, username, _without_passwords(fault, replacement, current))
 
     os.environ[key] = replacement
-    _refresh_access_summary()
+    if RECORD_ROTATION:
+        _refresh_access_summary()
     if login_fault:
         fault = f"{username!r} replaced the password it was issued, but {login_fault}"
         return Login("", 200, username, _without_passwords(fault, replacement, current))
@@ -1656,10 +2142,12 @@ def _replace_issued_password(
             username,
             f"{username!r} took a new password and the engine still requires a change",
         )
-    _print(
-        msg=f"      {username!r} replaced the password it was issued -- {key} in "
-        f"{DOTENV_FILE.name} holds the new one"
+    held = (
+        f"{key} in {shown} holds the new one"
+        if RECORD_ROTATION
+        else f"this run's environment holds the new one and {shown} is unchanged"
     )
+    _print(msg=f"      {username!r} replaced the password it was issued -- {held}")
     return Login(new_token, new_status, username, "")
 
 
@@ -1744,7 +2232,9 @@ def _verify_ui_query(*, database: str, marker: str, table: str) -> Claim:
     if fault and _skip_retired(base=base, status=status, what="the query path"):
         return SKIPPED
     if status == 0:
-        _print(msg="FAIL  DFE_AUTH_LOCAL_ADMIN_PASSWORD is unset -- run `make init`")
+        _print(
+            msg="FAIL  DFE_ENGINE_AUTH_LOCAL_ADMIN_PASSWORD is unset, so run `make init`"
+        )
         return Claim(asserted=True, failed=1)
 
     _print(msg=f"Querying {database}.{table} through the engine API as {username!r}")
@@ -1753,7 +2243,7 @@ def _verify_ui_query(*, database: str, marker: str, table: str) -> Claim:
         _print(
             msg=f"FAIL  {fault} -- the console "
             "cannot authenticate, so nobody can read this data through dfe-ui. "
-            f"Set {ADMIN_PASSWORD_KEY} in .env to {username!r}'s current password"
+            f"Set {ADMIN_PASSWORD_KEY} in {_rel_path(path=_env_file(component=ENGINE_COMPONENT))} to {username!r}'s current password"
         )
         return Claim(asserted=True, failed=1)
 
@@ -1857,10 +2347,34 @@ def _create_hunt(
     return "" if status == 201 else f"POST /hunts returned HTTP {status}: {body}"
 
 
-def _remove(url: str, *, kind: str, name: str, token: str, timeout: int = 10) -> bool:
-    """Delete one thing this run created, say so when it does not go, and return whether it went."""
+def _remove(
+    url: str,
+    *,
+    base: str = "",
+    grant_kind: str = "",
+    kind: str,
+    name: str,
+    token: str,
+    timeout: int = 10,
+) -> bool:
+    """Delete one thing this run created, say so when it does not go, and return whether it went.
+
+    A `grant_kind` (with `base`) is the re-auth grant an engine may want before it deletes that kind of thing.
+    """
     try:
-        status = _api_delete(url, token=token, timeout=timeout)
+        if grant_kind:
+            status, _ = with_grant(
+                base=base,
+                kind=grant_kind,
+                password=_console_credential()[1],
+                send=lambda headers: _api_delete_json(
+                    url, headers=headers, timeout=timeout, token=token
+                ),
+                target=name,
+                token=token,
+            )
+        else:
+            status = _api_delete(url, token=token, timeout=timeout)
     except (ApiUnreachable, OSError, subprocess.TimeoutExpired) as error:
         _print(msg=f"      note: {kind} {name!r} was not removed: {error}")
         return False
@@ -1962,7 +2476,7 @@ def _verify_hunt(*, database: str, ingest_url: str, marker: str, table: str) -> 
     if status == 0:
         _print(
             msg="FAIL  no password for the console is available -- set "
-            "DFE_AUTH_LOCAL_ADMIN_PASSWORD (run `make init`), so this run can create "
+            "DFE_ENGINE_AUTH_LOCAL_ADMIN_PASSWORD (run `make init`), so this run can create "
             "the hunt it needs"
         )
         return Claim(asserted=True, failed=1)
@@ -1994,6 +2508,8 @@ def _verify_hunt(*, database: str, ingest_url: str, marker: str, table: str) -> 
         if org.made:
             _remove(
                 f"{base}/orgs/{quote(org.name, safe='')}",
+                base=base,
+                grant_kind="org",
                 kind="organisation",
                 name=org.name,
                 token=token,
@@ -2064,6 +2580,22 @@ def _create_and_judge_hunt(
         )
     finally:
         _remove(f"{base}/rules/{rule_name}", kind="rule", name=rule_name, token=token)
+        _remove_hunt_rows(database=database, hunt=hunt_name, table=table)
+
+
+def _remove_hunt_rows(*, database: str, hunt: str, table: str) -> None:
+    """Delete the hunt's events and the detections its runs wrote."""
+    _cleanup(database=database, marker=hunt, table=table)
+    target = f"{database}.{HUNT_TARGET_TABLE}"
+    if not (ch_int(sql=_detection.detection_count_sql(hunt=hunt, target=target))):
+        return
+    _delete_rows(
+        database=database,
+        marker=hunt,
+        table=HUNT_TARGET_TABLE,
+        what=f"detection(s) of hunt {hunt!r}",
+        where=_detection.hunt_predicate(hunt=hunt),
+    )
 
 
 def _await_hunt(
@@ -2114,7 +2646,12 @@ def _await_hunt(
     )
 
     landed = _send_hunt_events(
-        database=database, hunt=hunt, ingest_url=ingest_url, table=table, tenant=tenant
+        bearer=ingest_token(base=base, ingest_url=ingest_url, token=token),
+        database=database,
+        hunt=hunt,
+        ingest_url=ingest_url,
+        table=table,
+        tenant=tenant,
     )
     if landed is None:
         return 1
@@ -2144,7 +2681,7 @@ def _await_hunt(
 
 
 def _send_hunt_events(
-    *, database: str, hunt: str, ingest_url: str, table: str, tenant: str
+    *, bearer: str, database: str, hunt: str, ingest_url: str, table: str, tenant: str
 ) -> dict[str, list[str]] | None:
     """Send the hunt's labelled events and return their landed rows by label, or None."""
     bodies = _detection.labelled_events(
@@ -2153,7 +2690,7 @@ def _send_hunt_events(
     refused = []
     for label, body in bodies:
         try:
-            status = http_post(ingest_url, body)
+            status = http_post(body=body, token=bearer, url=ingest_url)
         except OSError:
             status = 0
         if status < 200 or status >= 300:
@@ -2272,10 +2809,6 @@ def _verify_hunt_detections(
         f"none of the {len(other)} near miss(es), under rule {rule!r} at severity "
         f"{_detection.SEVERITY}"
     )
-    _print(
-        msg=f"      note: the hunt's events and its detections remain, tagged {hunt} -- "
-        "the hunt and its rule are removed"
-    )
     return 0
 
 
@@ -2324,14 +2857,185 @@ def api_container() -> str:
     return ids[0]
 
 
+class IngestCredentialError(Exception):
+    """The ingest credential the scripts send through could not be minted, recorded or seen to take effect."""
+
+
+def _await_ingest_token(*, ingest_url: str, minted: str) -> None:
+    """Wait until the receiver refuses a token it does not hold and takes `minted`, so a send lands in the credential's org. A receiver taking any token is restarted once, since the first credential on its HTTP listener applies only from its next start."""
+    deadline = time.monotonic() + INGEST_TOKEN_WAIT_SECONDS
+    restarted = False
+    while True:
+        answers = _ingest_answers(ingest_url=ingest_url, minted=minted)
+        if answers == (True, True):
+            return
+        if answers is not None and not (answers[0]) and not (restarted):
+            _restart_receiver()
+            restarted = True
+        if time.monotonic() >= deadline:
+            raise IngestCredentialError(
+                f"the receiver at {ingest_url!r} did not take ingest credential "
+                f"{INGEST_CREDENTIAL!r} within {INGEST_TOKEN_WAIT_SECONDS:.0f}s"
+            )
+        time.sleep(3)
+
+
+def _ensure_ingest_org(*, base: str, token: str) -> None:
+    """Create the org the ingest credential is bound to when the engine lacks it."""
+    url = f"{base}/orgs/{quote(INGEST_ORG, safe='')}"
+    status, answer = _api_get_json(timeout=10, token=token, url=url)
+    if status == 200:
+        return
+    if status != 404:
+        raise IngestCredentialError(f"GET {url!r} returned HTTP {status}: {answer}")
+    status, answer = _api_post_json(
+        payload=_detection.org_request(name=INGEST_ORG), token=token, url=f"{base}/orgs"
+    )
+    if status != 201:
+        raise IngestCredentialError(f"POST /orgs returned HTTP {status}: {answer}")
+
+
+def _ingest_answers(*, ingest_url: str, minted: str) -> tuple[bool, bool] | None:
+    """Whether the receiver refuses a token it does not hold and takes `minted`, None while it does not answer."""
+    try:
+        refused = (
+            http_post(body=b"", timeout=10, token="not-a-token", url=ingest_url) == 401
+        )
+        taken = http_post(body=b"", timeout=10, token=minted, url=ingest_url) != 401
+    except OSError:
+        return None
+    return refused, taken
+
+
+def _ingest_bearer(*, base: str, ingest_url: str) -> str:
+    """The token to send marked events with: one minted or recorded through an engine session, else the recorded one, else none."""
+    session = login(base=base)
+    if session.token:
+        return ingest_token(base=base, ingest_url=ingest_url, token=session.token)
+    bearer = _recorded_ingest_token()
+    held = "the recorded ingest token" if bearer else "no ingest token"
+    _print(msg=f"      no engine session, sending with {held}: {session.fault}")
+    return bearer
+
+
+def _record_ingest_token(*, minted: str) -> None:
+    """Record the minted token in `INGEST_TOKEN_FILE`, owner-only, through a renamed sibling."""
+    path = INGEST_TOKEN_FILE
+    path.parent.mkdir(exist_ok=True, parents=True)
+    handle, temp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(f"{minted}\n")
+        os.chmod(temp, 0o600)
+        os.replace(temp, path)
+    except BaseException:
+        Path(temp).unlink(missing_ok=True)
+        raise
+
+
+def _recorded_ingest_token() -> str:
+    """The ingest token `INGEST_TOKEN_FILE` records, empty while it holds none."""
+    try:
+        return INGEST_TOKEN_FILE.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return ""
+
+
+def _restart_receiver() -> None:
+    """Restart dfe-receiver, which reads whether its HTTP listener authenticates only as it starts."""
+    name = _container_name(service="dfe-receiver")
+    _print(
+        msg=f"      restarting {name!r} so its HTTP listener takes ingest credentials"
+    )
+    subprocess.run(
+        ["docker", "restart", name],
+        capture_output=True,
+        check=True,
+        encoding="utf-8",
+        errors="replace",
+        text=True,
+        timeout=60,
+    )
+
+
+def _with_credential_grant(
+    *,
+    base: str,
+    send: typing.Callable[[dict[str, str] | None], tuple[int, typing.Any]],
+    token: str,
+) -> tuple[int, typing.Any]:
+    """Send an ingest-credential write, with the re-auth grant an engine that wants one asks for."""
+    return with_grant(
+        base=base,
+        kind="credential",
+        password=_console_credential()[1],
+        send=send,
+        target=INGEST_CREDENTIAL,
+        token=token,
+    )
+
+
+def ingest_token(*, base: str, ingest_url: str, token: str) -> str:
+    """The token the scripts send receiver records with: the one `INGEST_TOKEN_FILE` records while the engine holds the credential, else a newly minted one the receiver has taken."""
+    url = f"{base}/orgs/{quote(INGEST_ORG, safe='')}/ingest-credentials/{INGEST_CREDENTIAL}"
+    recorded = _recorded_ingest_token()
+    status, answer = _api_get_json(timeout=10, token=token, url=url)
+    if status == 200 and recorded:
+        return recorded
+    if status == 200:
+        status, answer = _with_credential_grant(
+            base=base,
+            send=lambda headers: _api_post_json(
+                headers=headers, payload={}, token=token, url=f"{url}/rotate"
+            ),
+            token=token,
+        )
+    elif status == 404:
+        _ensure_ingest_org(base=base, token=token)
+        status, answer = _with_credential_grant(
+            base=base,
+            send=lambda headers: api_put_json(
+                headers={"If-None-Match": "*", **(headers or {})},
+                payload={
+                    "default_org": INGEST_ORG,
+                    "listeners": ["http"],
+                    "orgs": [INGEST_ORG],
+                },
+                token=token,
+                url=url,
+            ),
+            token=token,
+        )
+    minted = answer.get("token") if isinstance(answer, dict) else None
+    if (status not in (200, 201)) or (not (minted)):
+        raise IngestCredentialError(
+            f"ingest credential {INGEST_CREDENTIAL!r} was not minted: HTTP {status}: {answer}"
+        )
+    _record_ingest_token(minted=minted)
+    _await_ingest_token(ingest_url=ingest_url, minted=minted)
+    return minted
+
+
 def api_put_json(
-    *, payload: dict, timeout: int = 30, token: str = "", url: str
+    *,
+    headers: dict[str, str] | None = None,
+    payload: dict,
+    timeout: int = 30,
+    token: str = "",
+    url: str,
 ) -> tuple[int, typing.Any]:
     """PUT JSON and return (status, decoded body), over whichever transport reaches it."""
     if not (_over_network(url=url)):
-        return http_put_json(payload=payload, timeout=timeout, token=token, url=url)
+        return http_put_json(
+            headers=headers, payload=payload, timeout=timeout, token=token, url=url
+        )
     status, body = _exec_request(
-        method="PUT", payload=payload, timeout=timeout, token=token, url=url
+        headers=headers,
+        method="PUT",
+        payload=payload,
+        timeout=timeout,
+        token=token,
+        url=url,
     )
     return status, _decoded(raw=body)
 
@@ -2368,6 +3072,9 @@ def login(base: str) -> Login:
 
 
 def main() -> int:
+    _load_env_file(
+        component=ENGINE_COMPONENT, keys=(ADMIN_NAME_KEY, ADMIN_PASSWORD_KEY)
+    )
     _load_dotenv()
 
     if not (_enabled()):
@@ -2388,6 +3095,28 @@ def main() -> int:
         for name, value in weak:
             _print(msg=f"FAIL  {name} is still the built-in default ({value!r})")
         _print(msg="      run `make init` to generate real values")
+        return 1
+
+    # A licensed broker (beta) is checked for a violation instead
+    licensed = bool(os.environ.get(BROKER_LICENCE_VAR))
+    # A feature on when the trial lapses blocks broker upgrades
+    try:
+        features = [] if licensed else _broker_enterprise_features()
+        info = _broker_licence_info() if licensed else None
+    except BrokerLicenceError as error:
+        _print(msg=f"FAIL  {BROKER_SERVICE!r} licence unreadable: {error}")
+        return 1
+    if info is not None and info.get("license_violation") is not False:
+        _print(msg=f"FAIL  {BROKER_SERVICE!r} reports a licence violation: {info!r}")
+        return 1
+    if features:
+        _print(
+            msg=f"FAIL  {BROKER_SERVICE!r} has Enterprise features in use: {', '.join(features)}"
+        )
+        # A stack without dfe-engine never ran the one-shot
+        _print(
+            msg="      run `docker compose up kafka-redpanda-config`, which turns each off, then this check again"
+        )
         return 1
 
     # Ahead of every claim below, which all read objects this pass makes.
@@ -2412,6 +3141,12 @@ def main() -> int:
         _print(msg=f"FAIL  {reason}")
         return 1
 
+    try:
+        bearer = _ingest_bearer(base=_engine_base(), ingest_url=ingest_url)
+    except (ApiUnreachable, IngestCredentialError) as reason:
+        _print(msg=f"FAIL  {reason}")
+        return 1
+
     marker = _run_id()
     _print(msg=f"Injecting {EVENT_COUNT} marked event(s) via {service} at {ingest_url}")
     _print(msg=f"Marker: {marker}")
@@ -2421,9 +3156,15 @@ def main() -> int:
     for index in range(EVENT_COUNT):
         body = marked_event(marker=marker, source=table, extra={"post_sequence": index})
         try:
-            status = http_post(ingest_url, body)
+            status = http_post(body=body, token=bearer, url=ingest_url)
         except Exception as error:  # noqa: BLE001
             _print(msg=f"FAIL  ingest request raised: {error}")
+            return 1
+        if status == 401:
+            _print(
+                msg=f"FAIL  {ingest_url!r} refused the {INGEST_CREDENTIAL!r} token: "
+                f"{_rel_path(path=INGEST_TOKEN_FILE)} is missing or stale"
+            )
             return 1
         if status < 200 or status >= 300:
             _print(msg=f"FAIL  ingest returned HTTP {status} from {ingest_url}")
@@ -2486,7 +3227,7 @@ def main() -> int:
             "self-monitoring": _verify_self_monitoring(),
             "observability": _verify_hyperdx(),
             "console": _verify_ui_query(database=database, marker=marker, table=table),
-            "routing": _verify_routing_applied(database=database),
+            "routing": _verify_routing_applied(catch_all=table, database=database),
         }
         # After the console claim, which reads these same rows back.
         _cleanup(database, table, marker)

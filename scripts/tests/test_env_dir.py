@@ -34,7 +34,9 @@ def env_dir(dotenv: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     )
     templates = dotenv.parent / "env.example"
     templates.mkdir()
-    (templates / "engine.env").write_text("# DFE_API_PORT=8003\n", encoding="utf-8")
+    (templates / "engine.env").write_text(
+        "# DFE_ENGINE_API_PORT=8003\n", encoding="utf-8"
+    )
     target = dotenv.parent / "env"
     monkeypatch.setattr(init, "DOTENV_TEMPLATE", dotenv.parent / ".env.example")
     for module in (init, env_files):
@@ -62,7 +64,10 @@ def test_a_new_service_env_file_is_closed_to_other_users(env_dir: Path) -> None:
 
     created = env_dir / "engine.env"
     assert _mode(created) == _common.DOTENV_MODE
-    assert created.read_text(encoding="utf-8") == template.read_text(encoding="utf-8")
+    # The template's lines, then the secrets `make init` mints into this file
+    assert created.read_text(encoding="utf-8").startswith(
+        template.read_text(encoding="utf-8")
+    )
 
 
 def test_a_start_target_heals_an_env_dir_an_older_init_made(env_dir: Path) -> None:

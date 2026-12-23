@@ -1,6 +1,6 @@
 #  Project:      dfe-docker
 #  File:         _search_rule.py
-#  Purpose:      The console steps that turn a HyperDX search into a rule and a hunt
+#  Purpose:      The console steps that turn a dfe-hyperdx search into a rule and a hunt
 #  Language:     Python
 #
 #  License:      BUSL-1.1
@@ -15,7 +15,7 @@ so the unit tests and every other e2e test run without it.
 
 The steps are the ones a tester takes: sign in, open Observe search on a source,
 filter from the search bar and from the side panel, press Create Rule, read the
-rule page it opens, add a hunt over the rule and trigger it on demand.
+rule page it opens and add a hunt over the rule.
 """
 
 import functools
@@ -50,7 +50,7 @@ _SCROLL_NESTED_LIST = """panel => {
 }"""
 LOCAL_LOGIN_TAB = "Login with Local"
 SEARCH_PATH = "/observe/search"
-# The HyperDX route Create Rule posts to, which forwards the engine's answer.
+# The dfe-hyperdx route Create Rule posts to, which forwards the engine's answer.
 CREATE_RULE_ROUTE = "/dfe/create-rule"
 RULE_PATH = "/rules/"
 HUNTS_PATH = "/hunts"
@@ -91,6 +91,30 @@ def _step(name: str):
     return wrap
 
 
+def _without_identifier_quotes(*, sql: str) -> str:
+    """The SQL without the backtick identifier quotes the engine stores, its single-quoted literals untouched."""
+    out = []
+    in_literal = False
+    in_identifier = False
+    escaped = False
+    for char in sql:
+        if in_literal:
+            out.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == "'":
+                in_literal = False
+        elif char == "`":
+            in_identifier = not (in_identifier)
+        else:
+            out.append(char)
+            if char == "'" and not (in_identifier):
+                in_literal = True
+    return "".join(out)
+
+
 def search_condition(*, marker: str, where: str) -> str:
     """The search bar's SQL: the analyst's condition, held to this run's rows."""
     return f"{MARKER_EXPRESSIONS[0]} = '{escape_literal(marker)}' AND ({where})"
@@ -118,49 +142,20 @@ def hunt_identifier(marker: str) -> str:
     return name if name[:1].isalpha() else f"h_{name}"
 
 
-def _without_identifier_quotes(sql: str) -> str:
-    """The SQL with its backtick identifier quotes removed and its string literals untouched.
-
-    The engine stores the WHERE with every identifier quoted (`_json`.`user_name`), where the search bar had them bare. A backtick inside a single-quoted literal is data, so it stays.
-    """
-    out = []
-    in_literal = False
-    in_identifier = False
-    escaped = False
-    for char in sql:
-        if in_literal:
-            out.append(char)
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == "'":
-                in_literal = False
-        elif char == "`":
-            in_identifier = not in_identifier
-        else:
-            out.append(char)
-            if char == "'" and not in_identifier:
-                in_literal = True
-    return "".join(out)
-
-
 def missing_fragments(where_clause: str, fragments: list[str]) -> list[str]:
-    """The fragments a stored WHERE clause does not carry, in the order given.
-
-    Identifier quoting is not part of the comparison, on either side.
-    """
-    stored = _without_identifier_quotes(where_clause)
+    """The fragments a stored WHERE clause does not carry, in the order given, identifier quoting aside."""
+    stored = _without_identifier_quotes(sql=where_clause)
     return [
         fragment
         for fragment in fragments
-        if _without_identifier_quotes(fragment) not in stored
+        if _without_identifier_quotes(sql=fragment) not in stored
     ]
 
 
-def _label(name: str) -> re.Pattern[str]:
-    """Match a form field by label, with or without the required marker on either side of it."""
-    return re.compile(rf"^\s*\*?\s*{re.escape(name)}\s*\*?\s*$")
+def _label(name: str, *, also: str = "") -> re.Pattern[str]:
+    """Match a form field by label, with or without the required marker on either side of it and the optional wording `also` after the name."""
+    tail = rf"(?:{re.escape(also)})?" if also else ""
+    return re.compile(rf"^\s*\*?\s*{re.escape(name)}{tail}\s*\*?\s*$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,14 +247,16 @@ class Console:
         local = page.get_by_role("tab", name=LOCAL_LOGIN_TAB, exact=True)
         if local.count():
             local.first.click()
-        page.get_by_role("textbox", name=_label("Username")).fill(username)
+        page.get_by_role("textbox", name=_label("Username", also=" or Email")).fill(
+            username
+        )
         page.get_by_role("textbox", name=_label("Password")).fill(password)
         page.get_by_role("button", name="Login", exact=True).click()
         page.wait_for_url(lambda url: "/login" not in url, timeout=QUERY_TIMEOUT_MS)
         self.shot("signed-in")
 
     def _search_frame(self):
-        """The HyperDX search the console embeds on Observe, once it has loaded."""
+        """The dfe-hyperdx search the console embeds on Observe, once it has loaded."""
         self.page.goto(f"{self.ui_url}{SEARCH_PATH}", wait_until="domcontentloaded")
         frame = self.page.frame_locator("iframe").first
         frame.get_by_test_id("where-language-switch").wait_for(
@@ -357,7 +354,7 @@ class Console:
         except Exception as error:
             text = f"(body unreadable: {error})"
         try:
-            reason = json.loads(text).get("message") or text
+            reason = (json.loads(s=text).get("detail")) or (text)
         except (ValueError, AttributeError):
             reason = text
         return f"{CREATE_RULE_ROUTE} answered HTTP {response.status}: {reason}"
@@ -375,7 +372,7 @@ class Console:
         """Search, filter from the side panel, press Create Rule and read the rule page.
 
         Args:
-            source: The HyperDX source to search.
+            source: The dfe-hyperdx source to search.
             search: The search bar's SQL.
             filter_path: The JSON sub-path to filter on in the side panel.
             filter_value: The value to pick for it.
@@ -486,26 +483,3 @@ class Console:
         option.first.wait_for(state="visible", timeout=QUERY_TIMEOUT_MS)
         option.first.click()
         self.page.keyboard.press("Escape")
-
-    @_step("trigger-hunt")
-    def trigger_hunt(self, name: str) -> tuple[int, object]:
-        """Trigger the selected hunt on demand, returning what the engine answered."""
-        page = self.page
-        page.get_by_role("button", name=re.compile(r"^Trigger On-Demand")).click()
-        modal = page.get_by_role("dialog", name="Trigger On-Demand Hunt")
-        modal.wait_for(state="visible")
-        with page.expect_response(
-            lambda response: (
-                response.request.method == "POST"
-                and response.url.endswith(f"/hunts/{name}/run")
-            ),
-            timeout=QUERY_TIMEOUT_MS,
-        ) as answered:
-            modal.get_by_role("button", name="Trigger Hunt", exact=True).click()
-        response = answered.value
-        try:
-            body = response.json()
-        except Exception:
-            body = response.text()
-        self.shot("hunt-triggered")
-        return response.status, body

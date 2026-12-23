@@ -24,6 +24,8 @@ starts stacks rather than editing their config.
 It also widens env/ to group-writable and setgid where `make init` predates
 that, because the engine writes each app's custom env file there.
 
+A secret that moved into .env is carried there too, because a start target runs no `make init` once every file exists and the engine would otherwise start without it.
+
 Silent when nothing is missing, nothing has drifted and env/ is already shared.
 """
 

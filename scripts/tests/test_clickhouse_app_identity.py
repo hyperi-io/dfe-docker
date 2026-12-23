@@ -45,18 +45,18 @@ APP_USERS = {
     "dfe_hunt_runner": ("DFE_HUNT_RUNNER_CLICKHOUSE_PASSWORD", "dfe-hunt-runner"),
     "dfe_loader": ("DFE_LOADER_CLICKHOUSE_PASSWORD", "dfe-loader"),
     "dfe_otel_writer": ("DFE_OTEL_WRITER_CLICKHOUSE_PASSWORD", "otel-collector"),
-    "dfe_query_reader": ("DFE_QUERY_READER_CLICKHOUSE_PASSWORD", "hyperdx"),
+    "dfe_query_reader": ("DFE_QUERY_READER_CLICKHOUSE_PASSWORD", "dfe-hyperdx"),
 }
 
 # The variable the engine adopts each app's password from.
 ENGINE_READS = {
-    "dfe_hunt_runner": "DFE_CLICKHOUSE_HUNT_RUNNER_PASSWORD",
-    "dfe_loader": "DFE_CLICKHOUSE_LOADER_PASSWORD",
-    "dfe_otel_writer": "DFE_CLICKHOUSE_OTEL_WRITER_PASSWORD",
-    "dfe_query_reader": "DFE_CLICKHOUSE_QUERY_READER_PASSWORD",
+    "dfe_hunt_runner": "DFE_ENGINE_CLICKHOUSE_HUNT_RUNNER_PASSWORD",
+    "dfe_loader": "DFE_ENGINE_CLICKHOUSE_LOADER_PASSWORD",
+    "dfe_otel_writer": "DFE_ENGINE_CLICKHOUSE_OTEL_WRITER_PASSWORD",
+    "dfe_query_reader": "DFE_ENGINE_CLICKHOUSE_QUERY_READER_PASSWORD",
 }
 
-# HyperDX takes dfe_query_reader from the connection dfe-engine hands it, so its own definition names no user
+# dfe-hyperdx takes dfe_query_reader from the connection dfe-engine hands it, so its own definition names no user
 ENGINE_HANDED_USERS = {"dfe_query_reader"}
 
 
@@ -102,7 +102,7 @@ def test_only_the_engine_takes_the_admin_user(services: dict[str, str]) -> None:
     [
         "      CLICKHOUSE_USERNAME: default",
         '      CLICKHOUSE_USER: "default"',
-        "      - DFE_CLICKHOUSE_USERNAME=default",
+        "      - DFE_ENGINE_CLICKHOUSE_USERNAME=default",
         "      DFE_LOADER_CLICKHOUSE_USERNAME: ${SOME_USER:-default}",
     ],
 )
@@ -132,5 +132,5 @@ def test_the_engine_is_handed_each_app_password(
 @pytest.mark.parametrize("user", sorted(APP_USERS))
 def test_each_app_password_is_minted_and_enforced(user: str) -> None:
     key, service = APP_USERS[user]
-    assert key in init.GENERATED_SECRETS
+    assert key in init.GENERATED_SECRETS[".env"]
     assert post.WEAK_SECRET_DEFAULTS[key] == ("", service)

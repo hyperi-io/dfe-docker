@@ -1,6 +1,6 @@
 #  Project:      dfe-docker
 #  File:         tests/test_clickhouse_server_config.py
-#  Purpose:      Assert the bundled ClickHouse bounds its own logs and holds Replicated DDL
+#  Purpose:      Assert the bundled ClickHouse bounds its own logs, holds Replicated DDL and keeps merge memory below its limit
 #  Language:     Python
 #
 #  License:      BUSL-1.1
@@ -40,6 +40,8 @@ _LOGGER_FILE = REPO_ROOT / "config" / "clickhouse" / "server-logger.xml"
 _SYSTEM_LOGS_FILE = REPO_ROOT / "config" / "clickhouse" / "system-logs.xml"
 _REPLICATION_FILE = REPO_ROOT / "config" / "clickhouse" / "replication.xml"
 _LISTEN_FILE = REPO_ROOT / "config" / "clickhouse" / "listen.xml"
+_MERGE_MEMORY_FILE = REPO_ROOT / "config" / "clickhouse" / "merge-memory.xml"
+_DISK_RESERVE_FILE = REPO_ROOT / "config" / "clickhouse" / "disk-reserve.xml"
 # The image's file that opens every listener on every interface.
 _IMAGE_LISTEN_NAME = "docker_related_config.xml"
 _LOOPBACK = {"127.0.0.1", "::1"}
@@ -62,15 +64,22 @@ _READ_ONLY_WORDS = {
 
 _LOGGER = {"level": "information", "size": "50M", "count": "3"}
 _SYSTEM_LOG_TTL = {
-    "asynchronous_metric_log": "event_date + INTERVAL 7 DAY DELETE",
-    "metric_log": "event_date + INTERVAL 7 DAY DELETE",
+    # Shipped dashboards read these, a one-day TTL bounds the scan
+    "asynchronous_metric_log": "event_date + INTERVAL 1 DAY DELETE",
+    "metric_log": "event_date + INTERVAL 1 DAY DELETE",
     "part_log": "event_date + INTERVAL 7 DAY DELETE",
     "query_log": "event_date + INTERVAL 30 DAY DELETE",
     "query_views_log": "event_date + INTERVAL 7 DAY DELETE",
-    # HyperDX's clickhouse_system source reads it, so it stays on.
+    # dfe-hyperdx reads it for its clickhouse_system source
     "text_log": "event_date + INTERVAL 7 DAY DELETE",
 }
-_SWITCHED_OFF = ("trace_log",)
+# Nothing reads them
+_SWITCHED_OFF = (
+    "trace_log",
+    "query_metric_log",
+    "background_schedule_pool_log",
+    "aggregated_zookeeper_log",
+)
 
 
 def _root(*, path: Path) -> ElementTree.Element:
@@ -193,7 +202,14 @@ def test_the_system_logs_overlay_names_no_other_table() -> None:
 def test_the_service_mounts_every_overlay_into_config_d() -> None:
     mounts = _config_d_mounts()
 
-    for path in (_LOGGER_FILE, _SYSTEM_LOGS_FILE, _REPLICATION_FILE, _LISTEN_FILE):
+    for path in (
+        _LOGGER_FILE,
+        _SYSTEM_LOGS_FILE,
+        _REPLICATION_FILE,
+        _LISTEN_FILE,
+        _MERGE_MEMORY_FILE,
+        _DISK_RESERVE_FILE,
+    ):
         source = str(path.relative_to(REPO_ROOT))
         assert source in mounts, f"{_SERVICE} does not mount {source} into config.d"
         # config.d picks the parser by extension, so XML must land under .xml.
@@ -201,6 +217,49 @@ def test_the_service_mounts_every_overlay_into_config_d() -> None:
     assert len(set(mounts.values())) == len(mounts), "two overlays share a name"
     # Under any other name the image's file still merges and reopens every interface.
     assert mounts[str(_LISTEN_FILE.relative_to(REPO_ROOT))] == _IMAGE_LISTEN_NAME
+
+
+def test_merges_leave_memory_for_inserts_and_queries() -> None:
+    root = _root(path=_MERGE_MEMORY_FILE)
+
+    # Only these are set, so every other merge default stays
+    assert [child.tag for child in root] == [
+        "max_server_memory_usage_to_ram_ratio",
+        "merges_mutations_memory_usage_soft_limit",
+        "merge_tree",
+    ]
+    # Under the image's 0.9, so untracked memory fits the container
+    server = _text(path="max_server_memory_usage_to_ram_ratio", root=root)
+    assert 0 < float(server) <= 0.8
+    # At most a quarter of the 3 GiB default container
+    merges = _text(path="merges_mutations_memory_usage_soft_limit", root=root)
+    assert 0 < int(merges) <= 768 << 20
+    # Under the image's 1 MiB write buffer each column holds
+    block = _text(path="merge_tree/max_compress_block_size", root=root)
+    assert 0 < int(block) < 1_048_576
+    assert [child.tag for child in root.find("merge_tree")] == [
+        "max_compress_block_size"
+    ]
+
+
+def test_the_disk_keeps_a_reserve_the_broker_cannot_take() -> None:
+    root = _root(path=_DISK_RESERVE_FILE)
+    reserve = root.find("storage_configuration/disks/default/keep_free_space_bytes")
+    assert reserve is not None, "no keep_free_space_bytes on the default disk"
+    # The overlay sets only this, so the image keeps its disk layout
+    assert [element.tag for element in root.iter()] == [
+        "clickhouse",
+        "storage_configuration",
+        "disks",
+        "default",
+        "keep_free_space_bytes",
+    ]
+    env_name = reserve.attrib.get("from_env", "")
+    value = _service_environment(service=_SERVICE).get(env_name, "")
+    match = re.fullmatch(rf"\$\{{{env_name}:-(\d+)\}}", value)
+    # A default, so a stack with no .env still keeps the floor
+    assert match, value
+    assert int(match.group(1)) >= 1 << 30, value
 
 
 def _text(root: ElementTree.Element, path: str) -> str:
@@ -237,7 +296,7 @@ def test_the_server_reaches_its_own_keeper_under_a_generated_identity() -> None:
     # The key `make init` mints, never a literal, and mandatory: a server started on
     # an empty value exits 231 once a real one lands.
     assert re.fullmatch(rf"\w+:\$\{{{_KEEPER_PASSWORD}:\?[^}}]+\}}", value), value
-    assert _KEEPER_PASSWORD in init.GENERATED_SECRETS
+    assert _KEEPER_PASSWORD in init.GENERATED_SECRETS[".env"]
 
 
 def test_the_server_keeps_its_host_name_across_a_recreate() -> None:

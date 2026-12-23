@@ -48,6 +48,7 @@ from pathlib import Path
 import pytest
 
 import instances
+from _common import COMPOSE_ONE_SHOTS_FILE
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 COMPOSE = REPO_ROOT / "docker-compose.yml"
@@ -55,7 +56,7 @@ COMPOSE = REPO_ROOT / "docker-compose.yml"
 # The trees that deploy or operate the stack.
 SWEPT = (
     "docker-compose.yml",
-    "docker-compose.override.yml",
+    "compose",
     "scripts",
     "config",
     "ops",
@@ -83,11 +84,10 @@ TOPIC_CREATE = re.compile(
 # the `dfe-schemas` manifest are not matched -- neither creates anything here.
 BOOTSTRAPPER_NAME = re.compile(r"dfe-schema-init|kafka-init")
 
-# The e2e executor, which makes and drops its own throwaway topic and database
-# per run against a live stack to prove the pipeline, and this file, which quotes
-# what it forbids.
+# Each makes only throwaway objects, or quotes what it forbids
 ALLOWED = {
     "scripts/test_e2e.py",
+    "scripts/tests/test_demo_theatre_zero_ok_tiles.py",
     "scripts/tests/test_engine_only_schema_control.py",
 }
 
@@ -98,7 +98,7 @@ ALLOWED_LINES = {
     ("scripts/post.py", 'f"DROP TABLE IF EXISTS {database}.{name} SYNC",'),
     (
         "scripts/tests/test_post.py",
-        'assert statements == ["DROP TABLE IF EXISTS dfe.postroute SYNC"]',
+        'assert statements == ["DROP TABLE IF EXISTS dfe.postroute1a2b3c4d SYNC"]',
     ),
 }
 
@@ -116,7 +116,7 @@ GATED_SERVICES = (
 
 # The two broker services, one per Kafka backend, each enabled by its own
 # compose profile -- so a wait on both is a wait on whichever this tier runs.
-BROKERS = ("kafka-redpanda", "kafka-apache")
+BROKERS = ("kafka-apache", "kafka-redpanda")
 
 _SERVICE_RE = re.compile(r"^  ([A-Za-z0-9][A-Za-z0-9._-]*):\s*$")
 _DEPENDS_RE = re.compile(r"^      ([A-Za-z0-9][A-Za-z0-9._-]*):\s*$")
@@ -214,7 +214,10 @@ def _offenders(pattern: re.Pattern[str]) -> list[str]:
 
 @pytest.fixture(scope="module")
 def services() -> dict[str, list[str]]:
-    blocks = _blocks(COMPOSE.read_text(encoding="utf-8"))
+    blocks = {
+        **_blocks(COMPOSE.read_text(encoding="utf-8")),
+        **_blocks(COMPOSE_ONE_SHOTS_FILE.read_text(encoding="utf-8")),
+    }
     # Loud rather than vacuous: a reader that found nothing would pass every
     # assertion below against an empty mapping.
     assert len(blocks) > 10, f"the compose reader found only {sorted(blocks)}"

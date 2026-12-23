@@ -20,12 +20,14 @@
 # requires-python = ">=3.12"
 # dependencies = [
 #     "playwright==1.63.0",
-#     "pyyaml==6.0.3",
+#     "pyyaml==6.0.4",
+#     "zstandard==0.25.0",
 # ]
 # ///
 
 import argparse
 import functools
+import gzip
 import json
 import logging
 import os
@@ -67,6 +69,7 @@ sys.pycache_prefix = str(Path(__file__).resolve().parent.parent / ".tmp" / "pyca
 import _console_tls  # noqa: E402
 import _detection  # noqa: E402
 import _outage  # noqa: E402
+import _reauth  # noqa: E402
 import _search_rule  # noqa: E402
 import _sources  # noqa: E402
 import _stack_state  # noqa: E402
@@ -75,9 +78,11 @@ import post  # noqa: E402
 import resolve_profile  # noqa: E402
 import seed  # noqa: E402
 from _common import (  # noqa: E402
+    ENGINE_COMPONENT,
     FALSY,
     _config_argument,
     _load_dotenv,
+    _load_env_file,
     _use_mounted_configs,
     log_line,
 )
@@ -89,11 +94,13 @@ from _pipeline import (  # noqa: E402
     env_or,
     escape_literal,
     expand_env,
+    http_post,
     otel_fresh_counts,
     poll_until,
     post_all,
+    problem_code,
 )
-from build_dev_images import local_image_services  # noqa: E402
+from build_dev_images import local_image_services, overlay_components  # noqa: E402
 
 
 # ==============================================================================
@@ -107,14 +114,18 @@ from build_dev_images import local_image_services  # noqa: E402
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 RUN_ID = f"e2e-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
 TMP_DIR = PROJECT_DIR / ".tmp" / "e2e" / RUN_ID
+# The test engine's custom keys and instance indexes, kept out of the found stack's env/
+SUITE_ENV_DIR = TMP_DIR / "env"
+# What the client reads of it: the engine writes on the daemon's side of that bind, so each read starts from a copy taken out of the engine container
+SUITE_ENV_MIRROR = TMP_DIR / "env-mirror"
 
 # ------------------------------------------------------------------------------
 # Config Related
 # - Supported config values
 # ------------------------------------------------------------------------------
 MODES = ["dev", "ci"]
-# Chained in dev mode, where it repoints each committed service at its local build
-DEV_OVERRIDE_FILE = "docker-compose.override.yml"
+# Written by this run's dev build and chained in dev mode, putting what it built on its local image
+DEV_OVERLAY_FILE = TMP_DIR / "docker-compose.local.yml"
 DEFAULTS = {
     "data_file": "tests/e2e/data/events.jsonl",
     "mode": "ci",
@@ -133,10 +144,13 @@ SERVICE_PROFILES_FILE = Path(__file__).resolve().parent.parent / "service_profil
 SERVICE_CONFIG_MOUNTS = {
     "dfe-archiver": "/etc/dfe/archiver.yaml",
     "dfe-loader": "/etc/dfe/loader.yaml",
-    "dfe-receiver": "/etc/dfe-receiver/config.yaml",
+    "dfe-receiver": "/etc/dfe/receiver.yaml",
 }
 
 KNOWN_DFE_SERVICES = set(SERVICE_CONFIG_MOUNTS.keys())
+
+# Where a generated config lands in its container, beside the committed mounts
+SHIPPED_CONFIG_DIR = "/etc/dfe/e2e"
 
 # Extra compose files chained onto every `up`, e.g. one renaming the containers
 # so this stack can run beside another on the same daemon.
@@ -147,13 +161,12 @@ EXTRA_COMPOSE_FILES_ENV_VAR = "DFE_E2E_COMPOSE_FILES"
 # - dfe-engine is brought up as INFRA, health-gated before the DFE services,
 #   because the loader pre-warms the schemas it registers. The harness sends with
 #   _source = the target table, so rows land in the engine-provisioned main
-#   table. docs/developing.md#end-to-end-suite----one-stack-per-test
+#   table. docs/testing.md#the-e2e-suite-runs-one-stack-per-test
 # ------------------------------------------------------------------------------
 SCHEMA_AUTHORITY_SERVICE = "dfe-engine"
 SCHEMA_AUTHORITY_PROFILE = "core"
-# Two-second attempts, as long as the engine's compose start period: an engine that finds
-# a schema lease left by a removed one waits the lease out before it applies, and it does
-# not listen until it has.
+READY_POLL_SECONDS = 2
+# Attempts spanning the engine's compose start period, since an engine waiting out a removed engine's schema lease does not listen
 ENGINE_READY_ATTEMPTS = 270
 # resolve_profile.py's `core` footprint, less dfe-engine, which starts first.
 HUNT_RUNNER_SERVICE = "dfe-hunt-runner"
@@ -162,8 +175,6 @@ OTEL_PROFILE = "otel"
 OTEL_SERVICE = "otel-collector"
 OTEL_ENDPOINT_ENV_VAR = "DFE_OTEL_EXPORTER_ENDPOINT"
 OTEL_BUNDLED_ENDPOINT = "http://otel-collector:4317"
-OTEL_ENGINE_BACKEND_ENV_VAR = "DFE_ENGINE_METRICS_BACKEND"
-OTEL_ENGINE_BACKEND = "opentelemetry"
 OTEL_FRESH_WINDOW_SECONDS = 300
 OTEL_TIMEOUT_SECONDS = 120.0
 OTEL_INTERVAL_SECONDS = 5.0
@@ -184,9 +195,7 @@ RESTORE_TIMEOUT_SECONDS = 300
 
 # ------------------------------------------------------------------------------
 # Load Dotenv
-# - Shared with init/stack/resolve_profile via _common. This file used to carry a
-#   third private copy of the same parser, and three copies of "how do we read
-#   .env" is three chances to disagree with docker compose about it.
+# - Shared via _common, so .env parses as docker compose does
 # - Every rendered-config variable is then blanked. `make` exports the engine's
 #   render paths, and compose inherits them unless each service is sent back to
 #   the config this suite mounts for it.
@@ -194,6 +203,9 @@ RESTORE_TIMEOUT_SECONDS = 300
 #   services it found are started again under.
 # ------------------------------------------------------------------------------
 FOUND_ENVIRON = dict(os.environ)
+_load_env_file(
+    component=ENGINE_COMPONENT, keys=(post.ADMIN_NAME_KEY, post.ADMIN_PASSWORD_KEY)
+)
 _load_dotenv()
 _use_mounted_configs(environ=os.environ)
 
@@ -230,8 +242,7 @@ DFE_RECEIVER_INGEST_URL = env_or(
     "DFE_RECEIVER_INGEST_URL",
     f"http://localhost:{env_or('DFE_RECEIVER_HTTP_PORT', '8080')}/ingest",
 )
-# dfe-proxy's port, which serves the console and the HyperDX it embeds: http on
-# localhost, or https at DFE_EXTERNAL_ORIGIN's host under console TLS.
+# dfe-proxy's port, which serves the console and the dfe-hyperdx it embeds, at DFE_EXTERNAL_ORIGIN or localhost
 DFE_UI_URL = _console_tls.console_url(environ=os.environ)
 # The HTTP checks in the test definitions name it as ${DFE_UI_URL}.
 os.environ[_console_tls.UI_URL_VAR] = DFE_UI_URL
@@ -243,16 +254,16 @@ TEST_CONFIG = Path(
 # Kafka Backend
 # - Mirrors scripts/resolve_profile.py: KAFKA_BACKEND selects BOTH the compose
 #   profile and the broker service for kafka-transport tests. Profile name and
-#   service name are identical (service 'kafka-redpanda' lives in profile
-#   'kafka-redpanda'; likewise 'kafka-apache'). The in-network alias is always
+#   service name are identical (service 'kafka-apache' lives in profile
+#   'kafka-apache'; likewise 'kafka-redpanda'). The in-network alias is always
 #   'kafka:9092', so downstream services and `--bootstrap-server` address that,
 #   but `docker compose exec` needs the real SERVICE name -> KAFKA_SERVICE.
 #   Unknown backend falls back to redpanda (the stack default).
 # ------------------------------------------------------------------------------
 KAFKA_BACKEND = os.environ.get("KAFKA_BACKEND", "redpanda").strip().lower()
 KAFKA_BACKEND_PROFILES = {
-    "redpanda": "kafka-redpanda",
     "apache": "kafka-apache",
+    "redpanda": "kafka-redpanda",
 }
 KAFKA_BACKEND_PROFILE = KAFKA_BACKEND_PROFILES.get(KAFKA_BACKEND, "kafka-redpanda")
 KAFKA_SERVICE = KAFKA_BACKEND_PROFILE
@@ -262,7 +273,7 @@ KAFKA_BOOTSTRAP = "kafka:9092"
 # ------------------------------------------------------------------------------
 # Outage Tests
 # - A test with an `outage:` block stops or kills one service under steady load
-#   and starts it again. docs/developing.md#outage-tests----a-service-stopped-under-load
+#   and starts it again. docs/checks.md#outage-tests-stop-a-service-under-load
 # ------------------------------------------------------------------------------
 OUTAGE_DEFAULT_SECONDS = 60
 OUTAGE_WORKERS = 4
@@ -280,7 +291,7 @@ OUTAGE_POLL_SECONDS = 5
 # Detection Tests
 # - A test with a `detection:` block creates a rule and a hunt through the engine
 #   API and asserts the hunt detects exactly the events that match.
-#   docs/developing.md#rules-and-hunts----exactly-the-matching-events
+#   docs/testing.md#rules-and-hunts-detect-exactly-the-matching-events
 # ------------------------------------------------------------------------------
 DETECTION_TABLE = "detection"
 DETECTION_CUSTOMER = "e2e"
@@ -301,30 +312,33 @@ INSTANCE_READY_URL = "http://localhost:9090/readyz"
 # ------------------------------------------------------------------------------
 # Search Rule Tests
 # - A detection test whose `detection:` block carries `from_search` makes its rule
-#   the way an analyst does: a HyperDX search in the console, a side-panel filter
-#   and Create Rule, then a hunt added and triggered from the console's own form.
-#   docs/developing.md#search-to-rule-to-hunt----the-console-path
+#   the way an analyst does: a dfe-hyperdx search in the console, a side-panel filter
+#   and Create Rule, then a hunt added from the console's own form and run
+#   through the engine API.
+#   docs/testing.md#search-to-rule-to-hunt-drives-the-console
 # ------------------------------------------------------------------------------
-# resolve_profile.py's HyperDX footprint, and the engine settings it exports for it.
+# resolve_profile.py's dfe-hyperdx footprint, and the engine settings it exports for it.
 HYPERDX_PROFILE = "hyperdx"
 HYPERDX_SERVICES = [
     "dfe-dashboards",
+    "dfe-hyperdx",
     "dfe-hyperdx-proxy",
-    "hyperdx",
     "hyperdx-documentdb",
     "hyperdx-documentdb-tls",
 ]
 HYPERDX_ENGINE_ENVIRONMENT = {
-    "DFE_HYPERDX_ENABLED": "true",
-    "DFE_HYPERDX_BASE_URL": "http://hyperdx:8000",
+    "DFE_ENGINE_HYPERDX_ENABLED": "true",
+    "DFE_ENGINE_HYPERDX_BASE_URL": "http://dfe-hyperdx:8000",
 }
-# HyperDX seeds a team's sources on the first request that carries an identity.
+# dfe-hyperdx seeds a team's sources on the first request that carries an identity.
 HYPERDX_READY_TIMEOUT = 180
 # The source the search runs on, which is the table the rule has to scan.
 SEARCH_SOURCE = "main"
 # The console holds every page behind its setup wizard until an organisation and
 # a user of the deployment's own exist.
 SETUP_FIRST_USER = "e2e-analyst"
+# The group every engine seeds for an analyst, which an engine that requires a group puts the first user in
+SETUP_FIRST_GROUP = "dfe-analysts"
 SHOTS_DIR_ENV_VAR = "DFE_E2E_SHOTS_DIR"
 HEADED_ENV_VAR = "DFE_E2E_HEADED"
 
@@ -354,16 +368,17 @@ class TestContext:
     failed: int = 0
     skipped: int = 0
     total_sent: int = 0
+    # Failure labels, so a known issue absorbs only its own
+    failures: list[str] = field(default_factory=list)
 
 
 # ------------------------------------------------------------------------------
 # Test Case
 # - Represents a single test case with required parameters and defaults
-#   - profile: service_profiles.yaml profile name (e.g. slim-kafka)
+#   - profile: service_profiles.yaml profile name (slim or single)
 #   - compose_profiles: resolved compose profiles including infra (clickhouse, kafka backend profile, kafka-ui)
 #   - services: resolved {dfe-service: project-relative config path}
-#   - outage: {service, method, seconds, sources} for a test that stops or kills a
-#     service under load
+#   - outage: what a test does to a service under load
 #   - detection: {where, matching, other} for a test that proves a rule and a hunt,
 #     or {from_search, matching, other} for one whose rule comes from a search
 #   - engine_environment: settings this test's stack hands dfe-engine
@@ -382,7 +397,7 @@ class TestCase:
     expected_topics: list[str] = field(default_factory=list)
     extra_services: list[str] = field(default_factory=list)
     expected_http: list[dict] = field(default_factory=list)
-    outage: dict = field(default_factory=dict)
+    outage: _outage.OutagePlan | None = None
     detection: dict = field(default_factory=dict)
     engine_environment: dict = field(default_factory=dict)
     # Made through the engine API
@@ -424,11 +439,11 @@ class ColouredFormatter(logging.Formatter):
     def format(self, record):
         colour = self.COLOURS.get(record.levelno, "") if sys.stderr.isatty() else ""
         return log_line(
-            level=record.levelname,
-            name=Path(sys.argv[0]).stem,
-            msg=super().format(record),
             colour=colour,
-            now=datetime.fromtimestamp(record.created, timezone.utc),
+            level=record.levelname,
+            msg=super().format(record=record),
+            name=Path(sys.argv[0]).stem,
+            now=datetime.fromtimestamp(timestamp=record.created, tz=timezone.utc),
         )
 
 
@@ -463,6 +478,7 @@ def mark_pass(ctx, label):
 def mark_fail(ctx, label):
     LOGGER.log(FAIL_LEVEL, label)
     ctx.failed += 1
+    ctx.failures.append(label)
 
 
 # ==============================================================================
@@ -479,23 +495,6 @@ def http_get(url, timeout=5):
     request = Request(url, method="GET")
     with urlopen(request, timeout=timeout) as response:
         return response.read().decode()
-
-
-# ------------------------------------------------------------------------------
-# HTTP Post
-# - Helper to perform a HTTP POST request with set body and content type
-# ------------------------------------------------------------------------------
-def http_post(url, body, content_type="application/json", timeout=10):
-    data = body.encode() if (isinstance(body, str)) else body
-    request = Request(url, data=data, method="POST")
-    request.add_header("Content-Type", content_type)
-    try:
-        with urlopen(request, timeout=timeout) as response:
-            return response.status
-    except URLError as e:
-        if hasattr(e, "code"):
-            return e.code
-        raise
 
 
 # ------------------------------------------------------------------------------
@@ -659,7 +658,7 @@ def resolve_services_profile(profile_name, otel=None):
     # authority; `core` adds the UI and the proxy, `otel` the collector, so a
     # complete-stack profile is tested whole. `clickhouse` and `hyperdx` are
     # ignored: the suite owns the warehouse it asserts against and carries no
-    # HyperDX assertions.
+    # dfe-hyperdx assertions.
     extra_services = []
     if str(profile.get("core", "true")).strip().lower() not in FALSY:
         extra_services += CORE_SURFACE_SERVICES
@@ -678,7 +677,6 @@ def resolve_services_profile(profile_name, otel=None):
         # The harness drives compose directly, so it sets what resolve_profile.py
         # would have exported through make.
         os.environ.setdefault(OTEL_ENDPOINT_ENV_VAR, OTEL_BUNDLED_ENDPOINT)
-        os.environ.setdefault(OTEL_ENGINE_BACKEND_ENV_VAR, OTEL_ENGINE_BACKEND)
 
     services = {}
     for svc_name, svc_conf in raw_services.items():
@@ -700,22 +698,6 @@ def resolve_services_profile(profile_name, otel=None):
 
 
 # ------------------------------------------------------------------------------
-# Parse Compose Profiles
-# - Reads docker-compose.yml and builds a mapping of profiles to services
-# ------------------------------------------------------------------------------
-def parse_compose_profiles():
-    compose_path = PROJECT_DIR / "docker-compose.yml"
-    with open(compose_path, encoding="utf-8") as compose_file:
-        compose_data = yaml.safe_load(compose_file)
-
-    profile_map = {}
-    for service_name, service_data in compose_data.get("services", {}).items():
-        for profile in service_data.get("profiles", []):
-            profile_map.setdefault(profile, []).append(service_name)
-    return profile_map
-
-
-# ------------------------------------------------------------------------------
 # Parse Compose Services
 # - Returns the list of every service defined in docker-compose.yml
 # ------------------------------------------------------------------------------
@@ -727,9 +709,39 @@ def parse_compose_services():
 
 
 # ------------------------------------------------------------------------------
+# Shipped Config
+# - A config this run generated reaches its container as compose `configs:` content, which compose copies into the container through the daemon's API, so the daemon needs no path to the file. Mounting it by host path fails on a remote DOCKER_HOST, where the daemon creates an empty root-owned directory at the missing path
+# ------------------------------------------------------------------------------
+def shipped_config_target(*, service: str) -> str:
+    return f"{SHIPPED_CONFIG_DIR}/{Path(SERVICE_CONFIG_MOUNTS[service]).name}"
+
+
+def is_shipped_config(*, path: str) -> bool:
+    return (PROJECT_DIR / path).resolve().is_relative_to(TMP_DIR.resolve())
+
+
+# ------------------------------------------------------------------------------
+# Missing Bind Sources
+# - Checks the override's own mounts only, never the base file's. The sources a compose volume list names that do not exist here, `src:dst[:mode]` entries with a relative source taken from the project directory. A source not starting with `.`, `/` or `~` is a named volume, which compose creates
+# ------------------------------------------------------------------------------
+def missing_bind_sources(*, volumes: Iterable[str]) -> list[Path]:
+    missing = []
+    for volume in volumes:
+        name = volume.split(":", 1)[0]
+        if not name.startswith((".", "/", "~")):
+            continue
+        source = Path(name).expanduser()
+        path = source if source.is_absolute() else PROJECT_DIR / source
+        if not path.exists():
+            missing.append(path)
+    return missing
+
+
+# ------------------------------------------------------------------------------
 # Generate Compose Override
-# - Creates a temp docker-compose override file to mount test-specific configs
+# - Creates a temp docker-compose override file giving each service its test-specific config
 #   services: dict {dfe-service-name: project-relative config path}
+# - A committed config is bind-mounted from the checkout, a generated one is shipped as `configs:` content
 # ------------------------------------------------------------------------------
 def generate_compose_override(
     *,
@@ -742,19 +754,50 @@ def generate_compose_override(
     override_file = TMP_DIR / f"docker-compose.{RUN_ID}.e2e.yaml"
 
     content = "services:\n"
+    shipped = {}
+    binds = list(engine_volumes)
     for svc_name in sorted(services):
-        mount = SERVICE_CONFIG_MOUNTS[svc_name]
-        content += (
-            f"  {svc_name}:\n    volumes:\n      - ./{services[svc_name]}:{mount}:ro\n"
-        )
+        config_command = None
+        if is_shipped_config(path=services[svc_name]):
+            config_name = f"{svc_name}-e2e-config"
+            # Compose interpolates `$` in content, so each one is doubled to arrive as written
+            text = (PROJECT_DIR / services[svc_name]).read_text(encoding="utf-8")
+            shipped[config_name] = text.replace("$", "$$")
+            config_command = shipped_config_target(service=svc_name)
+            attach = (
+                f"    configs:\n      - source: {config_name}\n"
+                f"        target: {config_command}\n"
+            )
+        else:
+            mount = SERVICE_CONFIG_MOUNTS[svc_name]
+            binds.append(f"./{services[svc_name]}:{mount}:ro")
+            attach = f"    volumes:\n      - ./{services[svc_name]}:{mount}:ro\n"
         if svc_name in rendered_services:
-            rendered = _sources.rendered_config(service=svc_name)
-            content += f"    command: {json.dumps(obj=['--config', rendered])}\n"
+            config_command = _sources.rendered_config(service=svc_name)
+        content += f"  {svc_name}:\n{attach}"
+        # The one-shot extends the service's compose entry, which this override does not reach
+        check = f"  config-check-{svc_name}:\n{attach}"
+        if config_command:
+            content += f"    command: {json.dumps(obj=['--config', config_command], ensure_ascii=False)}\n"
+            check += f"    command: {json.dumps(obj=['--config', config_command, 'config-check'], ensure_ascii=False)}\n"
+        content += check
     content += _sources.engine_override(
         environment=engine_environment,
         service=SCHEMA_AUTHORITY_SERVICE,
         volumes=engine_volumes,
     )
+    if shipped:
+        content += "configs:\n"
+        for config_name, text in sorted(shipped.items()):
+            content += f"  {config_name}:\n    content: {json.dumps(obj=text, ensure_ascii=False)}\n"
+
+    missing = missing_bind_sources(volumes=binds)
+    if missing:
+        error(
+            f"Bind mount source missing: {', '.join(str(path) for path in missing)}. "
+            "A docker daemon creates an empty root-owned directory at a missing source, "
+            "and the service then fails with 'Is a directory'"
+        )
 
     override_file.write_text(content, encoding="utf-8", newline="\n")
     LOGGER.debug(f"Generated compose override: '{override_file}'")
@@ -815,15 +858,7 @@ def filter_build_output(text):
 def build_images(mode, dfe_services):
     """Build the dev images, or explain why there is nothing to build.
 
-    This used to run `docker compose build <services>`, which built NOTHING: no
-    service in either compose file declares a `build:` key, and compose answers a
-    build request for image-only services with `No services to build` and exit 0.
-    So it logged "Building images for ..." and moved on, and in dev mode the run
-    then used whatever stale `<service>:local` images happened to exist. A silent
-    no-op that reads like a safety net is worse than no safety net.
-
-    The real builder is scripts/build_dev_images.py -- each Rust component
-    compiled from local source, then packaged by the component's own Dockerfile.
+    Not `docker compose build`: no service in either compose file declares a `build:` key, so compose builds nothing and exits 0. The real builder is scripts/build_dev_images.py, which compiles each Rust component from local source and packages it by the component's own Dockerfile.
     """
     dfe_services = sorted(dfe_services)
     if not (dfe_services):
@@ -844,10 +879,13 @@ def build_images(mode, dfe_services):
         services_str = f"'{dfe_services[0]}'"
     LOGGER.info(f"Building images from local source for {services_str}...")
 
+    TMP_DIR.mkdir(parents=True, exist_ok=True)
     build_result = run_cmd(
         [
             sys.executable,
             str(Path(__file__).resolve().parent / "build_dev_images.py"),
+            "--record",
+            str(DEV_OVERLAY_FILE),
             *dfe_services,
         ],
         capture=not (LOG_LEVEL == "DEBUG"),
@@ -865,11 +903,6 @@ def build_images(mode, dfe_services):
 # ------------------------------------------------------------------------------
 def run_cmd(args, capture=False, cwd=None):
     """Run a command and hand back the CompletedProcess; callers judge the result.
-
-    There is no `check` parameter. There used to be, and both of its branches
-    returned the same thing -- so every call site passed `check=False` to opt out
-    of something that never happened. A parameter that does nothing is worse than
-    no parameter: it reads as a safety net.
 
     `encoding`/`errors` are explicit because `text=True` alone decodes with the
     LOCALE encoding, so one non-UTF-8 byte in captured container output would
@@ -897,6 +930,48 @@ def compose_profile_flags(*, test: TestCase) -> list[str]:
 
 
 # ------------------------------------------------------------------------------
+# Pull Suite Env
+# - Replaces SUITE_ENV_MIRROR with the engine's /app/app-env, copied out through the daemon API so it works the same on a local and a remote DOCKER_HOST
+# - Raises SuiteEnvError when the engine has no container or the copy fails, so a file the engine wrote is never read as absent
+# ------------------------------------------------------------------------------
+class SuiteEnvError(RuntimeError):
+    pass
+
+
+def pull_suite_env() -> None:
+    container = container_id(SCHEMA_AUTHORITY_SERVICE)
+    if not container:
+        raise SuiteEnvError(
+            f"'{SCHEMA_AUTHORITY_SERVICE}' has no container to read its env files from"
+        )
+    rmtree(SUITE_ENV_MIRROR, ignore_errors=True)
+    SUITE_ENV_MIRROR.mkdir(parents=True)
+    result = run_cmd(
+        [
+            "docker",
+            "cp",
+            f"{container}:{_sources.APP_ENV_MOUNT}/.",
+            str(SUITE_ENV_MIRROR),
+        ],
+        capture=True,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise SuiteEnvError(
+            f"could not copy {_sources.APP_ENV_MOUNT} out of '{SCHEMA_AUTHORITY_SERVICE}': {detail}"
+        )
+
+
+# ------------------------------------------------------------------------------
+# Read Index
+# - The sources dfe-engine's instance index lists now, read from a fresh copy of what the engine wrote
+# ------------------------------------------------------------------------------
+def read_index(*, sources: Sequence[_sources.Source]) -> dict[str, list[str]]:
+    pull_suite_env()
+    return _sources.indexed(env_dir=SUITE_ENV_MIRROR, sources=sources)
+
+
+# ------------------------------------------------------------------------------
 # Stack Up
 # - Starts the Docker stack with the appropriate compose files and profile
 # - Returns the `-f` arguments it started the stack from, None on a failure
@@ -910,7 +985,7 @@ def stack_up(mode, test, services):
     # The engine renders over the configs this test's profile commits, not make's
     engine_volumes = (
         _sources.engine_base_volumes(services=test.services) if (test.sources) else []
-    )
+    ) + [_sources.app_env_volume(env_dir=SUITE_ENV_DIR)]
     override_file = generate_compose_override(
         engine_environment=test.engine_environment,
         engine_volumes=engine_volumes,
@@ -921,13 +996,25 @@ def stack_up(mode, test, services):
     compose_files = ["-f", "docker-compose.yml"]
     if mode not in MODES:
         error(f"Unknown mode: '{mode}'. Supported modes: '{MODES}'")
-    elif mode == "dev" and (PROJECT_DIR / DEV_OVERRIDE_FILE).exists():
-        compose_files += ["-f", DEV_OVERRIDE_FILE]
+    elif mode == "dev" and DEV_OVERLAY_FILE.exists():
+        compose_files += ["-f", str(DEV_OVERLAY_FILE)]
 
     for extra in os.environ.get(EXTRA_COMPOSE_FILES_ENV_VAR, "").split(os.pathsep):
         if extra.strip():
             compose_files += ["-f", extra.strip()]
     compose_files += ["-f", override_file]
+    env_override = TMP_DIR / f"docker-compose.{RUN_ID}.env.yaml"
+    env_override.write_text(
+        _sources.suite_env_override(
+            compose_text=(PROJECT_DIR / "docker-compose.yml").read_text(
+                encoding="utf-8"
+            ),
+            env_dir=SUITE_ENV_MIRROR,
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    compose_files += ["-f", str(env_override)]
 
     # Kafka first: dfe-engine on Kafka stays unready until the broker holds its dead-letter topics.
     # The loader fails on startup if no matching topics exist on the broker.
@@ -960,7 +1047,7 @@ def stack_up(mode, test, services):
 
         # Named services, never the whole profile: `--wait` counts an EXITED
         # container as a failure even on exit 0, and topic-init is a one-shot.
-        # docs/developing.md#end-to-end-suite----one-stack-per-test
+        # docs/testing.md#the-e2e-suite-runs-one-stack-per-test
         LOGGER.debug("Waiting for 'Kafka' to be healthy...")
         wait_cmd = (
             ["docker", "compose"]
@@ -1024,6 +1111,12 @@ def stack_up(mode, test, services):
     ):
         return None
 
+    try:
+        pull_suite_env()
+    except SuiteEnvError as problem:
+        LOGGER.error(f"Apps cannot read the custom keys the engine wrote: {problem}")
+        return None
+
     base_cmd = ["docker", "compose"] + compose_files + compose_profile_flags(test=test)
     up_args = base_cmd + ["up", "-d"] + sorted(set(services) | set(test.extra_services))
 
@@ -1054,12 +1147,8 @@ def stack_is_up():
 # - Stops the Docker stack
 # ------------------------------------------------------------------------------
 def stack_down(keep_services=None):
-    base_cmd = ["docker", "compose"]
-
-    profiles = parse_compose_profiles()
-    profile_flags = []
-    for profile in profiles:
-        profile_flags += ["--profile", profile]
+    # `down` skips a service whose profile is off, and the apps inherit theirs through `extends`
+    base_cmd = ["docker", "compose", "--profile", "*"]
 
     if keep_services:
         all_services = set(parse_compose_services())
@@ -1080,13 +1169,13 @@ def stack_down(keep_services=None):
         else:
             keep_services_str = keep_services[0]
         LOGGER.info(f"Stopping services (keeping {keep_services_str})...")
-        stop_args = base_cmd + profile_flags + ["stop"] + stop_services
+        stop_args = base_cmd + ["stop"] + stop_services
         run_cmd(stop_args, capture=not (LOG_LEVEL == "DEBUG"))
-        rm_args = base_cmd + profile_flags + ["rm", "-f"] + stop_services
+        rm_args = base_cmd + ["rm", "-f"] + stop_services
         run_cmd(rm_args, capture=not (LOG_LEVEL == "DEBUG"))
     else:
         LOGGER.info("Stopping stack...")
-        down_args = base_cmd + profile_flags + ["down", "--remove-orphans"]
+        down_args = base_cmd + ["down", "--remove-orphans"]
         run_cmd(down_args, capture=not (LOG_LEVEL == "DEBUG"))
 
 
@@ -1095,14 +1184,7 @@ def stack_down(keep_services=None):
 # - Dumps recent logs from all containers in the stack for debugging purposes
 # ------------------------------------------------------------------------------
 def dump_logs():
-    base_cmd = ["docker", "compose"]
-
-    profiles = parse_compose_profiles()
-    profile_flags = []
-    for profile in profiles:
-        profile_flags += ["--profile", profile]
-
-    logs_args = base_cmd + profile_flags + ["logs", "--tail=50"]
+    logs_args = ["docker", "compose", "--profile", "*", "logs", "--tail=50"]
 
     if LOG_LEVEL == "DEBUG":
         print("--------------- CONTAINER LOGS (50 TAIL LOGS) --------------")
@@ -1268,6 +1350,109 @@ def expected_hashes(found):
 
 
 # ------------------------------------------------------------------------------
+# Found Project
+# - The compose project the found stack resolves to
+# ------------------------------------------------------------------------------
+def found_project():
+    result = run_cmd(
+        [
+            "docker",
+            "compose",
+            "-f",
+            "docker-compose.yml",
+            "config",
+            "--no-interpolate",
+            "--format",
+            "json",
+        ],
+        capture=True,
+    )
+    try:
+        name = json.loads(result.stdout or "{}").get("name", "")
+    except ValueError:
+        name = ""
+    if (result.returncode != 0) or not (name):
+        error(
+            msg=f"compose could not name this checkout's project, so nothing was stopped: {(result.stderr or '').strip()}"
+        )
+    return name
+
+
+# ------------------------------------------------------------------------------
+# Isolate Suite
+# - Test stacks get a project of their own, as their topic deletes would erase the found broker's records
+# ------------------------------------------------------------------------------
+def isolate_suite(project):
+    # Group-writable and setgid: the engine writes here as UID 1000 through the make user's group.
+    SUITE_ENV_DIR.mkdir(parents=True, exist_ok=True)
+    SUITE_ENV_DIR.chmod(0o2770)
+    taken = daemon_subnets() if os.environ.get("DFE_NETWORK_SUBNET", "").strip() else []
+    os.environ.update(
+        _stack_state.suite_environ(os.environ, project=project, taken=taken)
+    )
+    # env/engine.env belongs to the found stack, so a password rotated on a test engine stays in memory.
+    post.RECORD_ROTATION = False
+    suite_project = os.environ["COMPOSE_PROJECT_NAME"]
+    LOGGER.info(f"Test stacks run as compose project '{suite_project}'")
+    return suite_project
+
+
+# ------------------------------------------------------------------------------
+# Daemon Subnets
+# - The IPv4 subnets every network on the daemon holds, none when docker cannot list them
+# ------------------------------------------------------------------------------
+def daemon_subnets():
+    listing = run_cmd(args=["docker", "network", "ls", "-q"], capture=True)
+    ids = (listing.stdout or "").split()
+    if (listing.returncode != 0) or not (ids):
+        LOGGER.warning(
+            "docker listed no networks, so the suite's subnet is checked against none"
+        )
+        return []
+    inspected = run_cmd(args=["docker", "network", "inspect", *ids], capture=True)
+    return _stack_state.network_subnets(inspected.stdout or "")
+
+
+# ------------------------------------------------------------------------------
+# End Isolation
+# - Points `docker compose` back at the found project
+# ------------------------------------------------------------------------------
+def end_isolation():
+    post.RECORD_ROTATION = True
+    for key in ("COMPOSE_PROJECT_NAME", "DFE_CONTAINER_PREFIX"):
+        if key in FOUND_ENVIRON:
+            os.environ[key] = FOUND_ENVIRON[key]
+        else:
+            os.environ.pop(key, None)
+
+
+# ------------------------------------------------------------------------------
+# Suite Down
+# - Removes the suite's project and its volumes, named so it never reaches the found one
+# ------------------------------------------------------------------------------
+def suite_down(suite_project):
+    LOGGER.info(f"Removing compose project '{suite_project}' and its volumes...")
+    result = run_cmd(
+        [
+            "docker",
+            "compose",
+            "--project-name",
+            suite_project,
+            "--profile",
+            "*",
+            "down",
+            "--volumes",
+            "--remove-orphans",
+        ],
+        capture=not (LOG_LEVEL == "DEBUG"),
+    )
+    if result.returncode != 0:
+        LOGGER.warning(
+            f"Compose project '{suite_project}' was not removed: {(result.stderr or result.stdout or '').strip()}"
+        )
+
+
+# ------------------------------------------------------------------------------
 # Put Back
 # - Leaves the project as the run found it: the test stack down, then each service
 #   that was running, or had run to completion, started again from the compose
@@ -1276,9 +1461,11 @@ def expected_hashes(found):
 # - A service those files no longer define stays down, as a deleted source's
 #   instance does once its fragment is gone
 # ------------------------------------------------------------------------------
-def put_back(ctx, found, expected):
+def put_back(ctx, found, expected, suite_project):
     print()
-    stack_down()
+    if suite_project:
+        suite_down(suite_project)
+    end_isolation()
 
     left_out = set()
     for found_restore in _stack_state.restores(found, exists=os.path.exists):
@@ -1401,7 +1588,7 @@ def report_unready(name):
 # ------------------------------------------------------------------------------
 def wait_for_service(name, url, max_attempts=30):
     LOGGER.info(f"Waiting for '{name}' at '{url}'...")
-    time.sleep(2)
+    time.sleep(READY_POLL_SECONDS)
     for attempt in range(1, max_attempts + 1):
         try:
             http_get(url, timeout=3)
@@ -1411,9 +1598,9 @@ def wait_for_service(name, url, max_attempts=30):
             return True
         except Exception:
             LOGGER.debug(
-                f"    Attempt {attempt}/{max_attempts}: '{name}' not ready, retrying in 2s..."
+                f"    Attempt {attempt}/{max_attempts}: '{name}' not ready, retrying in {READY_POLL_SECONDS}s..."
             )
-            time.sleep(2)
+            time.sleep(READY_POLL_SECONDS)
     LOGGER.error(
         f"'{name}' not ready after {max_attempts} attempt{'s' if (attempt > 1) else ''}"
     )
@@ -1448,13 +1635,16 @@ def wait_for_stack(services):
 
 # ------------------------------------------------------------------------------
 # Verify Config Mounts
-# - Each DFE service's process runs `--config` on the file this test mounts for it or the one dfe-engine renders for a service that reads its render, read off `docker inspect`. The mount alone proves nothing: an inherited DFE_*_CONFIG_FILE runs the service on another file beside it.
+# - Each DFE service's process runs `--config` on the file this test mounts or ships for it, or the one dfe-engine renders for a service that reads its render, read off `docker inspect`. The mount alone proves nothing: an inherited DFE_*_CONFIG_FILE runs the service on another file beside it.
 # ------------------------------------------------------------------------------
-def verify_config_mounts(ctx, test):
+def verify_config_mounts(ctx, test, services):
     verified = True
     for service in sorted(test.services):
         want = SERVICE_CONFIG_MOUNTS[service]
         what = "the file this test mounts"
+        if is_shipped_config(path=services[service]):
+            want = shipped_config_target(service=service)
+            what = "the file this test ships"
         if service in test.rendered_services:
             want = _sources.rendered_config(service=service)
             what = "the file dfe-engine renders for it"
@@ -1493,7 +1683,9 @@ def verify_config_mounts(ctx, test):
 
 # ---------------------------------------------------------------------------
 # Send Events
-# - Reads events from a file and sends to the receiver
+# - Reads events from a file and sends to the receiver, with no token: the
+#   receiver here reads its mounted config, which sets no auth, so it takes
+#   a send without one and never enforces an ingest credential
 # ---------------------------------------------------------------------------
 def send_events(ctx, test_name, marker, data_file_name, database, table, ingest_url):
     data_file_path = PROJECT_DIR / data_file_name
@@ -1517,7 +1709,9 @@ def send_events(ctx, test_name, marker, data_file_name, database, table, ingest_
 
     send_errors = 0
     for body, status in zip(
-        bodies, post_all(ingest_url, bodies, workers=SEND_WORKERS), strict=True
+        bodies,
+        post_all(bodies=bodies, url=ingest_url, workers=SEND_WORKERS),
+        strict=True,
     ):
         if status < 200 or status >= 300:
             LOGGER.debug(f"Response code '{status}' received for '{body}'")
@@ -1733,7 +1927,7 @@ def _parse_topic_list(stdout):
 #
 #   A `<base>_load` topic removes `<base>_land` from the loader's subscription,
 #   and broker volumes outlive containers, so the sibling is deleted per run and
-#   never re-created. docs/developing.md#end-to-end-suite----one-stack-per-test
+#   never re-created. docs/testing.md#the-e2e-suite-runs-one-stack-per-test
 # ---------------------------------------------------------------------------
 KAFKA_SUPPRESSION_PAIRS = (("_land", "_load"),)
 
@@ -1848,15 +2042,10 @@ def archive_targets(test, services):
     return targets
 
 
-# ---------------------------------------------------------------------------
-# Archive Files
-# - {relative path: size} of every file under an archiver's directory, copied
-#   out through compose so the image needs no tools of its own, or None when
-#   the directory cannot be read
-# ---------------------------------------------------------------------------
-def archive_files(service, directory):
+# {path: bytes} under a service's directory, {} if absent
+def container_contents(*, directory, service):
     with tempfile.TemporaryDirectory() as scratch:
-        target = Path(scratch) / "archive"
+        target = Path(scratch) / "copy"
         result = run_cmd(
             [
                 "docker",
@@ -1870,16 +2059,22 @@ def archive_files(service, directory):
             capture=True,
         )
         if result.returncode != 0:
-            LOGGER.debug(
-                f"Could not copy '{directory}' out of '{service}': "
-                f"{result.stderr or result.stdout}"
-            )
-            return None
+            detail = (result.stderr) or (result.stdout) or ("")
+            LOGGER.debug(f"Could not copy '{directory}' out of '{service}': {detail}")
+            return {} if ("Could not find the file" in detail) else None
         return {
-            str(path.relative_to(target)): path.stat().st_size
+            str(path.relative_to(target)): path.read_bytes()
             for path in target.rglob("*")
             if path.is_file()
         }
+
+
+# {path: size} as container_contents gives it
+def container_files(*, directory, service):
+    contents = container_contents(directory=directory, service=service)
+    if contents is None:
+        return None
+    return {path: len(data) for path, data in contents.items()}
 
 
 # ---------------------------------------------------------------------------
@@ -1892,12 +2087,10 @@ def verify_archive(ctx, test_name, baselines):
         LOGGER.info(f"Verifying '{service}' archives to '{directory}'...")
 
         def _written(service=service, directory=directory, before=before):
-            after = archive_files(service, directory)
+            after = container_files(directory=directory, service=service)
             if after is None:
                 return None
-            return sorted(
-                path for path, size in after.items() if size > before.get(path, -1)
-            )
+            return _outage.grown(after=after, before=before)
 
         written = poll_until(
             _written,
@@ -1997,7 +2190,7 @@ def verify_self_monitoring(ctx, test_name):
         mark_fail(
             ctx,
             f"[{test_name}] no '{database}' table readable within "
-            f"{OTEL_TIMEOUT_SECONDS:.0f}s - the collector never wrote its schema",
+            f"{OTEL_TIMEOUT_SECONDS:.0f}s - dfe-engine has not created the otel tables",
         )
         return
     landed = {table: count for table, count in counts.items() if count}
@@ -2075,6 +2268,19 @@ def compose_lifecycle(action, service):
     )
 
 
+# One compose lifecycle command, failing the test if it fails
+def lifecycle_step(*, action, ctx, service, test):
+    result = compose_lifecycle(action=action, service=service)
+    if result.returncode == 0:
+        return True
+    detail = ((result.stderr) or (result.stdout) or ("")).strip()
+    mark_fail(
+        ctx=ctx,
+        label=f"[{test.name}] could not {' '.join(action)} '{service}': {detail}",
+    )
+    return False
+
+
 # ------------------------------------------------------------------------------
 # On Kafka
 # - Whether the test's records travel through the broker, which owes an outage a
@@ -2098,7 +2304,7 @@ def stack_services(*, test: TestCase) -> list[str]:
 #   its own table unless `outage.sources` names data files of its own
 # ------------------------------------------------------------------------------
 def outage_records(test):
-    declared = test.outage.get("sources") or {test.table: test.data_file}
+    declared = (test.outage.sources) or ({test.table: test.data_file})
     events = {}
     for source, data_file in declared.items():
         path = PROJECT_DIR / data_file
@@ -2308,64 +2514,162 @@ def exit_time(service, timeout=10):
         time.sleep(0.2)
 
 
+# A service's /metrics text, None when it has no port or is down
+METRICS_PORTS = {
+    "dfe-archiver": ("DFE_ARCHIVER_PROMETHEUS_PORT", "9093"),
+    "dfe-loader": ("DFE_LOADER_PROMETHEUS_PORT", "9091"),
+    "dfe-receiver": ("DFE_RECEIVER_PROMETHEUS_PORT", "9090"),
+}
+
+
+def scrape_metrics(*, service):
+    port = METRICS_PORTS.get(service)
+    if port is None:
+        return None
+    try:
+        return http_get(timeout=5, url=f"http://localhost:{env_or(*port)}/metrics")
+    except (URLError, OSError) as problem:
+        LOGGER.debug(f"Could not scrape '{service}': {problem}")
+        return None
+
+
+# One metric's total on a service's /metrics, else None
+def scrape_metric(*, name, service):
+    exposition = scrape_metrics(service=service)
+    return (
+        None
+        if exposition is None
+        else _outage.metric_total(exposition=exposition, name=name)
+    )
+
+
+# Under a pause a graceful stop sends SIGTERM, thaws, then stops
+def take_down(*, backing, ctx, paused, test):
+    method = _outage.method_of(plan=test.outage)
+    if not (method.drains):
+        return lifecycle_step(
+            action=method.compose, ctx=ctx, service=backing, test=test
+        ), bool(paused)
+    if not (paused):
+        return lifecycle_step(
+            action=method.compose, ctx=ctx, service=backing, test=test
+        ), False
+    signalled = lifecycle_step(
+        action=("kill", "--signal", "SIGTERM"), ctx=ctx, service=backing, test=test
+    )
+    thawed = lifecycle_step(action=("unpause",), ctx=ctx, service=paused, test=test)
+    frozen = not (thawed)
+    return signalled and lifecycle_step(
+        action=method.compose, ctx=ctx, service=backing, test=test
+    ), frozen
+
+
 # ------------------------------------------------------------------------------
 # Break And Restore
-# - Takes the backing service down by the outage's method and always starts it
-#   again, returning an _outage.Outage once it is healthy, else None
+# - Pauses, takes down, thaws and starts as the plan says, always
+#   thawing and starting. Returns an _outage.Outage, else None
 # - `group` is the consumer group of a killed Kafka consumer, whose uncommitted
 #   records are read just before the kill
 # ------------------------------------------------------------------------------
-def break_and_restore(ctx, test, backing, seconds, load, group=None):
-    method = _outage.method_of(test.outage)
-    uncommitted = group_uncommitted(group) if (group) else None
+def break_and_restore(*, ctx, group=None, load, test):
+    plan = test.outage
+    backing = outage_service(name=plan.service)
+    paused = outage_service(name=plan.pause_service)
+    method = _outage.method_of(plan=plan)
+    started = time.time()
     issued = None
+    down_at = None
+    uncommitted = None
+    spool_at_peak = None
+    dropped_at_peak = None
+    froze = False
+    frozen = False
+    down = False
+    restarted = False
+    load.phase = "during"
     try:
-        load.phase = "during"
-        started = time.time()
-        down = compose_lifecycle(method.compose, backing)
-        if down.returncode == 0:
-            issued, returned = started, time.time()
-            down_at = exit_time(backing)
-            if down_at is None:
-                LOGGER.info(
-                    f"'{backing}' did not report when it exited; timing the outage "
-                    "from when the command returned"
+        try:
+            if paused:
+                froze = frozen = lifecycle_step(
+                    action=("pause",), ctx=ctx, service=paused, test=test
                 )
-                down_at = returned
+                if froze:
+                    LOGGER.info(
+                        f"'{paused}' paused, holding it for {plan.pause_seconds}s under load..."
+                    )
+                    time.sleep(plan.pause_seconds)
+            if (froze) or not (paused):
+                if plan.spool_service:
+                    spool_at_peak = container_contents(
+                        directory=plan.spool_path, service=plan.spool_service
+                    )
+                if plan.dead_letter_service:
+                    dropped_at_peak = scrape_metric(
+                        name=_outage.DEAD_LETTERS_DROPPED,
+                        service=plan.dead_letter_service,
+                    )
+                if group:
+                    uncommitted = group_uncommitted(group=group)
+                if backing:
+                    issued = time.time()
+                    down, frozen = take_down(
+                        backing=backing,
+                        ctx=ctx,
+                        paused=paused if frozen else "",
+                        test=test,
+                    )
+                    if down:
+                        down_at = exit_time(service=backing)
+                        if down_at is None:
+                            LOGGER.info(
+                                f"'{backing}' did not report when it exited; timing "
+                                "the outage from when the command returned"
+                            )
+                            down_at = time.time()
+        finally:
+            if frozen:
+                thawed = lifecycle_step(
+                    action=("unpause",), ctx=ctx, service=paused, test=test
+                )
+                frozen = not (thawed)
+        if down:
             LOGGER.info(
-                f"'{backing}' {method.done}; holding it down for {seconds}s under load..."
+                f"'{backing}' {method.done}; holding it down for {plan.seconds}s "
+                "under load..."
             )
-            time.sleep(seconds)
-        else:
-            detail = (down.stderr or down.stdout or "").strip()
-            mark_fail(
-                ctx,
-                f"[{test.name}] could not take '{backing}' down "
-                f"({' '.join(method.compose)}): {detail}",
-            )
+            time.sleep(plan.seconds)
     finally:
-        start = compose_lifecycle(["start"], backing)
+        if backing:
+            restarted = lifecycle_step(
+                action=("start",), ctx=ctx, service=backing, test=test
+            )
         load.phase = "after"
 
-    if start.returncode != 0:
-        detail = (start.stderr or start.stdout or "").strip()
-        mark_fail(ctx, f"[{test.name}] could not start '{backing}' again: {detail}")
+    paused_as_planned = not (paused) or (froze and not (frozen))
+    downed_as_planned = not (backing) or (down and restarted)
+    if not (paused_as_planned and downed_as_planned):
         return None
-    if issued is None:
-        return None
-    if not (wait_healthy(backing, OUTAGE_RECOVERY_TIMEOUT)):
-        mark_fail(
-            ctx,
-            f"[{test.name}] '{backing}' not healthy {OUTAGE_RECOVERY_TIMEOUT}s after "
-            "it was started again",
-        )
-        return None
+    for service in (name for name in (backing, paused) if name):
+        if not (wait_healthy(service=service, timeout=OUTAGE_RECOVERY_TIMEOUT)):
+            mark_fail(
+                ctx=ctx,
+                label=f"[{test.name}] '{service}' not healthy {OUTAGE_RECOVERY_TIMEOUT}s after "
+                "it was brought back",
+            )
+            return None
+    healthy = time.time()
     outage = _outage.Outage(
-        issued=issued, down=down_at, healthy=time.time(), uncommitted=uncommitted
+        issued=issued if issued is not None else started,
+        down=down_at if down_at is not None else started,
+        healthy=healthy,
+        uncommitted=uncommitted,
+        started=started,
+        spool_at_peak=spool_at_peak,
+        dropped_at_peak=dropped_at_peak,
     )
+    touched = " and ".join(f"'{name}'" for name in (backing, paused) if name)
     LOGGER.info(
-        f"'{backing}' healthy again {outage.healthy - outage.issued:.0f}s after it "
-        "went down"
+        f"{touched} healthy again {healthy - started:.0f}s after the outage began"
     )
     return outage
 
@@ -2374,8 +2678,8 @@ def break_and_restore(ctx, test, backing, seconds, load, group=None):
 # Verify Answers
 # - Every request gets an HTTP answer: a refusal is backpressure and passes,
 #   silence means nothing was there to refuse it
-# - `edge_down`, the (down, healthy) span of an outage of the service the load
-#   posts to, excuses only the requests that overlap it
+# - `edge_down`, the ingress outage, excuses a request sent in it
+#   and one in flight only after a kill. Refusals need one
 # ------------------------------------------------------------------------------
 def verify_answers(ctx, test, sent, edge_down=None):
     slowest = _outage.slowest_by_phase(sent)
@@ -2386,8 +2690,14 @@ def verify_answers(ctx, test, sent, edge_down=None):
             f" (slowest {slowest.get(phase, 0.0):.1f}s)"
         )
 
-    silent = _outage.unexplained_silence(sent, edge_down)
-    while_down = sum(1 for record in sent if record.status is None) - len(silent)
+    killed = not (_outage.method_of(plan=test.outage).drains)
+    excused, silent = _outage.unanswered(in_flight=killed, sent=sent, window=edge_down)
+    if excused:
+        LOGGER.info(
+            f"[{test.name}] {len(excused)} request(s) "
+            f"{'open' if killed else 'sent'} while the ingress was down got no "
+            "answer, which is allowed: nothing was there to answer them"
+        )
     if silent:
         by_phase = _outage.outcomes_by_phase(silent)
         where = "; ".join(
@@ -2399,27 +2709,38 @@ def verify_answers(ctx, test, sent, edge_down=None):
             ctx,
             f"[{test.name}] {len(silent)}/{len(sent)} requests got no HTTP answer ({where})",
         )
-    elif edge_down is not None:
-        refused = sum(1 for r in sent if r.status is not None and not (r.accepted))
-        mark_pass(
-            ctx,
-            f"[{test.name}] the receiver answered every request outside its own "
-            f"outage ({len(sent)} sent, {while_down} unanswered while it was down, "
-            f"{refused} refused, the rest accepted)",
-        )
     else:
-        refused = sum(1 for record in sent if not (record.accepted))
+        refused = sum(1 for record in sent if _outage.refused(record=record))
         mark_pass(
             ctx,
-            f"[{test.name}] the receiver answered all {len(sent)} requests "
-            f"({refused} refused, the rest accepted)",
+            f"[{test.name}] the receiver answered all {len(sent) - len(excused)} "
+            f"requests it was up for ({refused} refused, the rest accepted)",
         )
+
+    if test.outage.expect_refusals:
+        refused_during = Counter(
+            record.outcome
+            for record in sent
+            if record.phase == "during" and _outage.refused(record=record)
+        )
+        if refused_during:
+            answers = ", ".join(f"{o} x{n}" for o, n in refused_during.most_common())
+            mark_pass(
+                ctx=ctx,
+                label=f"[{test.name}] requests were refused while the outage ran ({answers})",
+            )
+        else:
+            mark_fail(
+                ctx=ctx,
+                label=f"[{test.name}] no request was refused while the outage ran, so no "
+                "answer was held for the frozen destination",
+            )
 
 
 # ------------------------------------------------------------------------------
 # Verify Outage Landing
-# - Every record for the test's table the receiver accepted, in any phase,
-#   reaches that table, duplicates allowed and counted
+# - Every good accepted record reaches the table, duplicates counted
+#   not failed. Returns {record: rows}, None when unreadable
 # ------------------------------------------------------------------------------
 def verify_outage_landing(ctx, test, sent):
     accepted = _outage.accepted_by_seq(sent, test.table)
@@ -2427,7 +2748,7 @@ def verify_outage_landing(ctx, test, sent):
         mark_fail(
             ctx, f"[{test.name}] the receiver accepted no record for '{test.table}'"
         )
-        return
+        return None
 
     def _render(rows):
         got = len(accepted.keys() & rows.keys()) if rows is not None else "unreadable"
@@ -2446,32 +2767,322 @@ def verify_outage_landing(ctx, test, sent):
             f"[{test.name}] no marker readable in '{test.database}.{test.table}', "
             "so landing could not be checked",
         )
-        return
+        return None
 
-    tally = _outage.landing(accepted, rows)
+    tally = _outage.landing(
+        accepted=accepted, phases=_outage.phase_by_seq(sent=sent), rows=rows
+    )
     LOGGER.info(
         f"[{test.name}] '{test.table}': sent "
         f"{sum(1 for record in sent if record.source == test.table)}, accepted "
         f"{tally.accepted}, landed {tally.landed}, lost {len(tally.lost)}, "
-        f"duplicate rows {tally.duplicates}, landed but never accepted "
+        f"duplicated {tally.duplicated} ({tally.duplicates} extra rows, by phase "
+        f"sent: {dict(tally.duplicated_by_phase)}), landed but never accepted "
         f"{tally.unaccepted}"
     )
     if tally.lost:
-        lost = Counter(accepted[seq] for seq in tally.lost)
-        LOGGER.error(f"    lost sequence numbers: {list(tally.lost)}")
+        LOGGER.info(f"    first lost sequence numbers: {list(tally.lost[:20])}")
+    judge_loss(
+        ctx=ctx, landing=tally, test=test, where=f"'{test.database}.{test.table}'"
+    )
+    return rows
+
+
+# The verdict on a lost accepted record, by the plan's `loss`
+def judge_loss(*, ctx, landing, test, where):
+    lost = len(landing.lost)
+    count = f"{lost}/{landing.accepted} accepted records never reached {where}"
+    mode = test.outage.loss
+    if mode == "forbidden":
+        if lost:
+            mark_fail(
+                ctx=ctx,
+                label=f"[{test.name}] {count} within {OUTAGE_SETTLE_TIMEOUT}s "
+                f"(by phase sent: {landing.lost_by_phase}; first: {landing.lost[:5]})",
+            )
+        else:
+            mark_pass(
+                ctx=ctx,
+                label=f"[{test.name}] all {landing.accepted} accepted records reached {where}",
+            )
+    elif mode == "tolerated":
+        LOGGER.info(f"[{test.name}] LOSS RECORDED, tolerated here: {count}")
+    elif lost:
+        mark_pass(
+            ctx=ctx,
+            label=f"[{test.name}] LOSS SHOWN, as this control requires: {count} "
+            f"(by phase sent: {landing.lost_by_phase})",
+        )
+    elif mode == "required":
+        mark_fail(
+            ctx=ctx,
+            label=f"[{test.name}] NON-DISCRIMINATING: the control lost nothing, so it cannot "
+            "show that this outage loses records when acknowledgements are off",
+        )
+    else:
+        mark_skip(
+            ctx=ctx,
+            label=f"[{test.name}] NON-DISCRIMINATING this run: the control lost nothing, "
+            "and it does not lose reliably",
+        )
+
+
+# What a service spooled to disk: reported, or judged per plan
+def verify_spool(*, before, ctx, landed, peak_contents, test):
+    plan = test.outage
+    after = container_files(directory=plan.spool_path, service=plan.spool_service)
+    where = f"'{plan.spool_path}' in '{plan.spool_service}'"
+    at_peak = (
+        None
+        if peak_contents is None
+        else {path: len(data) for path, data in peak_contents.items()}
+    )
+    readings = {"before the load": before, "mid-outage": at_peak, "at the end": after}
+    unread = [label for label, files in readings.items() if files is None]
+    if unread:
+        mark_fail(
+            ctx=ctx,
+            label=f"[{test.name}] could not read the spool {where} {', '.join(unread)}",
+        )
+        return
+
+    LOGGER.info(
+        f"[{test.name}] spool {where}: "
+        + "; ".join(
+            f"{len(files)} file(s), {sum(files.values())} bytes {label}"
+            for label, files in readings.items()
+        )
+    )
+    if plan.spool_must_replay:
+        verify_replay(
+            ctx=ctx, landed=landed, peak_contents=peak_contents, test=test, where=where
+        )
+    if not (plan.spool_must_stay_empty):
+        return
+    written = sorted(
+        set(_outage.grown(after=at_peak, before=before))
+        | set(_outage.grown(after=after, before=before))
+    )
+    if written:
         mark_fail(
             ctx,
-            f"[{test.name}] {len(tally.lost)}/{tally.accepted} accepted records never "
-            f"landed in '{test.database}.{test.table}' within {OUTAGE_SETTLE_TIMEOUT}s "
-            f"(by phase sent: {dict(lost)}; first: {list(tally.lost[:5])})",
+            f"[{test.name}] records were spooled under {where}, which this test "
+            f"requires to stay empty ({', '.join(written[:5])})",
+        )
+    else:
+        mark_pass(ctx=ctx, label=f"[{test.name}] nothing was spooled under {where}")
+
+
+# Every record the spool held at the signal lands after restart
+def verify_replay(*, ctx, landed, peak_contents, test, where):
+    spooled = set()
+    for data in ((peak_contents) or ({})).values():
+        spooled |= _outage.markers_in(data=data, prefix=test.marker)
+        spooled |= _outage.markers_in(
+            data=_outage.zstd_frames(data=data), prefix=test.marker
+        )
+    if landed is None:
+        mark_fail(
+            ctx=ctx,
+            label=f"[{test.name}] landing unreadable, so the replay is unchecked",
+        )
+        return
+    if not (spooled):
+        mark_fail(
+            ctx=ctx,
+            label=f"[{test.name}] the spool {where} held none of this load's records at the "
+            "signal, so nothing tested the replay",
+        )
+        return
+    unreplayed = sorted(spooled - landed.keys())
+    if unreplayed:
+        mark_fail(
+            ctx=ctx,
+            label=f"[{test.name}] {len(unreplayed)}/{len(spooled)} records the spool held at "
+            f"the signal never landed after the restart (first: {unreplayed[:5]})",
         )
     else:
         mark_pass(
             ctx,
-            f"[{test.name}] all {tally.accepted} accepted records landed in "
-            f"'{test.database}.{test.table}' (by phase sent: "
-            f"{dict(Counter(accepted.values()))})",
+            f"[{test.name}] all {len(spooled)} records the spool held at the signal "
+            "were replayed and landed",
         )
+
+
+# A file's bytes with any compression undone
+def readable_bytes(*, data, path):
+    if path.endswith(".gz"):
+        try:
+            return gzip.decompress(data)
+        except (OSError, EOFError):
+            return data
+    if path.endswith(".zst"):
+        return (_outage.zstd_frames(data=data)) or (data)
+    return data
+
+
+# Each accepted poison record is named in the files or counted
+def verify_dead_letters(*, ctx, dropped, landed, sent, test):
+    def _account():
+        lettered = set()
+        if plan.dead_letter_path:
+            contents = container_contents(
+                directory=plan.dead_letter_path, service=plan.dead_letter_service
+            )
+            if contents is None:
+                return None
+            for path, data in contents.items():
+                text = readable_bytes(data=data, path=path).decode(
+                    "utf-8", errors="replace"
+                )
+                lettered |= _outage.dead_letter_markers(ndjson=text, prefix=test.marker)
+        exposition = (scrape_metrics(service=plan.dead_letter_service)) or ("")
+        now = _outage.metric_total(
+            exposition=exposition, name=_outage.DEAD_LETTERS_DROPPED
+        )
+        rose = None
+        if (before, at_signal, now) != (None, None, None):
+            rose = (
+                ((at_signal) or (0.0)) - ((before) or (0.0)) + ((now) or (0.0))
+                if restarted
+                else ((now) or (0.0)) - ((before) or (0.0))
+            )
+        reasons = _outage.metric_by_label(
+            exposition=exposition, label="reason", name=_outage.DEAD_LETTERS_DROPPED
+        )
+        counted, gone = _outage.account_poison(
+            accepted=owed, dropped=rose, lettered=lettered, sent=poison_sent
+        )
+        return lettered & owed, counted, gone, rose, reasons
+
+    def _settled(got):
+        return got is not None and not (got[2])
+
+    plan = test.outage
+    poison = _outage.poison_by_seq(sent=sent)
+    poison_sent = sum(1 for record in sent if record.poison)
+    if not (poison):
+        mark_fail(
+            ctx=ctx,
+            label=f"[{test.name}] the receiver accepted no poison record, so nothing tested "
+            "the dead-letter path",
+        )
+        return
+    took = sorted(set(poison) & ((landed) or ({})).keys())
+    if took:
+        mark_fail(
+            ctx=ctx,
+            label=f"[{test.name}] the sink took {len(took)} poison record(s), so the poison "
+            f"data file is not refused by it (first: {took[:5]})",
+        )
+    owed = set(poison) - set(took)
+    before, at_signal = dropped
+    restarted = outage_service(name=plan.service) == plan.dead_letter_service
+
+    result = poll_until(
+        done=_settled,
+        interval=OUTAGE_POLL_SECONDS,
+        predicate=_account,
+        timeout=OUTAGE_POLL_SECONDS * 12,
+    )
+    where = f"'{plan.dead_letter_path}' in '{plan.dead_letter_service}'"
+    if result is None:
+        mark_fail(
+            ctx=ctx,
+            label=f"[{test.name}] the dead letters under {where} could not be read",
+        )
+        return
+    lettered, counted, gone, rose, reasons = result
+    metric = "not exported" if rose is None else f"rose {rose:.0f}"
+    LOGGER.info(
+        f"[{test.name}] poison: {poison_sent} sent, {len(poison)} accepted, "
+        f"{len(lettered)} in the dead-letter files"
+        f"{f' under {where}' if plan.dead_letter_path else ' (none configured)'}, "
+        f"{len(counted)} accounted for by {_outage.DEAD_LETTERS_DROPPED} ({metric}, "
+        f"by reason since the last start: {(reasons) or ('none')})"
+    )
+    if not (gone):
+        mark_pass(
+            ctx=ctx,
+            label=f"[{test.name}] every accepted poison record is accounted for, "
+            f"{len(lettered)} by name in the dead-letter files and {len(counted)} as "
+            "the only poison record sent, counted as dropped",
+        )
+    elif poison_sent == 1:
+        mark_fail(
+            ctx=ctx,
+            label=f"[{test.name}] the only poison record sent ({sorted(gone)[0]}) is gone "
+            "without a trace: not named in the dead-letter files, and "
+            f"{_outage.DEAD_LETTERS_DROPPED} did not rise ({metric})",
+        )
+    else:
+        mark_fail(
+            ctx=ctx,
+            label=f"[{test.name}] {len(gone)}/{len(poison)} accepted poison records are "
+            "gone without a trace: not named in the dead-letter files, and the drop "
+            f"count ({metric}) names no record, so it stands for one only when the "
+            f"load sent one poison record alone (first: {sorted(gone)[:5]})",
+        )
+
+
+# {record: lines naming it} across the archive, None if unread
+def archived_records(*, test):
+    plan = test.outage
+    contents = container_contents(
+        directory=plan.archive_path, service=plan.archive_services[0]
+    )
+    if contents is None:
+        return None
+    found = Counter()
+    for path, data in contents.items():
+        found += _outage.count_markers(
+            data=readable_bytes(data=data, path=path), prefix=test.marker
+        )
+    return dict(found)
+
+
+# Every accepted record is archived once the archivers stop
+def verify_archived(*, ctx, sent, test):
+    def _progress(got):
+        if got is None:
+            return "archive unreadable"
+        archived = len(set(accepted) & got.keys())
+        return f"{archived}/{len(accepted)} accepted records archived"
+
+    def _read():
+        return archived_records(test=test)
+
+    def _settled(got):
+        return got is not None and set(accepted) <= got.keys()
+
+    plan = test.outage
+    accepted = _outage.accepted_by_seq(sent=sent, source=test.table)
+    if not (accepted):
+        return
+    counts = poll_until(
+        done=_settled,
+        interval=OUTAGE_POLL_SECONDS * 2,
+        on_attempt=report_changes(render=_progress),
+        predicate=_read,
+        timeout=OUTAGE_SETTLE_TIMEOUT,
+    )
+    if (counts is None) or not (set(accepted) <= counts.keys()):
+        for service in plan.archive_services:
+            lifecycle_step(action=("stop",), ctx=ctx, service=service, test=test)
+        counts = archived_records(test=test)
+    where = f"the archive under '{plan.archive_path}'"
+    if counts is None:
+        mark_fail(ctx=ctx, label=f"[{test.name}] {where} could not be read")
+        return
+    landing = _outage.landing(
+        accepted=accepted, phases=_outage.phase_by_seq(sent=sent), rows=counts
+    )
+    LOGGER.info(
+        f"[{test.name}] archive: {landing.accepted} accepted, {landing.landed} archived, "
+        f"{len(landing.lost)} lost, {landing.duplicated} duplicated "
+        f"({landing.duplicates} extra copies)"
+    )
+    judge_loss(ctx=ctx, landing=landing, test=test, where=where)
 
 
 # ------------------------------------------------------------------------------
@@ -2610,23 +3221,30 @@ def verify_survivors(ctx, test, before, exited, since, stopped_at):
 #   through the broker), then the outage itself, returning every request sent
 #   and the _outage.Outage, None when no outage ran
 # ------------------------------------------------------------------------------
-def drive_outage(ctx, test, services, backing, ingest_url, group=None):
-    workers = int(test.outage.get("workers", OUTAGE_WORKERS))
-    interval = float(test.outage.get("interval", OUTAGE_INTERVAL_SECONDS))
+def drive_outage(*, ctx, group=None, ingest_url, services, test):
+    plan = test.outage
+    poison = []
+    if plan.poison_file:
+        lines = (
+            (PROJECT_DIR / plan.poison_file).read_text(encoding="utf-8").splitlines()
+        )
+        poison = [json.loads(line) for line in lines if line.strip()]
     load = _outage.SteadyLoad(
         url=ingest_url,
         prefix=test.marker,
         records=outage_records(test),
-        workers=workers,
-        interval=interval,
+        workers=plan.workers,
+        interval=plan.interval,
         timeout=OUTAGE_REQUEST_TIMEOUT,
+        poison=poison,
+        poison_every=plan.poison_every,
+        poison_limit=plan.poison_limit,
     )
-    seconds = int(test.outage.get("seconds", OUTAGE_DEFAULT_SECONDS))
     started = time.time()
     outage = None
     LOGGER.info(
-        f"Sending steady load to '{ingest_url}' ({workers} workers, {interval}s "
-        "between each one's requests)..."
+        f"Sending steady load to '{ingest_url}' ({plan.workers} workers, "
+        f"{plan.interval}s between each one's requests)..."
     )
     load.start()
     try:
@@ -2642,23 +3260,29 @@ def drive_outage(ctx, test, services, backing, ingest_url, group=None):
             if unreached:
                 mark_fail(
                     ctx,
-                    f"[{test.name}] the load never reached Kafka before '{backing}' "
-                    f"went down, so no outage was run: {'; '.join(unreached)}",
+                    f"[{test.name}] the load never reached Kafka, so no outage was "
+                    f"run: {'; '.join(unreached)}",
                 )
             else:
-                outage = break_and_restore(ctx, test, backing, seconds, load, group)
+                outage = break_and_restore(ctx=ctx, group=group, load=load, test=test)
             if outage is not None:
                 time.sleep(OUTAGE_TAIL_SECONDS)
         else:
             mark_fail(
                 ctx,
                 f"[{test.name}] nothing landed in '{test.database}.{test.table}' within "
-                f"{OUTAGE_READY_TIMEOUT}s of load, so the path was broken before "
-                f"'{backing}' went down",
+                f"{OUTAGE_READY_TIMEOUT}s of load, so the path was broken before the "
+                "outage",
             )
     finally:
         load.stop()
-    return load.sent(), outage
+    sent = load.sent()
+    elapsed = max(time.time() - started, 1.0)
+    LOGGER.info(
+        f"[{test.name}] load: {len(sent)} requests in {elapsed:.0f}s, "
+        f"{len(sent) / elapsed:.0f} req/s"
+    )
+    return sent, outage
 
 
 # ------------------------------------------------------------------------------
@@ -2703,12 +3327,13 @@ def verify_kill_caught(ctx, test, backing, sent, outage, group):
 #   answers, what a kill caught, landing, consumers (Kafka only) and survivors
 # ------------------------------------------------------------------------------
 def run_outage(ctx, test, services, ingest_url, ingest_service):
-    backing = outage_service(test.outage["service"])
-    method = _outage.method_of(test.outage)
+    plan = test.outage
+    backing = outage_service(name=plan.service)
+    method = _outage.method_of(plan=plan)
     # A killed Kafka consumer holds no request open, so what it caught is its lag.
     group = None
     killed_consumer = backing in services and backing != ingest_service
-    if not (method.drains) and on_kafka(test=test):
+    if backing and not (method.drains) and on_kafka(test=test):
         group = _sources.instance_group(service=backing, sources=test.sources)
         if group is None and killed_consumer:
             group = _outage.consumer_group(config=PROJECT_DIR / services[backing])
@@ -2722,35 +3347,80 @@ def run_outage(ctx, test, services, ingest_url, ingest_service):
             return
     survivors = [service for service in stack_services(test=test) if service != backing]
     before = {service: container_state(service) for service in survivors}
+    spool_before = (
+        container_files(directory=plan.spool_path, service=plan.spool_service)
+        if (plan.spool_service)
+        else None
+    )
+    dropped_before = (
+        scrape_metric(
+            name=_outage.DEAD_LETTERS_DROPPED, service=plan.dead_letter_service
+        )
+        if (plan.dead_letter_service)
+        else None
+    )
 
     since = time.time() - 1
+    sent = []
+    outage = None
     watcher = watch_exits(state.container_id for state in before.values())
     try:
-        sent, outage = drive_outage(ctx, test, services, backing, ingest_url, group)
+        sent, outage = drive_outage(
+            ctx=ctx, group=group, ingest_url=ingest_url, services=services, test=test
+        )
         print()
         edge_down = None
-        if outage is not None and backing == ingest_service:
+        if outage is not None and backing and backing == ingest_service:
             edge_down = (outage.issued, outage.healthy)
         verify_answers(ctx, test, sent, edge_down)
         if outage is not None:
-            if method.drains:
+            if not (backing):
+                pass
+            elif method.drains:
                 in_flight = _outage.overlapping(sent, outage.down, outage.down)
                 LOGGER.info(
                     f"[{test.name}] {len(in_flight)} request(s) out the instant "
                     f"'{backing}' exited"
                 )
-            else:
+            elif plan.loss == "forbidden":
                 verify_kill_caught(ctx, test, backing, sent, outage, group)
             print()
-            verify_outage_landing(ctx, test, sent)
+            landed = verify_outage_landing(ctx=ctx, sent=sent, test=test)
+            if plan.spool_service:
+                print()
+                verify_spool(
+                    before=spool_before,
+                    ctx=ctx,
+                    landed=landed,
+                    peak_contents=outage.spool_at_peak,
+                    test=test,
+                )
+            if plan.dead_letter_service:
+                print()
+                verify_dead_letters(
+                    ctx=ctx,
+                    dropped=(dropped_before, outage.dropped_at_peak),
+                    landed=landed,
+                    sent=sent,
+                    test=test,
+                )
             if on_kafka(test):
                 print()
                 verify_consumers(ctx, test, services)
     finally:
         exited = stop_watching(watcher)
     print()
-    stopped_at = outage.issued if outage else None
-    verify_survivors(ctx, test, before, exited, since, stopped_at)
+    verify_survivors(
+        before=before,
+        ctx=ctx,
+        exited=exited,
+        since=since,
+        stopped_at=outage.started if outage else None,
+        test=test,
+    )
+    if plan.archive_services and outage is not None:
+        print()
+        verify_archived(ctx=ctx, sent=sent, test=test)
 
 
 # ==============================================================================
@@ -2765,16 +3435,21 @@ def run_outage(ctx, test, services, ingest_url, ingest_service):
 # Engine Call
 # - One engine API request over the compose network, the way `make post` makes
 #   it, as (status, body) with status 0 and the reason when nothing answered
+# - `grant` is the (kind, name) of what a DELETE changes, for the re-auth grant an
+#   engine that guards it asks for
 # ------------------------------------------------------------------------------
 def engine_call(
     *,
+    grant: tuple[str, str] | None = None,
+    headers: dict[str, str] | None = None,
     method: str,
     path: str,
     payload: dict | None = None,
     timeout: int | None = None,
     token: str,
 ) -> tuple[int, typing.Any]:
-    url = f"{post._engine_base()}{path}"
+    base = post._engine_base()
+    url = f"{base}{path}"
     # Each helper keeps its own default when the caller names no timeout
     limit = {} if (timeout is None) else {"timeout": timeout}
     try:
@@ -2782,14 +3457,33 @@ def engine_call(
             return post._api_get_json(token=token, url=url, **limit)
         if method == "POST":
             return post._api_post_json(
-                payload=(payload) or ({}), token=token, url=url, **limit
+                headers=headers,
+                payload=(payload) or ({}),
+                token=token,
+                url=url,
+                **limit,
             )
         if method == "PUT":
             return post.api_put_json(
                 payload=(payload) or ({}), token=token, url=url, **limit
             )
+        if method == "DELETE" and grant is not None:
+            kind, name = grant
+            return post.with_grant(
+                base=base,
+                kind=kind,
+                password=admin_session(token=token).password,
+                send=lambda extra: post._api_delete_json(
+                    url,
+                    headers={**(headers or {}), **(extra or {})},
+                    token=token,
+                    **limit,
+                ),
+                target=name,
+                token=token,
+            )
         if method == "DELETE":
-            return post._api_delete(token=token, url=url, **limit), ""
+            return post._api_delete_json(url, headers=headers, token=token, **limit)
     except seed.ENGINE_FAULTS as error:
         return 0, str(error)
     raise ValueError(f"engine_call has no method {method!r}")
@@ -2956,7 +3650,7 @@ def send_detection_events(ctx, test, ingest_url, events, tenant):
     refused = []
     for label, body in bodies:
         try:
-            status = http_post(ingest_url, body)
+            status = http_post(body=body, url=ingest_url)
         except OSError:
             status = 0
         if status < 200 or status >= 300:
@@ -3000,15 +3694,12 @@ def send_detection_events(ctx, test, ingest_url, events, tenant):
 # - Asks for a run now, once the requested fire is past the last row's load
 #   time, so the queued window covers every event
 # ------------------------------------------------------------------------------
-def queue_detection_run(ctx, test, token, hunt, last_load_ms, trigger=None, by=None):
+def queue_detection_run(ctx, test, token, hunt, last_load_ms):
     time.sleep(_detection.queue_delay(last_load_ms=last_load_ms, now=time.time()))
-    if trigger is None:
-        status, body = engine_call(
-            method="POST", path=f"/hunts/{quote(hunt)}/run", token=token
-        )
-    else:
-        status, body = trigger()
-    by = by or f"POST /hunts/{hunt}/run"
+    status, body = engine_call(
+        method="POST", path=f"/hunts/{quote(hunt)}/run", token=token
+    )
+    by = f"POST /hunts/{hunt}/run"
     fire = _detection.queued_fire(status=status, body=body)
     if fire is None:
         mark_fail(
@@ -3117,7 +3808,13 @@ def remove_detection_objects(ctx, test, token, created):
     left = []
     for kind, name in created:
         path = f"{DETECTION_OBJECT_PATHS[kind]}/{quote(name)}"
-        deleted, _ = engine_call(method="DELETE", path=path, token=token)
+        headers = (
+            reauth_headers(token=token, account=name) if kind == "account" else None
+        )
+        grant = ("org", name) if kind == "organisation" else None
+        deleted, _ = engine_call(
+            grant=grant, headers=headers, method="DELETE", path=path, token=token
+        )
         status, _ = engine_call(method="GET", path=path, token=token)
         if status != 404:
             left.append(f"{kind} '{name}' (DELETE {deleted}, then GET {status})")
@@ -3226,9 +3923,36 @@ def run_detection(ctx, test, ingest_url):
 
 # ==============================================================================
 # Search Rule Tests
-# - The rule made from a HyperDX search in the console, the hunt added and
-#   triggered from the console's form, and the same exact-detections verdict
+# - The rule made from a dfe-hyperdx search in the console, the hunt added and
+#   added from the console's form, and the same exact-detections verdict
 # ==============================================================================
+
+
+# ------------------------------------------------------------------------------
+# Admin Session
+# - The token this run signed in with and the admin password it used, which the
+#   engine wants again to change an account
+# ------------------------------------------------------------------------------
+def admin_session(*, token):
+    return _reauth.Session(password=post._console_credential()[1], token=token)
+
+
+# ------------------------------------------------------------------------------
+# Reauth Headers
+# - The grant the engine wants before it creates or deletes an account, for the
+#   admin this run signed in as
+# - None when the engine cannot be reached, so the change reports that itself
+#   rather than aborting a cleanup
+# ------------------------------------------------------------------------------
+def reauth_headers(*, token, account):
+    try:
+        return _reauth.account_grant(
+            account=account,
+            base=post._engine_base(),
+            session=admin_session(token=token),
+        )
+    except seed.ENGINE_FAULTS:
+        return None
 
 
 # ------------------------------------------------------------------------------
@@ -3237,6 +3961,7 @@ def run_detection(ctx, test, ingest_url):
 #   the console's setup wizard holds every other page back for
 # - Each one this run had to make goes to the front of `created`, so the test
 #   removes it after the hunt and the rule; one that already existed stays
+# - On a fresh stack the seed's own org is named as yours, which the engine cannot un-name
 # ------------------------------------------------------------------------------
 def complete_setup(ctx, test, token, created):
     org = ensure_detection_org(ctx, test, token, created)
@@ -3245,18 +3970,39 @@ def complete_setup(ctx, test, token, created):
 
     status, setup = engine_call(method="GET", path="/auth/setup-status", token=token)
     pending = ((setup or {}).get("initial_setup") or {}).get("pending_steps") or []
+    if "organisations" in pending:
+        # The seed's own org, created and named the way `make orgs` does it. The
+        # engine cannot un-name your organisation, so a test org named here would
+        # stay and make `make orgs` refuse to replace it.
+        try:
+            seed.seed_your_org(
+                base=post._engine_base(), session=admin_session(token=token)
+            )
+        except (*seed.ENGINE_FAULTS, seed.SeedError) as error:
+            LOGGER.error(f"[{test.name}] naming your organisation failed: {error}")
     if "first_user" in pending:
         # A real account nobody signs in as: the password is minted and dropped.
         account = {
             "username": SETUP_FIRST_USER,
+            "groups": [SETUP_FIRST_GROUP],
             "password": secrets.token_urlsafe(24),
             "name": "E2E Analyst",
         }
-        made, _ = engine_call(
-            method="POST", path="/auth/accounts", payload=account, token=token
+        made, answer = engine_call(
+            headers=reauth_headers(token=token, account=SETUP_FIRST_USER),
+            method="POST",
+            path="/auth/accounts",
+            payload=account,
+            token=token,
         )
         if made in (200, 201):
             created.insert(0, ("account", SETUP_FIRST_USER))
+        else:
+            LOGGER.error(
+                f"[{test.name}] POST /auth/accounts returned "
+                f"{problem_code(answer=answer, status=made)}"
+            )
+    if pending:
         status, setup = engine_call(
             method="GET", path="/auth/setup-status", token=token
         )
@@ -3277,8 +4023,8 @@ def complete_setup(ctx, test, token, created):
 
 
 # ------------------------------------------------------------------------------
-# HyperDX Ready
-# - HyperDX answers the console's token and holds the source the search runs on
+# dfe-hyperdx Ready
+# - dfe-hyperdx answers the console's token and holds the source the search runs on
 # ------------------------------------------------------------------------------
 def hyperdx_ready(ctx, test, token):
     url = f"{post._hyperdx_base()}/sources"
@@ -3301,11 +4047,11 @@ def hyperdx_ready(ctx, test, token):
     if names is None or SEARCH_SOURCE not in names:
         mark_fail(
             ctx,
-            f"[{test.name}] HyperDX offered no '{SEARCH_SOURCE}' source within "
+            f"[{test.name}] dfe-hyperdx offered no '{SEARCH_SOURCE}' source within "
             f"{HYPERDX_READY_TIMEOUT}s (sources: {sorted(names or [])})",
         )
         return False
-    mark_pass(ctx, f"[{test.name}] HyperDX serves the '{SEARCH_SOURCE}' source")
+    mark_pass(ctx, f"[{test.name}] dfe-hyperdx serves the '{SEARCH_SOURCE}' source")
     return True
 
 
@@ -3410,7 +4156,7 @@ def open_console(ctx, test):
 # ------------------------------------------------------------------------------
 # Run Search Detection
 # - Seed, search, Create Rule, the stored rule, the hunt form, the first window,
-#   events, a run triggered from the console, the verdict and the cleanup
+#   events, a run queued through the engine API, the verdict and the cleanup
 # ------------------------------------------------------------------------------
 def run_search_detection(ctx, test, ingest_url, token):
     search = test.detection["from_search"]
@@ -3492,19 +4238,8 @@ def run_search_detection(ctx, test, ingest_url, token):
                 ctx, f"[{test.name}] the landed rows' _timestamp_load could not be read"
             )
             return
-        try:
-            queued = queue_detection_run(
-                ctx,
-                test,
-                token,
-                hunt,
-                last_load_ms,
-                trigger=lambda: console.trigger_hunt(hunt),
-                by="the console's Trigger On-Demand",
-            )
-        except _search_rule.ConsoleError as error:
-            mark_fail(ctx, f"[{test.name}] {error}")
-            return
+        # The console has no on-demand trigger, so the run goes through the engine API.
+        queued = queue_detection_run(ctx, test, token, hunt, last_load_ms)
         if not (await_detection_coverage(ctx, test, token, hunt, last_load_ms, queued)):
             return
         print()
@@ -3645,12 +4380,16 @@ def await_index(*, ctx: TestContext, test: TestCase) -> dict[str, list[str]] | N
     def _complete(found: dict[str, list[str]]) -> bool:
         return not (_sources.unindexed(found=found, sources=test.sources))
 
-    found = poll_until(
-        done=_complete,
-        interval=SOURCE_POLL_SECONDS,
-        predicate=functools.partial(_sources.indexed, sources=test.sources),
-        timeout=SOURCE_INDEX_TIMEOUT,
-    )
+    try:
+        found = poll_until(
+            done=_complete,
+            interval=SOURCE_POLL_SECONDS,
+            predicate=functools.partial(read_index, sources=test.sources),
+            timeout=SOURCE_INDEX_TIMEOUT,
+        )
+    except SuiteEnvError as problem:
+        mark_fail(ctx=ctx, label=f"[{test.name}] {problem}")
+        return None
     missing = _sources.unindexed(found=found, sources=test.sources)
     if not (missing):
         return found
@@ -3690,14 +4429,23 @@ def start_instances(
         mark_fail(ctx=ctx, label=f"[{test.name}] {'; '.join(plan.problems)}")
         return None
 
+    try:
+        pull_suite_env()
+    except SuiteEnvError as problem:
+        mark_fail(ctx=ctx, label=f"[{test.name}] {problem}")
+        return None
+
     fragment = TMP_DIR / f"docker-compose.{RUN_ID}.{test.name}.instances.yml"
-    # `extends` reads the committed service, never the dev override's local image
-    images = (
-        local_image_services(components=sorted(found))
-        if (DEV_OVERRIDE_FILE in files)
-        else {}
+    # `extends` reads the committed service, never the dev overlay, so an instance of an app the dev build made gets its local image here
+    built = (
+        overlay_components(path=DEV_OVERLAY_FILE)
+        if (str(DEV_OVERLAY_FILE) in files)
+        else []
     )
-    instances.write(images=images, instances=found, path=fragment)
+    images = local_image_services(components=sorted(set(found) & set(built)))
+    instances.write(
+        env_dir=SUITE_ENV_MIRROR, images=images, instances=found, path=fragment
+    )
     if not (run.swapped):
         run.compose_file = os.environ.get("COMPOSE_FILE")
         run.swapped = True
@@ -3910,12 +4658,16 @@ def remove_sources(*, ctx: TestContext, run: SourceRun, test: TestCase) -> None:
         status, _ = engine_call(method="GET", path=path, token=login.token)
         if status != 404:
             left.append(f"source {source.name!r} (DELETE {deleted}, then GET {status})")
-    listed = poll_until(
-        done=_gone,
-        interval=SOURCE_POLL_SECONDS,
-        predicate=functools.partial(_sources.indexed, sources=run.made),
-        timeout=SOURCE_INDEX_TIMEOUT,
-    )
+    try:
+        listed = poll_until(
+            done=_gone,
+            interval=SOURCE_POLL_SECONDS,
+            predicate=functools.partial(read_index, sources=run.made),
+            timeout=SOURCE_INDEX_TIMEOUT,
+        )
+    except SuiteEnvError as problem:
+        mark_fail(ctx=ctx, label=f"[{test.name}] {problem}")
+        return
     for app, names in sorted(listed.items()):
         index = f"env/{app}{instances.INDEX_SUFFIX}"
         left += [f"{name!r} still listed in {index!r}" for name in names]
@@ -3983,11 +4735,35 @@ def resolve_test_case(test_config, global_config):
             )
         services[svc_name] = override_path
 
-    outage = test_config.get("outage") or {}
-    if outage:
-        problems = _outage.config_problems(outage, OUTAGE_DEFAULT_SECONDS)
-        if problems:
-            error(f"[{test_name}] {'; '.join(problems)}")
+    outage = None
+    if test_config.get("outage"):
+        if not (isinstance(test_config["outage"], dict)):
+            error(msg=f"[{test_name}] 'outage' must be a mapping")
+        try:
+            outage = _outage.outage_plan(
+                default_interval=OUTAGE_INTERVAL_SECONDS,
+                default_seconds=OUTAGE_DEFAULT_SECONDS,
+                default_workers=OUTAGE_WORKERS,
+                outage=test_config["outage"],
+            )
+        except ValueError as problem:
+            error(msg=f"[{test_name}] {problem}")
+        named = {
+            "spool": [outage.spool_service],
+            "dead_letters": [outage.dead_letter_service],
+            "archive": list(outage.archive_services),
+        }
+        for key, names in named.items():
+            for name in names:
+                if name and name not in services:
+                    error(
+                        msg=f"[{test_name}] outage '{key}' reads '{name}', which "
+                        f"profile '{profile_name}' does not run"
+                    )
+        if outage.poison_file and not ((PROJECT_DIR / outage.poison_file).is_file()):
+            error(
+                msg=f"[{test_name}] poison data file '{outage.poison_file}' not found"
+            )
 
     detection = test_config.get("detection") or {}
     engine_environment = {}
@@ -4054,13 +4830,13 @@ def resolve_test_case(test_config, global_config):
                     f"{source.name!r}: {reason}"
                 )
         problems = _sources.target_problems(
-            outage_sources=(outage.get("sources")) or ({}),
+            outage_sources=(outage.sources if outage else None) or ({}),
             sources=sources,
             table=table,
         )
-        if outage:
+        if outage and outage.service:
             problems += _sources.outage_problems(
-                service=outage["service"], sources=sources
+                service=outage.service, sources=sources
             )
         if problems:
             error(msg=f"[{test_name}] {'; '.join(problems)}")
@@ -4122,12 +4898,22 @@ def run_test(ctx, mode, test, persistent_services):
     else:
         print(f"  - Data File: {test.data_file}")
     if test.outage:
-        seconds = test.outage.get("seconds", OUTAGE_DEFAULT_SECONDS)
-        method = _outage.method_of(test.outage)
-        workers = test.outage.get("workers", OUTAGE_WORKERS)
-        interval = test.outage.get("interval", OUTAGE_INTERVAL_SECONDS)
-        print(f"  - Outage: '{test.outage['service']}' {method.done}, down {seconds}s")
-        print(f"  - Load: {workers} workers, {interval}s between each one's requests")
+        plan = test.outage
+        if plan.pause_service:
+            print(f"  - Pause: '{plan.pause_service}' frozen for {plan.pause_seconds}s")
+        if plan.service:
+            method = _outage.method_of(plan=plan)
+            print(f"  - Outage: '{plan.service}' {method.done}, down {plan.seconds}s")
+        print(
+            f"  - Load: {plan.workers} workers, {plan.interval}s between each one's requests"
+        )
+        if plan.loss != "forbidden":
+            print(f"  - Loss: {plan.loss}")
+        if plan.poison_file:
+            limit = f", {plan.poison_limit} at most" if plan.poison_limit else ""
+            print(
+                f"  - Poison: one in {plan.poison_every}{limit} from {plan.poison_file}"
+            )
     if test.detection.get("from_search"):
         search = test.detection["from_search"]
         print(
@@ -4154,11 +4940,11 @@ def run_test(ctx, mode, test, persistent_services):
             database=test.database,
             loader_config=effective_services["dfe-loader"],
             own_tables={source.name for source in test.sources},
-            sources=(test.outage.get("sources")) or ({}),
+            sources=(test.outage.sources if test.outage else None) or ({}),
             table=test.table,
         )
 
-    # The apps reach Kafka through the compose anchor, and dfe-engine decides whether a bus exists from these too. Both follow this test's transport rather than make's
+    # The compose broker anchor and dfe-engine's bus settings follow this test's transport rather than make's
     os.environ.update(_sources.engine_transport(transport=test.transport))
 
     # Start the stack (Kafka profiles: infra first, create topics, then full stack)
@@ -4177,7 +4963,7 @@ def run_test(ctx, mode, test, persistent_services):
 
     # A service on another config tests another path, so nothing after it counts.
     print()
-    if not (verify_config_mounts(ctx, test)):
+    if not (verify_config_mounts(ctx, test, effective_services)):
         dump_logs()
         stack_down(keep_services=persistent_services or None)
         return
@@ -4203,6 +4989,30 @@ def run_test(ctx, mode, test, persistent_services):
     print("------------------------------------------------------------")
 
 
+# A known issue absorbs only answer and landing failures
+KNOWN_ISSUE_FAILURES = ("requests got no HTTP answer", "accepted records never reached")
+
+
+def settle_known_issue(*, ctx, failures_before, test):
+    issue = test.outage.known_issue
+    new = ctx.failures[failures_before:]
+    absorbed = [label for label in new if any(m in label for m in KNOWN_ISSUE_FAILURES)]
+    if absorbed:
+        del ctx.failures[failures_before:]
+        ctx.failures.extend(label for label in new if label not in absorbed)
+        ctx.failed -= len(absorbed)
+        mark_skip(
+            ctx=ctx,
+            label=f"[{test.name}] KNOWN ISSUE {issue}: {len(absorbed)} answer or landing "
+            "check(s) failed as expected",
+        )
+    elif not (new):
+        mark_fail(
+            ctx=ctx,
+            label=f"[{test.name}] passed, so {issue} looks fixed: remove its `known_issue`",
+        )
+
+
 # ------------------------------------------------------------------------------
 # Run Checks
 # - The test's own flow on a healthy stack: an outage, a detection or a send, then the stamp, topic, HTTP and self-monitoring checks it owes
@@ -4213,7 +5023,10 @@ def run_checks(
     ingest_service = "dfe-receiver"
     ingest_url = DFE_RECEIVER_INGEST_URL
     if test.outage:
+        failures_before = len(ctx.failures)
         run_outage(ctx, test, effective_services, ingest_url, ingest_service)
+        if test.outage.known_issue:
+            settle_known_issue(ctx=ctx, failures_before=failures_before, test=test)
     elif test.detection:
         run_detection(ctx, test, ingest_url)
     else:
@@ -4223,7 +5036,10 @@ def run_checks(
         # The archive volume outlives the stack, so an archiver is judged on what
         # it writes after this baseline, never on files an earlier run left.
         archive_baselines = {
-            service: (directory, archive_files(service, directory) or {})
+            service: (
+                directory,
+                (container_files(directory=directory, service=service)) or ({}),
+            )
             for service, directory in archive_targets(test, effective_services).items()
         }
         send_events(
@@ -4287,11 +5103,19 @@ def run_suite(ctx, mode, tests, persistent_services):
     if change:
         error(msg=f"Nothing was stopped: {change}")
     expected = expected_hashes(found)
+    project = found_project()
+    # A killed run leaves its suite project behind, holding the host ports and its old volumes.
+    suite_down(
+        _stack_state.suite_environ(os.environ, project=project)["COMPOSE_PROJECT_NAME"]
+    )
+    suite_project = None
     signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(128 + signum))
     try:
+        # Every service, ClickHouse too: the suite's own takes its host ports.
         if stack_is_up():
             print()
-            stack_down(persistent_services)
+            stack_down()
+        suite_project = isolate_suite(project)
 
         # Build only the DFE services the selected tests need, each source's app among them
         needed = set()
@@ -4302,7 +5126,7 @@ def run_suite(ctx, mode, tests, persistent_services):
         for test in tests:
             run_test(ctx, mode, test, persistent_services)
     finally:
-        put_back(ctx, found, expected)
+        put_back(ctx, found, expected, suite_project)
 
 
 # ==============================================================================

@@ -34,12 +34,9 @@ any particular digest exists.
 Paths checked:
 
 - registry: ``-f docker-compose.yml`` alone, the CI and production path.
-- dev: the same plus the auto-loaded ``docker-compose.override.yml``, the path
-  ``make dev`` takes.
-- live: dev plus ``docker-compose.live.yml``, the path ``make dev LIVE=1``
-  takes. Its ``${DFE_SRC_ROOT:?...}`` mounts are hard-fail by design, so the
-  placeholder injection covers that key the same way it covers image pins.
-- live-ui: dev plus the container-logs fragment and ``docker-compose.live-ui.yml``, the path ``make dev LIVE_UI=1`` takes. Its Node image and source mount are hard-fail keys too.
+- dev: the same plus the overlay a ``make dev`` build of every component writes, the path ``make dev`` takes.
+- live-ui: dev plus the container-logs fragment and ``compose/live-ui.yml``, the path ``make dev LIVE_UI=1`` takes. Its Node image and source mount are hard-fail by design, so the placeholder injection covers those keys the same way it covers image pins.
+- live-engine: dev plus the container-logs fragment and ``compose/live-engine.yml``, the path ``make dev LIVE_ENGINE=1`` takes. Its source mount is hard-fail the same way.
 - local: the registry path plus the overlay ``make dev LOCAL=...`` generates,
   rendered here for one representative component so the generator's output is
   checked, not just its source.
@@ -54,25 +51,18 @@ Beyond resolution, these semantic assertions ride along.
 - No service that gates on a health endpoint may carry a CPU ceiling under
   `_MIN_HEALTH_CPUS` -- see that constant for why a lower ceiling takes the
   endpoint dark while the data path keeps working.
-- The web-UI exposure dials must do what they claim: the bind scope moves every
-  UI port and nothing else, and each unpublish fragment drops that UI's ports and
-  no other service's. See `_UI_EXPOSURE`.
+- The web-UI exposure dials must do what they claim: the bind scope moves every UI port and nothing else, each opt-out in the fragment make writes drops that UI's ports and no other service's and the kill switch drops every infra UI's. See `_UI_EXPOSURE`.
 - The opt-in auth profile must gate without holes: no stack needs an OIDC setting
   to resolve, an armed profile moves every infra-UI origin behind a proxy, and
   the infra kill switch takes the proxies down with the UIs. See `_AUTH_PROXIES`.
 - No proxy config, plain or TLS, may add an identity header. See `_identity_stamp_failures`.
-- The committed override must repoint every service that runs a buildable
-  component's image, consumers included, or `make dev` runs two builds of one
-  component. See `_override_coverage_failures`.
+- The overlay a full `make dev` build writes must repoint every service that runs a buildable component's image, consumers included. Otherwise `make dev` runs two builds of one component. See `_dev_overlay_failures`.
 - The overlay `make dev LOCAL=...` generates must put the named component and its
   image consumers on `:local` and leave every other service on its registry pin.
   See `_local_overlay_failures`.
 - A generated per-source instance of a LOCAL app must run its `:local` image, which `extends` alone never gives it. See `_local_instance_failures`.
-- That overlay must describe THIS run: a build that builds nothing removes it
-  rather than leaving the previous run's. See `_overlay_staleness_failures`.
-- `make dev LOCAL=...` names its compose files explicitly instead of riding
-  COMPOSE_FILE, so it must still chain every overlay fragment that chain does.
-  See `_dev_path_fragment_failures`.
+- That overlay must describe THIS run: a LOCAL build that builds nothing removes it and a recorded one leaves it empty, rather than leaving the previous run's. See `_overlay_staleness_failures`.
+- `make dev` names its compose files explicitly instead of riding COMPOSE_FILE, so it must still chain every overlay fragment that chain does. See `_dev_path_fragment_failures`.
 - The builder's IMPLICIT_CONSUMERS must match the compose graph, or a `depends_on`
   edge added here silently stops `make dev` building an image the stack starts.
   See `_implicit_consumer_failures`.
@@ -84,15 +74,17 @@ Beyond resolution, these semantic assertions ride along.
   the collector's ack. See `_log_driver_failures`.
 - The release-check dial must reach every app under that app's own prefix, and
   resolve to `true` when .env sets nothing. See `_version_check_failures`.
-- Console TLS must change nothing until it is dialled on. Once on, it must move both proxies onto their TLS configs and the certificate and pin the network so the engine trusts dfe-proxy's address alone. See `_proxy_tls_mismatches`.
+- Console TLS must change nothing while it is dialled off. On, it must move both proxies and the three oauth2-proxy gates onto the certificate, the proxies onto their TLS configs and the gates onto https, publish the same ports as off, and pin the network so the engine trusts dfe-proxy's address alone. See `_proxy_tls_mismatches`.
 - Every path a pinned image declares as a VOLUME must be mounted from a named volume or a bind, and wherever the daemon holds the image, `_IMAGE_VOLUMES` must list exactly the paths it declares. See `_image_volume_drift`.
 - No committed service may carry a name a generated per-source instance can take.
   See `_instance_name_collisions`.
+- The engine's DFE_ENGINE_STACK_IMAGES must list exactly the DFE app images the stack runs, each by digest. See `_stack_images_mismatches`.
 - Every service dfe-engine renders, and every instance the generator declares,
   must read the custom env file the engine writes for it, last; no service may
   read one the engine does not write. See `_custom_env_mismatches`.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -110,20 +102,25 @@ sys.pycache_prefix = str(Path(__file__).resolve().parent.parent / ".tmp" / "pyca
 import _envoy  # noqa: E402
 import instances  # noqa: E402
 import proxy_tls  # noqa: E402
+import resolve_profile  # noqa: E402
 from _common import (  # noqa: E402
     COMPOSE_FILE,
-    COMPOSE_LIVE_FILE,
+    COMPOSE_LIVE_ENGINE_FILE,
     COMPOSE_LIVE_UI_FILE,
-    COMPOSE_OVERRIDE_FILE,
+    COMPOSE_PART_FILES,
+    CONFIG_CHECK_PREFIX,
     CUSTOM_ENV_SUFFIX,
     DOTENV_FILE,
     DOTENV_TEMPLATE,
+    ENGINE_COMPONENT,
     ENV_DIR,
     ENV_TEMPLATE_DIR,
     PER_SOURCE_APP_KEYS,
     REPO_ROOT,
     SERVICE_CONFIG_FILE,
+    SHARED_SOURCE_APPS,
     _dotenv_values,
+    _env_file,
     _parse_dotenv,
     _print,
     _required_compose_vars,
@@ -132,17 +129,20 @@ from build_dev_images import (  # noqa: E402
     IMPLICIT_CONSUMERS,
     buildable_components,
     local_image_services,
+    overlay_components,
     overlay_text,
 )
-from init import _render_secrets  # noqa: E402
+from init import GENERATED_SECRETS, _render_secrets  # noqa: E402
 
 # The overlay `make dev LOCAL=...` generates, rendered for dfe-engine because it
 # is the component with IMAGE_CONSUMERS followers. Written under .tmp so compose
 # resolves it relative to the repo like the shipped files.
 _LOCAL_SAMPLE = ["dfe-engine"]
 # The per-source app a LOCAL build names when its generated instances are checked
-_LOCAL_INSTANCE_SAMPLE = ["dfe-fetcher"]
+_LOCAL_INSTANCE_SAMPLE = ["dfe-transform-elastic"]
 _LOCAL_RENDER = REPO_ROOT / ".tmp" / "compose-check-local.yml"
+# The overlay a `make dev` build of every component writes
+_DEV_RENDER = REPO_ROOT / ".tmp" / "compose-check-dev.yml"
 # A stack service the builder cannot build, for the overlay staleness assertion.
 _UNBUILDABLE_SAMPLE = "kafka-ui"
 
@@ -157,15 +157,13 @@ _PATH_KEY_SUFFIXES = ("_ROOT", "_DIR", "_PATH")
 # Profiles are opt-in, so an unprofiled run checks almost nothing. `dfe` and
 # `core` carry the services this repo exists to ship.
 _BASE_PROFILES = ("clickhouse", "dfe", "core", "hyperdx", "kafka-ui", "otel")
-_KAFKA_BACKENDS = ("kafka-redpanda", "kafka-apache")
+_KAFKA_BACKENDS = ("kafka-apache", "kafka-redpanda")
+# The backend a model renders unless a caller adds the other
+_KAFKA_DEFAULT_BACKEND = resolve_profile.SERVICE_KAFKA_OPTIONS[
+    resolve_profile.SERVICE_KAFKA_DEFAULT
+]
 
-# Tokio sizes its worker pool from `available_parallelism()`, which reads the
-# cgroup CPU quota and FLOORS it. A ceiling under 2.0 therefore leaves a scalo
-# service with a single worker thread, and its synchronous Kafka poll loop owns
-# that thread -- so the operator surface (/livez, /readyz, /metrics) accepts
-# connections and answers none of them while the data path keeps working.
-# Observed on dfe-archiver at 1.5; see the x-limits-service comment in
-# docker-compose.yml for the A/B that proved it.
+# Under 2.0 CPUs tokio has one worker (docs/operating.md)
 #
 # Keyed off the health path rather than a service list so a service added later is
 # covered without anyone remembering this file exists. Both `*z` paths count: the
@@ -180,43 +178,42 @@ _HEALTH_PATHS = ("/livez", "/readyz")
 _RETIRED_HEALTH_PATHS = ("/healthz", "/health/live", "/health/ready", "/health/startup")
 
 # The web UIs the exposure dials govern, keyed by compose service: the class the
-# kill switch reads, and the fragment that unpublishes that UI. PRODUCT is the DFE
+# kill switch reads and the dial that unpublishes that UI. PRODUCT is the DFE
 # UI and the API it consumes; INFRA is the ops consoles DFE_INFRA_UIS_EXTERNAL
 # covers as a set. Every other published port is ingest or a backing service and
 # must not move when the UI dials do -- which is what `_ui_exposure_failures`
 # asserts.
 _UI_EXPOSURE: dict[str, tuple[str, str]] = {
-    "dfe-engine": ("product", "docker-compose.unpublish-engine-api.yml"),
-    "dfe-proxy": ("product", "docker-compose.unpublish-dfe-ui.yml"),
-    # HyperDX's ports sit on its proxy, never on the hyperdx container
-    "dfe-hyperdx-proxy": ("infra", "docker-compose.unpublish-hyperdx.yml"),
-    "kafka-ui": ("infra", "docker-compose.unpublish-kafbat.yml"),
+    "dfe-engine": ("product", "DFE_ENGINE_API_EXTERNAL"),
+    "dfe-proxy": ("product", "DFE_UI_EXTERNAL"),
+    # dfe-hyperdx's ports sit on its proxy, never on the dfe-hyperdx container
+    "dfe-hyperdx-proxy": ("infra", "DFE_HYPERDX_UI_EXTERNAL"),
+    "kafka-ui": ("infra", "DFE_KAFBAT_UI_EXTERNAL"),
 }
+_INFRA_KILL_SWITCH = "DFE_INFRA_UIS_EXTERNAL"
+# Every UI published and the auth profile off, so a case takes away only what it names
+_EXPOSED = {
+    "DFE_AUTH_RESOLVED": "false",
+    "DFE_ENGINE_API_EXTERNAL": "true",
+    "DFE_HYPERDX_UI_EXTERNAL": "true",
+    "DFE_INFRA_UIS_EXTERNAL": "true",
+    "DFE_KAFBAT_UI_EXTERNAL": "true",
+    "DFE_UI_EXTERNAL": "true",
+}
+# The fragment make writes from the exposure dials, one ports entry per service they change
+_UNPUBLISH_FRAGMENT = ".tmp/docker-compose.unpublish.yml"
 
 # The two addresses DFE_BIND_SCOPE resolves to, localhost first (the default).
 _BIND_SCOPE_ADDRS = ("127.0.0.1", "0.0.0.0")
 
 # The opt-in `auth` profile fronts each infra UI with oauth2-proxy. Keyed by the
-# UI service: the proxies that front it, and the fragment that unpublishes them.
-# One proxy per ORIGIN, because oauth2-proxy serves a single --http-address and
-# HyperDX is one UI across two.
+# UI service: the proxies that front it. One proxy per ORIGIN, because
+# oauth2-proxy serves a single --http-address and dfe-hyperdx is one UI across two.
 _AUTH_PROFILE = "auth"
-_AUTH_PROXIES: dict[str, tuple[tuple[str, ...], str]] = {
-    "dfe-hyperdx-proxy": (
-        ("oauth2-proxy-hyperdx", "oauth2-proxy-hyperdx-api"),
-        "docker-compose.unpublish-auth-hyperdx.yml",
-    ),
-    "kafka-ui": (
-        ("oauth2-proxy-kafbat",),
-        "docker-compose.unpublish-auth-kafbat.yml",
-    ),
+_AUTH_PROXIES: dict[str, tuple[str, ...]] = {
+    "dfe-hyperdx-proxy": ("oauth2-proxy-hyperdx", "oauth2-proxy-hyperdx-api"),
+    "kafka-ui": ("oauth2-proxy-kafbat",),
 }
-# The fragments the Makefile chains whenever the profile is armed: each infra UI
-# moves behind its proxy, so its own port stops reaching the host.
-_AUTH_DIRECT_FRAGMENTS = (
-    "docker-compose.unpublish-hyperdx.yml",
-    "docker-compose.unpublish-kafbat.yml",
-)
 # Settings the proxies read. Prefixes, because the rule they guard is that NO
 # stack needs any of them: compose interpolates before it filters by profile, so
 # one hard-fail key in a profiled service would make an OIDC issuer mandatory for
@@ -257,15 +254,17 @@ _FRAGMENT_DIALS = {
     "DFE_UI_EXTERNAL": "false",
     "DFE_ENGINE_API_EXTERNAL": "false",
     "DFE_PROXY_TLS": "true",
+    "DFE_RECEIVER_BEATS_PORT": "5044",
+    "DFE_RECEIVER_HTTPS_PORT": "8443",
+    "DFE_RECEIVER_SYSLOG_UDP_PORT": "1514",
+    "DFE_FETCHER_INPUT_DIR": "/srv/compose-check-input",
 }
-# Console TLS refuses to start beside the auth profile, so `make dev` runs once per side, each held to the chain its own dials produce. The TLS run also needs what that refusal and the TLS precheck look for: an https origin and a certificate pair openssl accepts.
+# `make dev` runs once per console TLS side, each held to the chain its own dials produce, because the TLS fragment and the plain-only receiver port key never chain together. The TLS run also needs what the TLS precheck looks for: an https origin and a certificate pair openssl accepts.
 _DEV_PATH_CERT_DIR = REPO_ROOT / ".tmp" / "compose-check-certs"
 _DEV_PATH_BIN_DIR = REPO_ROOT / ".tmp" / "compose-check-bin"
 _DEV_PATH_RUNS = {
-    "auth": {"DFE_PROXY_TLS": "false"},
-    "console TLS": {
-        "DFE_AUTH_ENABLED": "false",
-        "DFE_AUTH_RESOLVED": "false",
+    "console TLS off": {"DFE_PROXY_TLS": "false", "DFE_RECEIVER_HTTPS_PORT": ""},
+    "console TLS on": {
         "DFE_EXTERNAL_ORIGIN": "https://compose-check.invalid",
         "DFE_HYPERDX_APP_URL": "",
         "DFE_PROXY_CERT_DIR": f"./{_DEV_PATH_CERT_DIR.relative_to(REPO_ROOT)}",
@@ -275,19 +274,19 @@ _DEV_PATH_RUNS = {
 _DEV_SUBCOMMANDS = {"pull": ("pull",), "up": ("up", "-d")}
 
 # The engine refuses to start on an unset or shipped-default admin password unless
-# DFE_ENV names a dev posture, so a compose file that hands it one outside dev
+# DFE_ENGINE_ENV names a dev posture, so a compose file that hands it one outside dev
 # produces a container that crash-loops on boot. The posture list mirrors
-# dfe_engine.settings.is_dev_posture; compose's own `${DFE_ENV:-production}` default
+# dfe_engine.settings.is_dev_posture; compose's own `${DFE_ENGINE_ENV:-production}` default
 # is what makes the unset case a fault rather than a dev posture, so only a .env
 # that says `dev` gets to run on the shipped password.
 _ENGINE_SERVICE = "dfe-engine"
-_ADMIN_PASSWORD_KEY = "DFE_AUTH_LOCAL_ADMIN_PASSWORD"
-_POSTURE_KEY = "DFE_ENV"
+_ADMIN_PASSWORD_KEY = "DFE_ENGINE_AUTH_LOCAL_ADMIN_PASSWORD"
+_POSTURE_KEY = "DFE_ENGINE_ENV"
 _DEFAULT_PASSWORD = "changeme"
 _DEV_POSTURES = frozenset({"dev", "development", "local", "test", "ci"})
 # An env file compose loads INSTEAD of .env, so a case describes the whole input.
 _EMPTY_ENV_FILE = REPO_ROOT / ".tmp" / "compose-check-empty.env"
-# (label, DFE_ENV, admin password, must the rule flag it). The negative half: a
+# (label, DFE_ENGINE_ENV, admin password, must the rule flag it). The negative half: a
 # rule that flags nothing passes every stack, so the cases that must NOT flag are
 # checked as hard as the ones that must.
 _CREDENTIAL_CASES: tuple[tuple[str, str, str, bool], ...] = (
@@ -304,16 +303,12 @@ _CREDENTIAL_CASES: tuple[tuple[str, str, str, bool], ...] = (
 
 # Each service that dials ClickHouse from inside the stack, by the environment keys
 # carrying the host, HTTP port and native port it dials (None where it uses none).
-_CLICKHOUSE_DIALLERS: dict[str, tuple[str, str | None, str]] = {
-    "dfe-engine": (
-        "DFE_CLICKHOUSE_HOST",
-        "DFE_CLICKHOUSE_PORT",
-        "DFE_CLICKHOUSE_NATIVE_PORT",
-    ),
+_CLICKHOUSE_DIALLERS: dict[str, tuple[str, str | None, str | None]] = {
+    "dfe-engine": ("DFE_ENGINE_CLICKHOUSE_HOST", "DFE_ENGINE_CLICKHOUSE_PORT", None),
     "dfe-hunt-runner": (
-        "DFE_CLICKHOUSE_HOST",
-        "DFE_CLICKHOUSE_PORT",
-        "DFE_CLICKHOUSE_NATIVE_PORT",
+        "DFE_ENGINE_CLICKHOUSE_HOST",
+        "DFE_ENGINE_CLICKHOUSE_PORT",
+        None,
     ),
     "otel-collector": ("CLICKHOUSE_HOST", None, "CLICKHOUSE_PORT"),
 }
@@ -382,8 +377,7 @@ _CLICKHOUSE_DIAL_CASES: tuple[
     ),
 )
 
-# Services this project owns and therefore holds to that surface. hyperdx,
-# clickhouse, the brokers and kafka-ui are third-party and keep their own.
+# Services this project owns, held to that surface
 _DFE_OWNED_SERVICES = {
     "dfe-archiver",
     "dfe-engine",
@@ -396,19 +390,23 @@ _DFE_OWNED_SERVICES = {
     "dfe-ui",
 }
 
+# The DFE services whose image ships curl, and the probe tools the other images lack.
+_IMAGES_WITH_CURL = {"dfe-engine"}
+_PROBE_TOOLS = ("curl", "wget")
+
 # Each app reads the release-check dial under its own scalo prefix, and scalo-py reads it bare.
 # dfe-ui and the hunt runner start no check.
 _VERSION_CHECK_ENABLED_KEY = "DFE_VERSION_CHECK_ENABLED"
 _VERSION_CHECK_ID_KEY = "DFE_VERSION_CHECK_SEND_INSTANCE_ID"
 _VERSION_CHECK_PREFIXES = {
-    "dfe-archiver": "ARCHIVER_",
+    "dfe-archiver": "DFE_ARCHIVER_",
     "dfe-engine": "",
     "dfe-fetcher": "DFE_FETCHER_",
     "dfe-loader": "DFE_LOADER_",
     "dfe-receiver": "DFE_RECEIVER_",
     "dfe-transform-elastic": "DFE_TRANSFORM_ELASTIC_",
-    "dfe-transform-vector": "DFE_TRANSFORM_",
-    "dfe-transform-vrl": "DFE_TRANSFORM_",
+    "dfe-transform-vector": "DFE_TRANSFORM_VECTOR_",
+    "dfe-transform-vrl": "DFE_TRANSFORM_VRL_",
 }
 _NO_VERSION_CHECK = {"dfe-ui"}
 # (label, dial values, what every app must resolve to). The defaults case is the one that matters: the dial opts out and never defaults off.
@@ -425,7 +423,7 @@ _VERSION_CHECK_CASES: tuple[tuple[str, dict[str, str], tuple[str, str]], ...] = 
 
 # The fragment the Makefile chains to ship container stdout to the collector, and
 # the driver options each shipped service needs, with what breaks without one.
-_CONTAINER_LOGS_FRAGMENT = "docker-compose.container-logs.yml"
+_CONTAINER_LOGS_FRAGMENT = "compose/container-logs.yml"
 _LOG_DRIVER_OPTIONS = {
     "fluentd-async": (
         "Docker refuses to create the container while the collector is not listening"
@@ -437,7 +435,7 @@ _LOG_DRIVER_OPTIONS = {
 }
 
 # The fragment the Makefile chains under DFE_PROXY_TLS=true and each proxy it moves, by its (plain, TLS) config file.
-_TLS_FRAGMENT = "docker-compose.tls.yml"
+_TLS_FRAGMENT = "compose/tls.yml"
 _TLS_PROXY_CONFIGS = {
     "dfe-hyperdx-proxy": ("config/proxy/hyperdx.yaml", "config/proxy/hyperdx.tls.yaml"),
     "dfe-proxy": ("config/proxy/envoy.yaml", "config/proxy/envoy.tls.yaml"),
@@ -445,8 +443,31 @@ _TLS_PROXY_CONFIGS = {
 _TLS_FORWARDING_PROXY = "dfe-proxy"
 _ENVOY_CONFIG_TARGET = "/etc/envoy/envoy.yaml"
 _ENVOY_CERT_TARGET = "/etc/envoy/certs"
+# The oauth2-proxy gates the fragment gives an https listener on the console's pair, with what each reads on either side of the dial. None is a key the plain side leaves unset.
+_OAUTH2_TLS_PROXIES = (
+    "oauth2-proxy-hyperdx",
+    "oauth2-proxy-hyperdx-api",
+    "oauth2-proxy-kafbat",
+)
+_OAUTH2_CERT_TARGET = "/etc/oauth2-proxy/certs"
+_OAUTH2_PLAIN_ENV = {
+    "OAUTH2_PROXY_COOKIE_SECURE": "false",
+    "OAUTH2_PROXY_HTTP_ADDRESS": "0.0.0.0:4180",
+    "OAUTH2_PROXY_HTTPS_ADDRESS": None,
+    "OAUTH2_PROXY_TLS_CERT_FILE": None,
+    "OAUTH2_PROXY_TLS_KEY_FILE": None,
+    "OAUTH2_PROXY_TLS_MIN_VERSION": None,
+}
+_OAUTH2_TLS_ENV = {
+    "OAUTH2_PROXY_COOKIE_SECURE": "true",
+    "OAUTH2_PROXY_HTTP_ADDRESS": "127.0.0.1:4180",
+    "OAUTH2_PROXY_HTTPS_ADDRESS": "0.0.0.0:4180",
+    "OAUTH2_PROXY_TLS_CERT_FILE": f"{_OAUTH2_CERT_TARGET}/console.crt",
+    "OAUTH2_PROXY_TLS_KEY_FILE": f"{_OAUTH2_CERT_TARGET}/console.key",
+    "OAUTH2_PROXY_TLS_MIN_VERSION": "TLS1.3",
+}
 _TLS_CERT_DIR = "./compose-check-tls-certs"
-_TRUSTED_PROXIES_KEY = "DFE_API_FORWARDED_ALLOW_IPS"
+_TRUSTED_PROXIES_KEY = "DFE_ENGINE_API_FORWARDED_ALLOW_IPS"
 # None of these is a default, so a render that ignored a dial and used a literal fails.
 _TLS_SUBNET = "10.231.7.0/24"
 _TLS_USER = {"DFE_DEV_GID": "4343", "DFE_DEV_UID": "4242"}
@@ -460,6 +481,7 @@ _IMAGE_VOLUMES: dict[str, tuple[str, ...]] = {
     "hyperdx-documentdb": ("/data",),
     "kafka-apache": ("/etc/kafka/secrets", "/mnt/shared/config", "/var/lib/kafka/data"),
     "kafka-redpanda": ("/var/lib/redpanda/data",),
+    "kafka-redpanda-config": ("/var/lib/redpanda/data",),
 }
 # The VOLUME paths one image ref declares, or None when the daemon does not hold it.
 type _Inspect = Callable[[str], frozenset[str] | None]
@@ -480,7 +502,18 @@ def _first_start_dotenv() -> dict[str, str]:
     if DOTENV_FILE.is_file():
         return _dotenv_values()
     template = DOTENV_TEMPLATE.read_text(encoding="utf-8", errors="replace")
-    return _parse_dotenv(text=_render_secrets(text=template))
+    return _parse_dotenv(
+        text=_render_secrets(keys=GENERATED_SECRETS[DOTENV_FILE.name], text=template)
+    )
+
+
+def _first_start_engine_env() -> str | None:
+    """The env/engine.env `make init` would write rendered in memory, None when this checkout has its own."""
+    if _env_file(component=ENGINE_COMPONENT).is_file():
+        return None
+    name = f"{ENGINE_COMPONENT}.env"
+    template = (ENV_TEMPLATE_DIR / name).read_text(encoding="utf-8", errors="replace")
+    return _render_secrets(keys=GENERATED_SECRETS[name], text=template)
 
 
 def _check_env() -> tuple[dict[str, str], list[str]]:
@@ -491,14 +524,9 @@ def _check_env() -> tuple[dict[str, str], list[str]]:
     """
     env = {**_first_start_dotenv(), **os.environ}
     injected = []
-    # Discover across every shipped compose file, not just docker-compose.yml: the live overlays declare their own hard-fail keys (DFE_SRC_ROOT, DFE_UI_NODE_IMAGE).
+    # Discover across the live overlays too, which declare their own hard-fail keys (DFE_SRC_ROOT, DFE_UI_NODE_IMAGE)
     required = _required_compose_vars(
-        files=(
-            COMPOSE_FILE,
-            COMPOSE_OVERRIDE_FILE,
-            COMPOSE_LIVE_FILE,
-            COMPOSE_LIVE_UI_FILE,
-        )
+        files=(COMPOSE_FILE, COMPOSE_LIVE_ENGINE_FILE, COMPOSE_LIVE_UI_FILE)
     )
     for name in sorted(required):
         if not (env.get(name, "").strip()):
@@ -557,6 +585,29 @@ def _retired_health_failures(*, config: dict) -> list[str]:
     return failures
 
 
+def _absent_probe_failures(*, config: dict) -> list[str]:
+    """Return one message per DFE service whose healthcheck runs curl or wget.
+
+    Only dfe-engine's Python image ships curl. The Rust apps and dfe-ui ship
+    neither, so a probe that execs one fails on every run and the container
+    reads unhealthy for good while it serves traffic.
+    """
+    failures = []
+    for name, service in sorted(config.get("services", {}).items()):
+        if name not in _DFE_OWNED_SERVICES or name in _IMAGES_WITH_CURL:
+            continue
+        words = " ".join(
+            str(part) for part in service.get("healthcheck", {}).get("test") or []
+        ).split()
+        failures.extend(
+            f"{name}: healthcheck runs {tool}, which the image does not ship; "
+            "probe with bash's /dev/tcp or the runtime's own client"
+            for tool in _PROBE_TOOLS
+            if tool in words
+        )
+    return failures
+
+
 def _config_json(
     *,
     env: dict[str, str],
@@ -585,7 +636,7 @@ def _config_json(
         cmd += ["-f", path]
     if fragment is not None:
         cmd += ["-f", "-"]
-    for profile in [*_BASE_PROFILES, _KAFKA_BACKENDS[0], *extra_profiles]:
+    for profile in [*_BASE_PROFILES, _KAFKA_DEFAULT_BACKEND, *extra_profiles]:
         cmd += ["--profile", profile]
     cmd += ["config", "--format", "json"]
     result = subprocess.run(
@@ -603,10 +654,53 @@ def _config_json(
     return json.loads(result.stdout)
 
 
+def _scratch_config(
+    *,
+    env: dict[str, str],
+    env_file: Path | None = None,
+    env_files: dict[str, str],
+    extra_profiles: tuple[str, ...] = (),
+    fragment: str | None = None,
+) -> dict | None:
+    """Return `_config_json` of a copy of the compose file in a scratch directory whose env/ holds `env_files`, text by file name.
+
+    So nothing planted lands in this checkout's env/. A copy, because Compose resolves an extended service's paths against the file that declares it.
+    """
+    with tempfile.TemporaryDirectory() as scratch:
+        compose = Path(scratch) / COMPOSE_FILE.name
+        shutil.copyfile(COMPOSE_FILE, compose)
+        # The files it extends or includes, at the same paths relative to it
+        for part in COMPOSE_PART_FILES:
+            copy = Path(scratch) / part.relative_to(REPO_ROOT)
+            copy.parent.mkdir(exist_ok=True)
+            shutil.copyfile(dst=copy, src=part)
+        env_dir = Path(scratch) / ENV_DIR.name
+        env_dir.mkdir()
+        for name, text in env_files.items():
+            (env_dir / name).write_text(text, encoding="utf-8", newline="\n")
+        return _config_json(
+            env=env,
+            env_file=env_file,
+            extra_profiles=extra_profiles,
+            files=[str(compose)],
+            fragment=fragment,
+        )
+
+
 def _published(*, config: dict, service: str) -> list[tuple[str, str]]:
     """Return the (host_ip, published port) pairs one service maps onto the host."""
     ports = config.get("services", {}).get(service, {}).get("ports") or []
     return [(str(p.get("host_ip", "")), str(p.get("published", ""))) for p in ports]
+
+
+def _unpublish_fragment(*, dials: dict[str, str]) -> tuple[str, str]:
+    """Return the unpublish fragment make writes for these dials, empty with the reason when it writes none."""
+    chain, error = _compose_chain(variables=dials)
+    if error:
+        return "", f"`make {_COMPOSE_FILE_GOAL}` failed:\n{error}"
+    if _UNPUBLISH_FRAGMENT not in chain:
+        return "", f"make chains no {_UNPUBLISH_FRAGMENT!r}"
+    return (REPO_ROOT / _UNPUBLISH_FRAGMENT).read_text(encoding="utf-8"), ""
 
 
 def _ui_exposure_failures(*, env: dict[str, str]) -> tuple[list[str], int]:
@@ -618,7 +712,7 @@ def _ui_exposure_failures(*, env: dict[str, str]) -> tuple[list[str], int]:
     - the bind scope moves every UI port to the chosen address;
     - it moves nothing else, so ingest and backing-service ports keep the audience
       they were given;
-    - each unpublish fragment drops exactly its own UI's ports.
+    - each opt-out in the fragment make writes drops exactly its own UI's ports and the kill switch exactly the infra class's.
     """
     failures: list[str] = []
     made = 0
@@ -662,23 +756,33 @@ def _ui_exposure_failures(*, env: dict[str, str]) -> tuple[list[str], int]:
                 "-- ingest and backing services keep their own audience"
             )
 
-    for service, (ui_class, fragment) in sorted(_UI_EXPOSURE.items()):
-        if not ((REPO_ROOT / fragment).is_file()):
-            failures.append(
-                f"{fragment} is missing -- {service} has no {ui_class} opt-out"
-            )
+    infra = {
+        name for name, (ui_class, _) in _UI_EXPOSURE.items() if ui_class == "infra"
+    }
+    cases = {
+        f"{_INFRA_KILL_SWITCH}=false": (
+            {**_EXPOSED, _INFRA_KILL_SWITCH: "false"},
+            infra,
+        )
+    }
+    for service, (_, dial) in _UI_EXPOSURE.items():
+        cases[f"{dial}=false"] = ({**_EXPOSED, dial: "false"}, {service})
+    for label, (dials, dark) in sorted(cases.items()):
+        fragment, problem = _unpublish_fragment(dials=dials)
+        if problem:
+            failures.append(f"{label}: {problem}")
             continue
-        config = _config_json(env=env, files=[*base, fragment])
+        config = _config_json(env=env, files=base, fragment=fragment)
         if config is None:
-            failures.append(f"{fragment} did not resolve on top of the base path")
+            failures.append(f"{label}: the unpublish fragment did not resolve")
             continue
         for other in sorted(_UI_EXPOSURE):
             made += 1
             bound = _published(config=config, service=other)
-            if other == service and bound:
-                failures.append(f"{fragment}: {service} still publishes {bound}")
-            elif other != service and not (bound):
-                failures.append(f"{fragment}: it also unpublished {other}")
+            if other in dark and bound:
+                failures.append(f"{label}: {other} still publishes {bound}")
+            elif other not in dark and not (bound):
+                failures.append(f"{label}: it also unpublished {other}")
     return failures, made
 
 
@@ -714,15 +818,20 @@ def _auth_exposure_failures(*, env: dict[str, str]) -> tuple[list[str], int]:
         )
 
     armed_env = {**env, **_AUTH_ENV, "DFE_UI_BIND_HOST": addr}
+    armed = {**_EXPOSED, "DFE_AUTH_RESOLVED": "true"}
+    fragment, problem = _unpublish_fragment(dials=armed)
+    if problem:
+        return ([f"the {_AUTH_PROFILE} profile armed: {problem}"], made)
     on = _config_json(
         env=armed_env,
-        files=[*base, *_AUTH_DIRECT_FRAGMENTS],
         extra_profiles=(_AUTH_PROFILE,),
+        files=base,
+        fragment=fragment,
     )
     if on is None:
         return ([f"the {_AUTH_PROFILE} profile path did not resolve"], made)
 
-    for ui, (proxies, _) in sorted(_AUTH_PROXIES.items()):
+    for ui, proxies in sorted(_AUTH_PROXIES.items()):
         made += 2
         if _published(config=on, service=ui):
             failures.append(
@@ -754,18 +863,20 @@ def _auth_exposure_failures(*, env: dict[str, str]) -> tuple[list[str], int]:
                 f"{service}: the {_AUTH_PROFILE} profile moved a product UI port"
             )
 
+    fragment, problem = _unpublish_fragment(
+        dials={**armed, _INFRA_KILL_SWITCH: "false"}
+    )
+    if problem:
+        return (failures + [f"the killed-infra auth path: {problem}"], made)
     killed = _config_json(
         env=armed_env,
-        files=[
-            *base,
-            *_AUTH_DIRECT_FRAGMENTS,
-            *(fragment for _, fragment in _AUTH_PROXIES.values()),
-        ],
         extra_profiles=(_AUTH_PROFILE,),
+        files=base,
+        fragment=fragment,
     )
     if killed is None:
         return (failures + ["the killed-infra auth path did not resolve"], made)
-    for ui, (proxies, _) in sorted(_AUTH_PROXIES.items()):
+    for proxies in _AUTH_PROXIES.values():
         for proxy in proxies:
             made += 1
             if _published(config=killed, service=proxy):
@@ -830,7 +941,9 @@ def _health_cpu_failures(*, env: dict[str, str], files: list[str]) -> list[str]:
     if config is None:
         return []
 
-    failures = _retired_health_failures(config=config)
+    failures = _retired_health_failures(config=config) + _absent_probe_failures(
+        config=config
+    )
     for name, service in sorted(config.get("services", {}).items()):
         test = service.get("healthcheck", {}).get("test") or []
         if not (any(path in str(part) for part in test for path in _HEALTH_PATHS)):
@@ -848,40 +961,37 @@ def _health_cpu_failures(*, env: dict[str, str], files: list[str]) -> list[str]:
     return failures
 
 
-def _render_local_overlay() -> None:
-    """Render the `make dev LOCAL=...` overlay for the sample component, uncommitted."""
+def _render_dev_overlays() -> None:
+    """Render the overlays `make dev` writes, for every component and for LOCAL's sample, uncommitted."""
     _LOCAL_RENDER.parent.mkdir(parents=True, exist_ok=True)
+    _DEV_RENDER.write_text(
+        data=overlay_text(components=buildable_components()),
+        encoding="utf-8",
+        newline="\n",
+    )
     _LOCAL_RENDER.write_text(
-        overlay_text(_LOCAL_SAMPLE), encoding="utf-8", newline="\n"
+        data=overlay_text(components=_LOCAL_SAMPLE), encoding="utf-8", newline="\n"
     )
 
 
 def _paths() -> list[tuple[str, list[str]]]:
     """Return the (label, compose file list) pairs we ship and therefore must check."""
-    for shipped in (COMPOSE_OVERRIDE_FILE, COMPOSE_LIVE_FILE, COMPOSE_LIVE_UI_FILE):
-        if not (shipped.is_file()):
-            # Not a skip. Every overlay here is committed (`make dev` auto-loads the override, `make dev LIVE=1` and `LIVE_UI=1` chain the live files), so an absence means that path is broken, not absent. Skipping would shrink the coverage while still printing "All compose paths resolve".
+    live_engine = str(COMPOSE_LIVE_ENGINE_FILE.relative_to(REPO_ROOT))
+    live_ui = str(COMPOSE_LIVE_UI_FILE.relative_to(REPO_ROOT))
+    for overlay in (COMPOSE_LIVE_ENGINE_FILE, COMPOSE_LIVE_UI_FILE):
+        if not (overlay.is_file()):
+            # Not a skip: `make dev` chains it, so an absence means that path is broken. Skipping would shrink the coverage while still printing "All compose paths resolve"
             raise FileNotFoundError(
-                f"{shipped.name} is missing -- it is committed and used by "
-                "`make dev`, so that path cannot be checked"
+                f"{str(overlay.relative_to(REPO_ROOT))!r} is missing: it is committed and used by `make dev`, so "
+                "that path cannot be checked"
             )
+    dev = [COMPOSE_FILE.name, str(_DEV_RENDER.relative_to(REPO_ROOT))]
     return [
         ("registry", [COMPOSE_FILE.name]),
-        ("dev", [COMPOSE_FILE.name, COMPOSE_OVERRIDE_FILE.name]),
-        (
-            "live",
-            [COMPOSE_FILE.name, COMPOSE_OVERRIDE_FILE.name, COMPOSE_LIVE_FILE.name],
-        ),
+        ("dev", dev),
         # With the container-logs fragment ahead of it, as `make dev` chains it, so the overlay's logging reset is rendered against the fluentd driver it undoes.
-        (
-            "live-ui",
-            [
-                COMPOSE_FILE.name,
-                COMPOSE_OVERRIDE_FILE.name,
-                _CONTAINER_LOGS_FRAGMENT,
-                COMPOSE_LIVE_UI_FILE.name,
-            ],
-        ),
+        ("live-ui", [*dev, _CONTAINER_LOGS_FRAGMENT, live_ui]),
+        ("live-engine", [*dev, _CONTAINER_LOGS_FRAGMENT, live_engine]),
         ("local", [COMPOSE_FILE.name, str(_LOCAL_RENDER.relative_to(REPO_ROOT))]),
     ]
 
@@ -890,7 +1000,7 @@ def _credential_fault(*, config: dict) -> str:
     """Return why the engine's admin credential is unusable, or empty when it is fine."""
     service = config.get("services", {}).get(_ENGINE_SERVICE, {})
     environment = service.get("environment") or {}
-    # Engine contract: settings.is_dev_posture strips and lowercases DFE_ENV, and
+    # Engine contract: settings.is_dev_posture strips and lowercases DFE_ENGINE_ENV, and
     # auth.bootstrap.default_credentials_in_use strips the password before comparing.
     posture = str(environment.get(_POSTURE_KEY) or "").strip().lower()
     password = str(environment.get(_ADMIN_PASSWORD_KEY) or "").strip()
@@ -992,7 +1102,12 @@ def _credential_failures(*, env: dict[str, str]) -> tuple[list[str], int]:
     """
     failures: list[str] = []
     made = 1
-    live = _config_json(env=env, files=[COMPOSE_FILE.name])
+    engine_env = _first_start_engine_env()
+    live = (
+        _config_json(env=env, files=[COMPOSE_FILE.name])
+        if engine_env is None
+        else _scratch_config(env=env, env_files={f"{ENGINE_COMPONENT}.env": engine_env})
+    )
     if live is None:
         return (
             ["the registry path did not resolve, so the credential is unknown"],
@@ -1003,16 +1118,18 @@ def _credential_failures(*, env: dict[str, str]) -> tuple[list[str], int]:
         failures.append(fault)
 
     empty_env_file = _empty_env_file()
-    base = {
-        k: v for k, v in env.items() if k not in (_POSTURE_KEY, _ADMIN_PASSWORD_KEY)
-    }
+    base = {k: v for k, v in env.items() if k != _POSTURE_KEY}
     for label, posture, password, want_flagged in _CREDENTIAL_CASES:
         made += 1
-        case = {**base, _ADMIN_PASSWORD_KEY: password}
+        case = dict(base)
         if posture:
             case[_POSTURE_KEY] = posture
-        config = _config_json(
-            env=case, files=[COMPOSE_FILE.name], env_file=empty_env_file
+        config = _scratch_config(
+            env=case,
+            env_file=empty_env_file,
+            env_files={
+                f"{ENGINE_COMPONENT}.env": f"{_ADMIN_PASSWORD_KEY}={password}\n"
+            },
         )
         if config is None:
             failures.append(f"the credential case {label!r} did not resolve")
@@ -1041,6 +1158,16 @@ def _log_driver_failures(*, config: dict) -> list[str]:
                     f"{name}: fluentd logging without {key} -- {consequence}"
                 )
     return failures
+
+
+def _dns_search_failures(*, config: dict) -> list[str]:
+    """Return one message per service that keeps the host's DNS search domain."""
+    return [
+        f"{name!r}: dns_search is {service.get('dns_search')!r}, so a bare name with no "
+        "network alias resolves through the host's search domain to a host outside the stack"
+        for name, service in sorted(config.get("services", {}).items())
+        if list((service.get("dns_search")) or ([])) != ["."]
+    ]
 
 
 def _container_log_failures(*, env: dict[str, str]) -> tuple[list[str], int]:
@@ -1130,6 +1257,110 @@ def _version_check_failures(*, env: dict[str, str]) -> tuple[list[str], int]:
     return failures, made
 
 
+# Each entry names an app image a stack manifest lists
+_STACK_IMAGES_KEY = "DFE_ENGINE_STACK_IMAGES"
+_STACK_IMAGE_PREFIX = "dfe-"
+_DIGEST_REF = re.compile(r"@sha256:[0-9a-f]{64}$")
+
+
+def _image_name(*, reference: str) -> str:
+    """Return the name of `registry/path/name[:tag][@sha256:digest]`."""
+    return reference.split("@", 1)[0].rsplit("/", 1)[-1].split(":", 1)[0]
+
+
+def _stack_images_failures(*, env: dict[str, str]) -> tuple[list[str], int]:
+    """Return (messages, assertions made) for DFE_ENGINE_STACK_IMAGES on the registry path.
+
+    Each mandatory key gets a digest-shaped value of its own, so a pin that never reaches the list shows as a missing entry. The checkout's .env is not loaded.
+    """
+    pinned = {
+        **env,
+        **{
+            name: f"v0.0.0@sha256:{hashlib.sha256(name.encode()).hexdigest()}"
+            for name in _required_compose_vars()
+        },
+    }
+    config = _config_json(
+        env=pinned, env_file=_empty_env_file(), files=[COMPOSE_FILE.name]
+    )
+    if config is None:
+        return (["docker-compose.yml did not resolve with every pin digested"], 0)
+    return _stack_images_mismatches(config=config), 1
+
+
+def _stack_images_mismatches(*, config: dict) -> list[str]:
+    """Return one message per way the engine's DFE_ENGINE_STACK_IMAGES differs from the DFE app images the model runs.
+
+    Every service counts, so the hunt runner's copy of the engine image adds no second entry and no image a service runs is left out. An entry with no digest cannot match a stack manifest. An image that is not a DFE app matches none.
+    """
+    services = config.get("services", {})
+    engine = services.get(_ENGINE_SERVICE)
+    if engine is None:
+        return [f"{_ENGINE_SERVICE}: not in the stack"]
+    environment = (engine.get("environment")) or ({})
+    value = str((environment.get(_STACK_IMAGES_KEY)) or (""))
+    listed = [entry.strip() for entry in value.split(",") if entry.strip()]
+    running = {
+        str(service["image"])
+        for service in services.values()
+        if _image_name(reference=str(service.get("image", ""))).startswith(
+            _STACK_IMAGE_PREFIX
+        )
+    }
+    failures = [
+        f"{_STACK_IMAGES_KEY} lists {entry!r}, which carries no sha256 digest"
+        for entry in listed
+        if not (_DIGEST_REF.search(entry))
+    ]
+    failures.extend(
+        f"{_STACK_IMAGES_KEY} lists {entry!r}, which no service runs as a DFE app"
+        for entry in sorted(set(listed) - running)
+    )
+    failures.extend(
+        f"{_STACK_IMAGES_KEY} leaves out {image!r}, which a service runs"
+        for image in sorted(running - set(listed))
+    )
+    failures.extend(
+        f"{_STACK_IMAGES_KEY} lists {entry!r} {listed.count(entry)} times"
+        for entry in sorted({entry for entry in listed if listed.count(entry) > 1})
+    )
+    return failures
+
+
+def _oauth2_proxy_tls_mismatches(
+    *, name: str, service: dict, tls: dict[str, str] | None
+) -> list[str]:
+    """Return one message per way an oauth2-proxy gate differs from the console TLS side it is on."""
+    failures = []
+    environment = (service.get("environment")) or ({})
+    want_env = _OAUTH2_PLAIN_ENV if tls is None else _OAUTH2_TLS_ENV
+    got_env = {key: environment.get(key) for key in want_env}
+    if got_env != want_env:
+        failures.append(f"{name!r}: reads {got_env}, want {want_env}")
+    mounts = {
+        str(volume.get("target")): volume for volume in (service.get("volumes")) or ([])
+    }
+    certs = mounts.get(_OAUTH2_CERT_TARGET)
+    if tls is None:
+        if certs is not None:
+            failures.append(f"{name!r}: mounts a certificate directory with TLS off")
+    elif certs is None:
+        failures.append(f"{name!r}: mounts nothing at {_OAUTH2_CERT_TARGET}")
+    else:
+        source = Path(str(certs.get("source", ""))).resolve()
+        if source != (REPO_ROOT / tls["DFE_PROXY_CERT_DIR"]).resolve():
+            failures.append(f"{name!r}: mounts {source} for its certificate")
+        if not (certs.get("read_only")):
+            failures.append(f"{name!r}: mounts {_OAUTH2_CERT_TARGET} writable")
+    user = service.get("user")
+    want_user = None if tls is None else f"{tls['DFE_DEV_UID']}:{tls['DFE_DEV_GID']}"
+    if user != want_user:
+        failures.append(
+            f"{name!r}: runs as {user!r}, want {want_user!r}. Under TLS only the user who owns the 0600 key can read it"
+        )
+    return failures
+
+
 def _proxy_tls_mismatches(*, config: dict, tls: dict[str, str] | None) -> list[str]:
     """Return one message per way the proxies, the network and the engine differ from the console TLS side they are on.
 
@@ -1203,13 +1434,20 @@ def _proxy_tls_mismatches(*, config: dict, tls: dict[str, str] | None) -> list[s
             f"The engine must believe X-Forwarded-Proto from {_TLS_FORWARDING_PROXY!r} alone "
             "under TLS and from nothing while TLS is off"
         )
+    for name in _OAUTH2_TLS_PROXIES:
+        if name not in services:
+            failures.append(f"{name!r}: not in the stack")
+            continue
+        failures.extend(
+            _oauth2_proxy_tls_mismatches(name=name, service=services[name], tls=tls)
+        )
     return failures
 
 
 def _proxy_tls_failures(*, env: dict[str, str]) -> tuple[list[str], int]:
     """Return (messages, sides checked) for the registry path with console TLS off and on.
 
-    The on side renders from a subnet and a user that are not the defaults, with the address and range derived the way the Makefile derives them.
+    The on side renders from a subnet and a user that are not the defaults, with the address and range derived the way the Makefile derives them. Both sides arm the auth profile, so its gates are held to the side they are on and the TLS fragment is held to publishing the ports the plain stack does.
     """
     address, allocation = proxy_tls.derive(subnet=_TLS_SUBNET)
     tls = {
@@ -1220,17 +1458,30 @@ def _proxy_tls_failures(*, env: dict[str, str]) -> tuple[list[str], int]:
         "DFE_PROXY_IP": address,
     }
     failures = []
+    published = {}
     for label, files, side in (
         ("TLS off", [COMPOSE_FILE.name], None),
         ("TLS on", [COMPOSE_FILE.name, _TLS_FRAGMENT], tls),
     ):
-        config = _config_json(env={**env, **((side) or ({}))}, files=files)
+        config = _config_json(
+            env={**env, **_AUTH_ENV, **((side) or ({}))},
+            extra_profiles=(_AUTH_PROFILE,),
+            files=files,
+        )
         if config is None:
             failures.append(f"{label}: the registry path did not resolve")
             continue
+        published[label] = {
+            name: _published(config=config, service=name)
+            for name in (*_TLS_PROXY_CONFIGS, *_OAUTH2_TLS_PROXIES)
+        }
         failures.extend(
             f"{label}: {message}"
             for message in _proxy_tls_mismatches(config=config, tls=side)
+        )
+    if len(published) == 2 and published["TLS off"] != published["TLS on"]:
+        failures.append(
+            f"TLS on publishes {published['TLS on']}, TLS off {published['TLS off']}. The fragment must not move a port"
         )
     return failures, 2
 
@@ -1267,7 +1518,7 @@ def _image_volume_model(*, env: dict[str, str]) -> dict | None:
     return _config_json(
         env=env,
         files=[COMPOSE_FILE.name],
-        extra_profiles=(_KAFKA_BACKENDS[1], _AUTH_PROFILE),
+        extra_profiles=(*_KAFKA_BACKENDS, _AUTH_PROFILE),
     )
 
 
@@ -1415,10 +1666,6 @@ def _sentinel_model(*, env: dict[str, str], fragment: str) -> dict | None:
     name outside those carries no sentinel and goes unseen.
     The effect is what is read because Compose 2.38, the CI runner's, prints no
     `env_file` under any `config` flag and rejects `--no-interpolate` here.
-
-    Rendered from a copy of the compose file in a scratch directory, so no sentinel
-    lands in this checkout's env/. A copy, because Compose resolves an extended
-    service's paths against the file that declares it.
     """
     plain = _config_json(
         env=env, files=[COMPOSE_FILE.name], extra_profiles=("*",), fragment=fragment
@@ -1428,25 +1675,15 @@ def _sentinel_model(*, env: dict[str, str], fragment: str) -> dict | None:
     templates = sorted(ENV_TEMPLATE_DIR.glob("*.env"))
     stems = {*plain.get("services", {}), *SERVICE_CONFIG_FILE}
     stems.update(template.stem for template in templates)
-    with tempfile.TemporaryDirectory() as scratch:
-        compose = Path(scratch) / COMPOSE_FILE.name
-        shutil.copyfile(COMPOSE_FILE, compose)
-        env_dir = Path(scratch) / ENV_DIR.name
-        env_dir.mkdir()
-        for template in templates:
-            (env_dir / template.name).write_text(
-                f"{_SENTINEL_LAST}={template.name}\n", encoding="utf-8", newline="\n"
-            )
-        for index, stem in enumerate(sorted(stems)):
-            name = f"{stem}{CUSTOM_ENV_SUFFIX}"
-            (env_dir / name).write_text(
-                f"{_SENTINEL_LAST}={name}\n{_SENTINEL_READ}{index}={name}\n",
-                encoding="utf-8",
-                newline="\n",
-            )
-        config = _config_json(
-            env=env, files=[str(compose)], extra_profiles=("*",), fragment=fragment
-        )
+    planted = {
+        template.name: f"{_SENTINEL_LAST}={template.name}\n" for template in templates
+    }
+    for index, stem in enumerate(sorted(stems)):
+        name = f"{stem}{CUSTOM_ENV_SUFFIX}"
+        planted[name] = f"{_SENTINEL_LAST}={name}\n{_SENTINEL_READ}{index}={name}\n"
+    config = _scratch_config(
+        env=env, env_files=planted, extra_profiles=("*",), fragment=fragment
+    )
     return None if config is None else config.get("services", {})
 
 
@@ -1457,7 +1694,8 @@ def _custom_env_mismatches(*, services: dict) -> list[str]:
     ``<service>.custom.env`` into env/ for each service it renders, an instance
     being ``<app>-<instance>``. A service reading any other custom name reads a
     file nothing writes, and one whose own file is not last lets a later file
-    outvote a key the operator set through the console.
+    outvote a key the operator set through the console. A config check reads its
+    app's files, as that is the environment the app starts with.
     """
     failures = []
     for name, service in sorted(services.items()):
@@ -1468,9 +1706,17 @@ def _custom_env_mismatches(*, services: dict) -> list[str]:
             if key.startswith(_SENTINEL_READ)
         )
         last = environment.get(_SENTINEL_LAST)
-        app = (service.get("labels") or {}).get(instances.INSTANCE_LABEL, "")
+        checked = (
+            name.removeprefix(CONFIG_CHECK_PREFIX)
+            if name.startswith(CONFIG_CHECK_PREFIX)
+            else ""
+        )
+        labels = (service.get("labels")) or ({})
+        app = (labels.get(instances.INSTANCE_LABEL, "")) or (checked)
+        # The service whose custom env file this one reads as its own
+        owner = (checked) or (name)
         rendered = name in SERVICE_CONFIG_FILE or app in SERVICE_CONFIG_FILE
-        writable = {f"{n}{CUSTOM_ENV_SUFFIX}" for n in (name, app) if n and rendered}
+        writable = {f"{n}{CUSTOM_ENV_SUFFIX}" for n in (owner, app) if n and rendered}
         for file in read:
             if file not in writable:
                 failures.append(
@@ -1480,7 +1726,7 @@ def _custom_env_mismatches(*, services: dict) -> list[str]:
                 )
         if not rendered:
             continue
-        own = f"{name}{CUSTOM_ENV_SUFFIX}"
+        own = f"{owner}{CUSTOM_ENV_SUFFIX}"
         if own not in read:
             failures.append(
                 f"{name}: reads no {ENV_DIR.name}/{own}, so a key set through "
@@ -1516,29 +1762,25 @@ def _custom_env_failures(*, env: dict[str, str]) -> tuple[list[str], int]:
     return failures, len(services)
 
 
-def _override_coverage_failures(*, env: dict[str, str]) -> list[str]:
-    """Return one message per service the committed override leaves on the registry.
-
-    Read off the interpolated dev model: every service that runs a buildable
-    component's image must resolve to `<component>:local` there.
-
-    A per-source app is left out: its instances extend docker-compose.yml and never read the override, so the resolver gives each one its image.
-    """
+def _dev_overlay_failures(*, env: dict[str, str]) -> list[str]:
+    """Return one message per service a `make dev` build of every component leaves on the registry, read off the interpolated dev model."""
     config = _config_json(
-        env=env, files=[COMPOSE_FILE.name, COMPOSE_OVERRIDE_FILE.name]
+        env=env, files=[COMPOSE_FILE.name, str(_DEV_RENDER.relative_to(REPO_ROOT))]
     )
     if config is None:
-        return ["the dev path did not resolve, so override coverage is unknown"]
+        return ["the dev path did not resolve, so its images are unknown"]
     services = config.get("services", {})
     failures = []
-    for service, image in sorted(local_image_services(buildable_components()).items()):
-        if (service not in services) or (service in PER_SOURCE_APP_KEYS):
+    for service, image in sorted(
+        local_image_services(components=buildable_components()).items()
+    ):
+        if service not in services:
             continue
         got = services[service].get("image", "")
         if got != image:
             failures.append(
-                f"{COMPOSE_OVERRIDE_FILE.name}: {service} runs {got}, not {image} -- "
-                "a local build of that component would sit beside a registry one"
+                f"{_DEV_RENDER.name}: {service} runs {got!r}, not {image!r}, so a "
+                "local build of that component would sit beside a registry one"
             )
     return failures
 
@@ -1580,6 +1822,15 @@ def _local_overlay_failures(*, env: dict[str, str]) -> tuple[list[str], int]:
                 f"{_LOCAL_RENDER.name}: {service} runs {got}, not {image} -- a "
                 "LOCAL build leaves a follower on the registry image"
             )
+    made += 1
+    engine_service = services.get(_ENGINE_SERVICE, {})
+    engine_environment = (engine_service.get("environment")) or ({})
+    stack_images = engine_environment.get(_STACK_IMAGES_KEY)
+    if stack_images != "":
+        failures.append(
+            f"{_LOCAL_RENDER.name}: {_ENGINE_SERVICE} gets {_STACK_IMAGES_KEY}="
+            f"{stack_images!r}, not empty -- a LOCAL build is no published stack"
+        )
     for service, service_config in sorted(services.items()):
         if service in want:
             continue
@@ -1602,7 +1853,7 @@ def _local_instance_failures(*, env: dict[str, str]) -> tuple[list[str], int]:
     probes = {
         app: ["compose-check"]
         for app in sorted(PER_SOURCE_APP_KEYS)
-        if instances.extendable(app)
+        if app not in SHARED_SOURCE_APPS and instances.extendable(service=app)
     }
     images = local_image_services(_LOCAL_INSTANCE_SAMPLE)
     config = _config_json(
@@ -1629,22 +1880,18 @@ def _local_instance_failures(*, env: dict[str, str]) -> tuple[list[str], int]:
     return failures, len(probes)
 
 
-def _overlay_staleness_failures() -> tuple[list[str], int]:
-    """Return (messages, assertions made) for the overlay always describing THIS run.
-
-    Runs the builder for a name it cannot build. The overlay must be gone and the
-    run must fail: leaving the previous run's file would start services on
-    `:local` images nothing rebuilt.
-    """
-    stale = REPO_ROOT / ".tmp" / "compose-check-stale-local.yml"
-    stale.parent.mkdir(parents=True, exist_ok=True)
-    stale.write_text(overlay_text(_LOCAL_SAMPLE), encoding="utf-8", newline="\n")
-    result = subprocess.run(
+def _build_nothing(*, flag: str, overlay: Path) -> subprocess.CompletedProcess:
+    """Run the builder for a name it cannot build, over an overlay a previous run left naming the sample on `:local`."""
+    overlay.parent.mkdir(parents=True, exist_ok=True)
+    overlay.write_text(
+        data=overlay_text(components=_LOCAL_SAMPLE), encoding="utf-8", newline="\n"
+    )
+    return subprocess.run(
         [
             sys.executable,
             "scripts/build_dev_images.py",
-            "--overlay",
-            str(stale),
+            flag,
+            str(overlay),
             _UNBUILDABLE_SAMPLE,
         ],
         capture_output=True,
@@ -1653,9 +1900,17 @@ def _overlay_staleness_failures() -> tuple[list[str], int]:
         errors="replace",
         text=True,
     )
+
+
+def _overlay_staleness_failures() -> tuple[list[str], int]:
+    """Return (messages, assertions made) for the overlay always describing THIS run.
+
+    Runs the builder for a name it cannot build. LOCAL's overlay must be gone and the run must fail. The recorded one must be left empty and the run must pass, because `make dev` names it in the compose call that follows. Either way no service starts on a `:local` image nothing rebuilt.
+    """
+    stale = REPO_ROOT / ".tmp" / "compose-check-stale-local.yml"
+    result = _build_nothing(flag="--overlay", overlay=stale)
     failures = []
     if stale.exists():
-        stale.unlink()
         failures.append(
             f"build_dev_images.py left {stale.name} in place after building nothing "
             f"-- a `make dev LOCAL={_UNBUILDABLE_SAMPLE}` would run the previous "
@@ -1666,7 +1921,25 @@ def _overlay_staleness_failures() -> tuple[list[str], int]:
             f"build_dev_images.py exited 0 with nothing built for "
             f"{_UNBUILDABLE_SAMPLE!r} -- the compose call that follows has no overlay"
         )
-    return failures, 2
+    recorded = _build_nothing(flag="--record", overlay=stale)
+    if not (stale.is_file()):
+        failures.append(
+            f"build_dev_images.py --record left no {stale.name} after building "
+            "nothing, but the `make dev` compose call that follows names it"
+        )
+    elif overlay_components(path=stale):
+        failures.append(
+            f"build_dev_images.py --record left {stale.name} naming "
+            f"{', '.join(overlay_components(path=stale))} after building nothing, so "
+            "`make dev` would run the previous run's images"
+        )
+    if recorded.returncode != 0:
+        failures.append(
+            f"build_dev_images.py --record exited {recorded.returncode} with nothing "
+            "built, so `make dev` would stop before it starts the stack"
+        )
+    stale.unlink(missing_ok=True)
+    return failures, 4
 
 
 def _implicit_consumer_failures(*, env: dict[str, str]) -> tuple[list[str], int]:
@@ -1822,9 +2095,9 @@ def _dev_run_failures(
 
 
 def _dev_path_fragment_failures() -> tuple[list[str], int]:
-    """Return (messages, assertions made) for the LOCAL dev path's overlay fragments.
+    """Return (messages, assertions made) for the dev path's overlay fragments, read off a LOCAL run.
 
-    `make dev LOCAL=...` names its compose files explicitly rather than riding
+    `make dev` names its compose files explicitly rather than riding
     COMPOSE_FILE, so the two lists are assembled by different code and can
     disagree -- and did (dfe-docker#104): the explicit lists expanded UI_FLAGS
     before the block that fills it had run, which dropped every unpublish
@@ -1836,7 +2109,7 @@ def _dev_path_fragment_failures() -> tuple[list[str], int]:
     declared set before anything is compared -- a run that chains fewer would
     make this assert nothing.
 
-    `make dev` itself cannot start with every dial on, because console TLS refuses the auth profile. It runs once per side (`_DEV_PATH_RUNS`) against the chain that side resolves; together the runs must compare every declared fragment.
+    `make dev` runs once per console TLS side (`_DEV_PATH_RUNS`) against the chain that side resolves, because the TLS fragment and the plain-only receiver port key never chain together. Together the runs must compare every declared fragment.
     """
     declared = _declared_fragments()
     made = 1
@@ -1892,7 +2165,7 @@ def _checks() -> int:
         return 1
 
     try:
-        _render_local_overlay()
+        _render_dev_overlays()
         paths = _paths()
     except FileNotFoundError as error:
         _print(msg=str(error))
@@ -1937,7 +2210,9 @@ def _checks() -> int:
         msg=f"Every health-checked service carries at least {_MIN_HEALTH_CPUS} CPUs "
         f"on all {len(paths)} path(s)"
     )
-    _print(msg="No healthcheck targets a retired health path")
+    _print(
+        msg="No healthcheck targets a retired health path or runs a tool its image lacks"
+    )
 
     credential_failures, credential_made = _credential_failures(env=env)
     for message in credential_failures:
@@ -1969,6 +2244,21 @@ def _checks() -> int:
         "wait for the collector's ack"
     )
 
+    dns_config = _config_json(env=env, files=[COMPOSE_FILE.name])
+    dns_failures = (
+        ["docker-compose.yml did not resolve on the registry path"]
+        if dns_config is None
+        else _dns_search_failures(config=dns_config)
+    )
+    for message in dns_failures:
+        _print(msg=f"FAIL {message}")
+    if dns_failures:
+        return 1
+    _print(
+        msg=f"All {len(dns_config['services'])} service(s) clear the host's DNS search domain, "
+        "so a bare name with no alias fails instead of reaching the estate"
+    )
+
     version_failures, version_made = _version_check_failures(env=env)
     for message in version_failures:
         _print(msg=f"FAIL {message}")
@@ -1979,6 +2269,16 @@ def _checks() -> int:
         f"to true unless .env says otherwise ({version_made} assertions)"
     )
 
+    stack_images_failures, stack_images_made = _stack_images_failures(env=env)
+    for message in stack_images_failures:
+        _print(msg=f"FAIL {message}")
+    if stack_images_failures:
+        return 1
+    _print(
+        msg=f"{_ENGINE_SERVICE} names the stack from every DFE app image the stack "
+        f"runs, each by digest, and no other ({stack_images_made} assertion)"
+    )
+
     tls_failures, tls_made = _proxy_tls_failures(env=env)
     for message in tls_failures:
         _print(msg=f"FAIL {message}")
@@ -1986,8 +2286,9 @@ def _checks() -> int:
         return 1
     _print(
         msg="Console TLS changes nothing while off; on, it moves both proxies onto "
-        "their TLS configs and the certificate and trusts dfe-proxy's pinned address "
-        f"alone ({tls_made} sides)"
+        "their TLS configs and the certificate, gives the three oauth2-proxy gates "
+        "the certificate and https, moves no port and trusts dfe-proxy's pinned "
+        f"address alone ({tls_made} sides)"
     )
 
     volume_failures, volume_made = _image_volume_failures(env=env)
@@ -2041,14 +2342,14 @@ def _checks() -> int:
         f"{custom_made} service(s) reads one it does not write"
     )
 
-    coverage_failures = _override_coverage_failures(env=env)
+    coverage_failures = _dev_overlay_failures(env=env)
     for message in coverage_failures:
         _print(msg=f"FAIL {message}")
     if coverage_failures:
         return 1
     _print(
-        msg=f"{COMPOSE_OVERRIDE_FILE.name} repoints every service that runs a buildable "
-        "component's image, consumers included"
+        msg="The overlay a full `make dev` build writes repoints every service that "
+        "runs a buildable component's image, consumers included"
     )
 
     local_failures, local_made = _local_overlay_failures(env=env)
@@ -2077,8 +2378,8 @@ def _checks() -> int:
     if stale_failures:
         return 1
     _print(
-        msg="A build that builds nothing removes the overlay instead of leaving the "
-        f"previous run's ({stale_made} assertions)"
+        msg="A build that builds nothing removes LOCAL's overlay and empties the "
+        f"recorded one instead of leaving the previous run's ({stale_made} assertions)"
     )
 
     implicit_failures, implicit_made = _implicit_consumer_failures(env=env)
@@ -2097,8 +2398,9 @@ def _checks() -> int:
     if ui_failures:
         return 1
     _print(
-        msg=f"All {len(_UI_EXPOSURE)} web UI(s) follow the bind scope on both addresses, "
-        f"and each unpublish fragment drops only its own ({ui_made} assertions)"
+        msg=f"All {len(_UI_EXPOSURE)} web UI(s) follow the bind scope on both addresses. "
+        "Each exposure dial unpublishes only its own UI and the kill switch every "
+        f"infra UI ({ui_made} assertions)"
     )
 
     auth_failures, auth_made = _auth_exposure_failures(env=env)
@@ -2127,7 +2429,7 @@ def _checks() -> int:
     if fragment_failures:
         return 1
     _print(
-        msg="`make dev LOCAL=...` pulls and starts with the same overlay fragments the "
+        msg="`make dev` pulls and starts with the same overlay fragments the "
         f"COMPOSE_FILE chain carries ({fragment_made} assertions)"
     )
     return 0
@@ -2137,6 +2439,7 @@ def main() -> int:
     try:
         return _checks()
     finally:
+        _DEV_RENDER.unlink(missing_ok=True)
         _EMPTY_ENV_FILE.unlink(missing_ok=True)
         _LOCAL_RENDER.unlink(missing_ok=True)
 

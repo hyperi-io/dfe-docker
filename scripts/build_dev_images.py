@@ -20,10 +20,7 @@ Each rust component is built in two phases:
 1. Compile the binary from the staged source via the shared docker/dfe-rust-builder.Dockerfile
 2. Package it with the component's own committed Dockerfile (the single source of truth for runtime)
 Self-contained components (dfe-ui) build straight from their own Dockerfile.
-Result image tag: <service>:local, consumed by docker-compose.override.yml
-(every component) or by the overlay ``--overlay`` writes (only the components
-built this run, so the rest of the stack stays on the pinned registry images).
-A per-source app's instances read neither, so scripts/resolve_profile.py writes the image into each one.
+Result image tag: <service>:local, which the overlay ``--overlay`` or ``--record`` writes puts only the components built this run on, so the rest of the stack stays on the pinned registry images. A per-source app's instances never read it, so scripts/resolve_profile.py writes the image into each one.
 """
 
 from __future__ import annotations
@@ -45,25 +42,34 @@ IMAGE_TAG = "local"
 # Compose services that run a component's image under another name; a local
 # build must repoint all of them or the stack runs two builds of one component.
 IMAGE_CONSUMERS: dict[str, tuple[str, ...]] = {
-    "dfe-archiver": ("dlq-init",),
+    "dfe-archiver": ("config-check-dfe-archiver", "dlq-init"),
     "dfe-engine": (
         "bearer-tokens-init",
         "dfe-dashboards",
         "dfe-hunt-runner",
         "hyperdx-documentdb-tls",
     ),
+    "dfe-loader": ("config-check-dfe-loader",),
+    "dfe-receiver": ("config-check-dfe-receiver",),
 }
 # The IMAGE_CONSUMERS a stack can start without their component, mapped to the
-# services whose `depends_on` starts them (hyperdx runs with the engine off).
-# The committed override repoints them at `:local` like every other consumer,
-# so a build of the profile's own services alone leaves them on a tag nothing
-# produced.
+# services whose `depends_on` starts them (dfe-hyperdx runs with the engine off).
+# Plain `make dev` builds their component too, so every DFE image its stack starts comes from source
 IMPLICIT_CONSUMERS: dict[str, tuple[str, ...]] = {
-    "bearer-tokens-init": ("dfe-receiver",),
-    "dfe-dashboards": ("hyperdx",),
-    "dlq-init": ("dfe-archiver", "dfe-fetcher", "dfe-loader", "dfe-receiver"),
+    "bearer-tokens-init": ("config-check-dfe-receiver", "dfe-receiver"),
+    "dfe-dashboards": ("dfe-hyperdx",),
+    "dlq-init": (
+        "dfe-archiver",
+        "dfe-fetcher",
+        "dfe-loader",
+        "dfe-receiver",
+        "dfe-transform-elastic",
+    ),
     "hyperdx-documentdb-tls": ("hyperdx-documentdb",),
 }
+# Registry digests the engine names its stack from
+ENGINE_SERVICE = "dfe-engine"
+STACK_IMAGES_KEY = "DFE_ENGINE_STACK_IMAGES"
 RUST_COMPONENTS = [
     "dfe-archiver",
     "dfe-fetcher",
@@ -73,11 +79,8 @@ RUST_COMPONENTS = [
     "dfe-transform-vector",
     "dfe-transform-vrl",
 ]
-SELF_CONTAINED_COMPONENTS = ["dfe-engine", "dfe-ui", "hyperdx"]
-# Compose service name -> source repo NAME (the GitHub repo and therefore the
-# checkout directory name), for the cases where they differ; hyperdx's repo and
-# image are `dfe-hyperdx`.
-SERVICE_REPO_DIRS = {"hyperdx": "dfe-hyperdx"}
+# A component's service, repo, checkout and image share a name
+SELF_CONTAINED_COMPONENTS = ["dfe-engine", "dfe-hyperdx", "dfe-ui"]
 # Source acquisition defaults; override via DFE_SRC_REMOTE / DFE_SRC_REF (or
 # DFE_SRC_ROOT to build local checkouts instead of the git cache).
 SRC_REMOTE_DEFAULT = "https://github.com/hyperi-io"
@@ -266,10 +269,7 @@ def _package_command(*, context: Path, dockerfile: Path, service: str) -> list[s
 
 
 def _record(*, built: list[str], path: Path) -> None:
-    """Write the overlay for what was built where `make apply` reads it back, or delete it when nothing was."""
-    if not (built):
-        path.unlink(missing_ok=True)
-        return
+    """Write the overlay for what was built, which `make dev` chains and `make apply` reads back, empty when nothing was."""
     path.write_text(data=overlay_text(components=built), encoding="utf-8", newline="\n")
 
 
@@ -312,15 +312,14 @@ def _source_checkout(*, service: str) -> Path:
     you keep it). Unset -> the managed git cache. Never an assumed sibling or a
     machine-specific path: the dependency is a repo, so it travels as git config.
     """
-    repo_dir = SERVICE_REPO_DIRS.get(service, service)
     raw_root = os.environ.get("DFE_SRC_ROOT", "").strip()
     if not (raw_root):
-        return _cached_clone(repo_dir=repo_dir, service=service)
-    checkout = Path(raw_root).expanduser() / repo_dir
+        return _cached_clone(repo_dir=service, service=service)
+    checkout = Path(raw_root).expanduser() / service
     if not ((checkout / ".git").exists()):
         raise _BuilderError(
             header=service,
-            msg=f"DFE_SRC_ROOT={raw_root!r} has no {repo_dir!r} checkout -- "
+            msg=f"DFE_SRC_ROOT={raw_root!r} has no {service!r} checkout -- "
             "clone it there or unset DFE_SRC_ROOT to build from the git cache",
         )
     return checkout
@@ -373,15 +372,21 @@ def overlay_components(*, path: Path) -> list[str]:
 
 
 def overlay_text(components: list[str]) -> str:
-    """The compose fragment that repoints the given components' services at :local."""
-    lines = [
-        "# Generated by scripts/build_dev_images.py --overlay for `make dev LOCAL=...`.",
-        "# Only the components built locally are listed; everything else stays on",
-        "# the pinned registry image. Not committed: regenerated on every run.",
-        "services:",
-    ]
-    for service, image in sorted(local_image_services(components).items()):
-        lines += [f"  {service}:", f"    image: {image}", ""]
+    """The compose fragment that repoints the given components' services at :local, with no service when none was given."""
+    header = "# Generated by scripts/build_dev_images.py: what `make dev` built, each on its :local image"
+    services = sorted(local_image_services(components=components).items())
+    if not (services):
+        return f"{header}\nservices: {{}}\n"
+    local = dict(services)
+    lines = [header, "services:"]
+    for service in sorted({*local, ENGINE_SERVICE}):
+        lines.append(f"  {service}:")
+        if service in local:
+            lines.append(f"    image: {local[service]}")
+        if service == ENGINE_SERVICE:
+            # No digests in a local build, so the engine reports a version
+            lines += ["    environment:", f'      {STACK_IMAGES_KEY}: ""']
+        lines.append("")
     return "\n".join(lines).rstrip("\n") + "\n"
 
 
@@ -401,8 +406,8 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--record",
         default=None,
-        help="write the same overlay for what this run builds without narrowing the "
-        "build to it, so `make apply` keeps a per-source instance on its local image",
+        help="write the same overlay for everything this run builds, the components its "
+        "consumers need included. Building nothing writes an empty one",
         type=Path,
     )
     return parser.parse_args(argv)
@@ -431,9 +436,7 @@ def main() -> int:
     args = _parse_args(sys.argv[1:])
     try:
         targets = list(args.services)
-        # Only the committed-override path needs this: the generated overlay
-        # repoints just what this run builds, so a consumer it skips keeps the
-        # registry pin, while the override repoints every consumer there is.
+        # LOCAL's overlay builds only what it names, so a consumer it skips keeps its registry pin
         if args.overlay is None:
             for consumer, component in _implicit_components(services=targets).items():
                 if component in targets:

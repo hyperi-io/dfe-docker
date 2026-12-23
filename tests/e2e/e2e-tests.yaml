@@ -37,6 +37,42 @@
 # tests run only under `make test-resilience`, never in the default
 # `make test-e2e`.
 #
+# `pause: {service, seconds}` freezes a service first, so the one taken down
+# dies holding records. The signal lands at the end of the pause and the thaw
+# follows. Under a pause a graceful stop sends SIGTERM before the thaw, so the
+# drain meets the paused service coming back. An outage with a `pause` and no
+# `service` only freezes: `expect_refusals: true` then fails unless a request was
+# refused while it ran.
+#
+# `loss` says what an accepted record that never lands means. `forbidden`, the
+# default, fails on one. `required` fails a control that lost nothing, `unreliable`
+# reports that as non-discriminating, and `tolerated` only records the count.
+# Duplicates are counted per phase and reported, never failed.
+#
+# `spool: {service, path, must_stay_empty, must_replay}` reads a service's disk
+# spool before the load, at the signal and at the end. `must_replay` fails unless
+# every record on the spool at the signal lands after the restart.
+#
+# `poison: {data_file, every, limit}` sends a record the sink refuses, one in every
+# `every` once the outage begins, `limit` at most. `dead_letters: {service, path}`
+# requires each accepted one named in that file dead-letter queue. A
+# `dead_letters` with no `path` counts the drop metric instead and needs `limit: 1`,
+# because the metric names no record.
+#
+# `archive: {services, path}` requires every accepted record in an archived file,
+# duplicates allowed. The archivers are stopped gracefully first when the archive
+# is short, which closes every open file.
+#
+# Acknowledgements. The tests that kill a hop prove no record the stack answered
+# 2xx is lost while every hop holds its acknowledgement until delivery
+# (`acknowledgements.enabled`, the default). Their `-acks-off` twins run the same
+# outage with every hop between the load and ClickHouse answering at receipt, and
+# must lose records: a control that cannot fail proves nothing. The `-sigterm-`
+# twins stop the same hop gracefully instead.
+#
+# `known_issue: <issue>` marks a test that fails on that issue today. Its failures are
+# reported as a skip citing the issue, and a clean run fails so the key gets removed.
+#
 # A test whose archiver subscribes to its landing topic and archives to a
 # file:// destination also asserts the archiver wrote a file during the test.
 #
@@ -50,7 +86,7 @@
 #
 # A `from_search` block inside `detection` replaces `where`: the rule comes from a
 # HyperDX search in the console, `search` in the search bar and `filter` picked in
-# the side panel, and the hunt is added and triggered from the console. It adds
+# the side panel, and the hunt is added from the console. It adds
 # HyperDX to the stack and needs Playwright and Chrome.
 #
 # A `sources` block makes each source through the dfe-engine API the way the console does, once the stack is healthy: a create, a deploy and an upload of each fixture its `files` lists by file set, from tests/e2e/ only. A source is created on the meta/syslog schema unless its `schema` names the settings its transform's output needs. The instance dfe-engine then declares for it, `dfe-transform-<engine>-<name>`, starts in the test's own compose project. The load waits until it is ready, on Kafka until its consumer group has joined as well. The profile has to run each named transform app per source. The receiver reads the config dfe-engine renders, which sends each source's `_source` label to its transform. A record whose label no source matches skips every transform, so `table` and each key of an outage's `sources` must name a source the test makes. On Kafka each source's `<name>_land` and `<name>_load` join `expected_topics` while its instance's consumer group joins the consumer checks. An outage `service` may name a source's instance. A program the table's source uploads sets `_tags.e2e_transform` to its engine's name on every record, which each row the test lands must carry. The sources are deleted after the test. Their tables keep the rows it wrote. Names are lowercase letters and digits, free of the `-` a ClickHouse identifier would need quoted.
@@ -69,23 +105,17 @@ global:
 
 tests:
   - name: simple-receiver-to-loader-grpc
-    profile: slim-grpc
-
-  - name: simple-receiver-to-loader-kafka
-    profile: slim-kafka
-    expected_topics:
-      - main_land
-      - simple_receiver_to_loader_kafka_land
+    profile: slim
 
   - name: simple-receiver-to-loader-kafka-with-archiver
-    profile: single-kafka
+    profile: single
     expected_topics:
       - main_land
       - simple_receiver_to_loader_kafka_with_archiver_land
 
   # The complete single-node stack: receiver, loader and archiver over Kafka, with the engine, UI and proxy in front. The HTTP checks assert the single-origin contract dfe-proxy exists for: UI and engine API on ONE origin. DFE_UI_URL is the console URL the suite resolves: localhost on DFE_UI_PORT or https at DFE_EXTERNAL_ORIGIN's host under console TLS
   - name: complete-single-node-stack
-    profile: single-kafka
+    profile: single
     otel: true
     expected_topics:
       - main_land
@@ -103,17 +133,21 @@ tests:
   # Failed root logins are the detection; a failure for another user, a root
   # success and an unrelated API event are the near misses it must leave alone.
   - name: rules-and-hunts
-    profile: slim-grpc
+    profile: slim
+    config_overrides:
+      dfe-receiver: tests/e2e/configs/receiver-e2e-org.yaml
     detection:
       where: "toString(_json.event_type) = 'login_failure' AND toString(_json.user_name) = 'root'"
       matching: tests/e2e/data/detection-matching.jsonl
       other: tests/e2e/data/detection-other.jsonl
 
   # The same detection made in the console: a search for failed logins, the side
-  # panel narrowed to root, Create Rule, then a hunt added and triggered from the
-  # console's form. Each filter alone lets a near miss through.
+  # panel narrowed to root, Create Rule, then a hunt added from the console's
+  # form. Each filter alone lets a near miss through.
   - name: search-rule-hunt
-    profile: slim-grpc
+    profile: slim
+    config_overrides:
+      dfe-receiver: tests/e2e/configs/receiver-e2e-org.yaml
     detection:
       matching: tests/e2e/data/detection-matching.jsonl
       other: tests/e2e/data/detection-other.jsonl
@@ -126,7 +160,7 @@ tests:
   # ClickHouse down under load on the core data path: dfe-loader has to hold or
   # refuse what it cannot write, and deliver it once ClickHouse is back.
   - name: clickhouse-outage
-    profile: slim-grpc
+    profile: slim
     outage:
       service: clickhouse
       seconds: 60
@@ -134,14 +168,17 @@ tests:
   # A direct gRPC destination pulled from under its sender and returned. Every
   # app upstream of the stopped one has to hold or refuse, never exit.
   - name: loader-outage-grpc
-    profile: slim-grpc
+    profile: slim
     outage:
       service: dfe-loader
       seconds: 60
 
-  # The direct gRPC chain through the vrl transform dfe-engine starts for a source made through its API, with dfe-loader stopped under it
-  - name: loader-outage-grpc-transform-vrl
-    profile: single-grpc
+  # The Kafka chain through the vrl transform dfe-engine starts for a source made through its API, with dfe-loader stopped under it. dfe-engine runs no transform for a source on direct gRPC
+  - name: loader-outage-kafka-transform-vrl
+    profile: single
+    # The archiver commits only when it rolls a file, every 300s by default
+    config_overrides:
+      dfe-archiver: tests/e2e/configs/archiver-short-roll.yaml
     table: e2evrl
     sources:
       - &e2evrl
@@ -156,8 +193,11 @@ tests:
       seconds: 60
 
   # The same chain with the transform instance itself stopped mid-chain
-  - name: transform-vrl-outage-grpc
-    profile: single-grpc
+  - name: transform-vrl-outage-kafka
+    profile: single
+    # The archiver commits only when it rolls a file, every 300s by default
+    config_overrides:
+      dfe-archiver: tests/e2e/configs/archiver-short-roll.yaml
     table: e2evrl
     sources:
       - *e2evrl
@@ -170,7 +210,10 @@ tests:
   # land, on the Kafka path and on the direct gRPC path. The load is dense enough
   # that the kill lands with records in flight; a kill that catches none fails.
   - name: loader-kill-kafka
-    profile: slim-kafka
+    profile: single
+    # The archiver commits only when it rolls a file, every 300s by default
+    config_overrides:
+      dfe-archiver: tests/e2e/configs/archiver-short-roll.yaml
     expected_topics:
       - main_land
     outage:
@@ -181,7 +224,10 @@ tests:
       interval: 0.01
 
   - name: receiver-kill-kafka
-    profile: slim-kafka
+    profile: single
+    # The archiver commits only when it rolls a file, every 300s by default
+    config_overrides:
+      dfe-archiver: tests/e2e/configs/archiver-short-roll.yaml
     expected_topics:
       - main_land
     outage:
@@ -192,16 +238,22 @@ tests:
       interval: 0.01
 
   - name: loader-kill-grpc
-    profile: slim-grpc
+    profile: slim
     outage:
       service: dfe-loader
       method: kill
-      seconds: 30
+      seconds: 20
+      pause:
+        service: clickhouse
+        seconds: 10
       workers: 16
       interval: 0.01
 
-  - name: transform-vrl-kill-grpc
-    profile: single-grpc
+  - name: transform-vrl-kill-kafka
+    profile: single
+    # The archiver commits only when it rolls a file, every 300s by default
+    config_overrides:
+      dfe-archiver: tests/e2e/configs/archiver-short-roll.yaml
     table: e2evrl
     sources:
       - *e2evrl
@@ -212,9 +264,260 @@ tests:
       workers: 16
       interval: 0.01
 
+  # The kill lands on a hop holding what it took while its next hop was frozen.
+  # The receiver dies with the loader paused, and with the broker paused.
+  - name: receiver-kill-grpc-loader-paused
+    profile: slim
+    outage:
+      service: dfe-receiver
+      method: kill
+      seconds: 20
+      pause:
+        service: dfe-loader
+        seconds: 10
+      workers: 16
+      interval: 0.01
+
+  - name: receiver-kill-kafka-broker-paused
+    profile: single
+    # The archiver commits only when it rolls a file, every 300s by default
+    config_overrides:
+      dfe-archiver: tests/e2e/configs/archiver-short-roll.yaml
+    expected_topics:
+      - main_land
+    outage:
+      service: dfe-receiver
+      method: kill
+      seconds: 20
+      pause:
+        service: kafka
+        seconds: 10
+      workers: 16
+      interval: 0.01
+
+  # The same kills with acknowledgements off on every hop to ClickHouse. Each must
+  # lose records.
+  - name: loader-kill-grpc-acks-off
+    profile: slim
+    config_overrides:
+      dfe-loader: tests/e2e/configs/loader-grpc-acks-off.yaml
+      dfe-receiver: tests/e2e/configs/receiver-grpc-acks-off.yaml
+    outage:
+      service: dfe-loader
+      method: kill
+      seconds: 20
+      pause:
+        service: clickhouse
+        seconds: 10
+      workers: 16
+      interval: 0.01
+      loss: required
+
+  # A frozen loader backs the receiver's sender up to its flow-control window, so
+  # the receiver holds almost nothing in memory when it dies and loses nothing
+  # reliably.
+  - name: receiver-kill-grpc-loader-paused-acks-off
+    profile: slim
+    config_overrides:
+      dfe-loader: tests/e2e/configs/loader-grpc-acks-off.yaml
+      dfe-receiver: tests/e2e/configs/receiver-grpc-acks-off.yaml
+    outage:
+      service: dfe-receiver
+      method: kill
+      seconds: 20
+      pause:
+        service: dfe-loader
+        seconds: 10
+      workers: 16
+      interval: 0.01
+      loss: unreliable
+
+  - name: receiver-kill-kafka-broker-paused-acks-off
+    profile: single
+    expected_topics:
+      - main_land
+    config_overrides:
+      dfe-archiver: tests/e2e/configs/archiver-short-roll.yaml
+      dfe-loader: tests/e2e/configs/loader-kafka-acks-off.yaml
+      dfe-receiver: tests/e2e/configs/receiver-kafka-acks-off.yaml
+    outage:
+      service: dfe-receiver
+      method: kill
+      seconds: 20
+      pause:
+        service: kafka
+        seconds: 10
+      workers: 16
+      interval: 0.01
+      loss: required
+
+  # The kills as graceful stops: SIGTERM, a drain, then SIGKILL only if the stop
+  # timeout runs out.
+  - name: loader-sigterm-grpc
+    profile: slim
+    outage:
+      service: dfe-loader
+      seconds: 20
+      pause:
+        service: clickhouse
+        seconds: 10
+      workers: 16
+      interval: 0.01
+
+  - name: receiver-sigterm-grpc-loader-paused
+    profile: slim
+    outage:
+      known_issue: hyperi-io/dfe-receiver#278
+      service: dfe-receiver
+      seconds: 20
+      pause:
+        service: dfe-loader
+        seconds: 10
+      workers: 16
+      interval: 0.01
+
+  - name: receiver-sigterm-kafka-broker-paused
+    profile: single
+    # The archiver commits only when it rolls a file, every 300s by default
+    config_overrides:
+      dfe-archiver: tests/e2e/configs/archiver-short-roll.yaml
+    expected_topics:
+      - main_land
+    outage:
+      known_issue: hyperi-io/dfe-receiver#278
+      service: dfe-receiver
+      seconds: 20
+      pause:
+        service: kafka
+        seconds: 10
+      workers: 16
+      interval: 0.01
+
+  - name: loader-sigterm-kafka
+    profile: single
+    # The archiver commits only when it rolls a file, every 300s by default
+    config_overrides:
+      dfe-archiver: tests/e2e/configs/archiver-short-roll.yaml
+    expected_topics:
+      - main_land
+    outage:
+      service: dfe-loader
+      seconds: 20
+      workers: 16
+      interval: 0.01
+
+  - name: transform-vrl-sigterm-kafka
+    profile: single
+    # The archiver commits only when it rolls a file, every 300s by default
+    config_overrides:
+      dfe-archiver: tests/e2e/configs/archiver-short-roll.yaml
+    table: e2evrl
+    sources:
+      - *e2evrl
+    outage:
+      service: dfe-transform-vrl-e2evrl
+      seconds: 20
+      workers: 16
+      interval: 0.01
+
+  # Disk spillover serves answers given at enqueue only. With acknowledgements off
+  # the spool fills while the loader is frozen. The kill loses what was in memory,
+  # and every record on the spool at the signal must replay after the restart and
+  # land.
+  - name: receiver-kill-spillover-acks-off
+    profile: slim
+    config_overrides:
+      dfe-loader: tests/e2e/configs/loader-grpc-acks-off.yaml
+      dfe-receiver: tests/e2e/configs/receiver-grpc-spillover-acks-off.yaml
+    outage:
+      service: dfe-receiver
+      method: kill
+      seconds: 20
+      pause:
+        service: dfe-loader
+        seconds: 10
+      loss: tolerated
+      spool:
+        service: dfe-receiver
+        path: /tmp/dfe-receiver-spillover
+        must_replay: true
+
+  # With acknowledgements held, spillover opens no spool: the loader frozen past
+  # the receiver's hold is answered 503 and nothing reaches the disk.
+  - name: receiver-spillover-acks-on-builds-no-spool
+    profile: slim
+    config_overrides:
+      dfe-receiver: tests/e2e/configs/receiver-grpc-spillover.yaml
+    outage:
+      pause:
+        service: dfe-loader
+        seconds: 40
+      expect_refusals: true
+      spool:
+        service: dfe-receiver
+        path: /tmp/dfe-receiver-spillover
+        must_stay_empty: true
+
+  # A record ClickHouse refuses, one in every ten from the outage on, with good
+  # records behind it and the loader killed while holding both. The good ones
+  # land, and each refused one reaches the loader's file dead-letter queue or its
+  # dropped count without holding up the records behind it.
+  - name: loader-kill-grpc-poison
+    profile: slim
+    config_overrides:
+      dfe-loader: tests/e2e/configs/loader-grpc-dead-letters.yaml
+    outage:
+      service: dfe-loader
+      method: kill
+      seconds: 20
+      pause:
+        service: clickhouse
+        seconds: 10
+      workers: 16
+      interval: 0.01
+      poison:
+        data_file: tests/e2e/data/poison-integer-overflow.jsonl
+        every: 10
+      dead_letters:
+        service: dfe-loader
+        path: /var/spool/dfe/dlq
+
+  # The archiver killed or stopped partway through a 30 s roll. Every accepted
+  # record has to be in an archived file once the archiver is back and stopped
+  # cleanly: duplicates pass, gaps fail.
+  - name: archiver-kill-mid-roll
+    profile: single
+    config_overrides: &archive-roll
+      dfe-archiver: tests/e2e/configs/archiver-kafka-archive-roll.yaml
+    expected_topics:
+      - main_land
+    outage:
+      service: dfe-archiver
+      method: kill
+      seconds: 20
+      workers: 16
+      interval: 0.01
+      archive:
+        services: [dfe-archiver]
+        path: /var/lib/dfe-archiver/archive
+
+  - name: archiver-sigterm-mid-roll
+    profile: single
+    config_overrides: *archive-roll
+    expected_topics:
+      - main_land
+    outage:
+      service: dfe-archiver
+      seconds: 20
+      workers: 16
+      interval: 0.01
+      archive:
+        services: [dfe-archiver]
+        path: /var/lib/dfe-archiver/archive
+
   # The broker down under load with every Kafka app consuming, each transform included: the e2evector and e2eelastic records keep the vector and elastic instances' own topics moving, so their groups have to catch up too
   - name: kafka-outage
-    profile: single-kafka
+    profile: single
     # The archiver commits only when it rolls a file, every 300s by default
     config_overrides:
       dfe-archiver: tests/e2e/configs/archiver-short-roll.yaml

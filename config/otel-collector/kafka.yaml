@@ -1,0 +1,29 @@
+# Project:   dfe-docker
+# File:      config/otel-collector/kafka.yaml
+# Purpose:   Broker, topic and consumer-group metrics, merged over config.yaml on profiles with a broker
+# Language:  YAML
+#
+# License:   BUSL-1.1
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+processors:
+  resource/kafka:
+    attributes:
+      - action: upsert
+        key: service.name
+        value: kafka
+
+receivers:
+  kafka_metrics:
+    # A comma-separated list decodes to one broker each
+    brokers: ${env:DFE_KAFKA_BOOTSTRAP_SERVERS}
+    collection_interval: 30s
+    protocol_version: "3.6.0"
+    scrapers: [brokers, topics, consumers]
+
+service:
+  pipelines:
+    metrics/kafka:
+      exporters: [clickhouse]
+      processors: [memory_limiter, resource/kafka, batch]
+      receivers: [kafka_metrics]

@@ -14,11 +14,11 @@ Three surfaces, three different questions.
 
 | Surface | Answers | Where |
 |---|---|---|
-| Health endpoints | is this process alive, can it work right now | `/livez`, `/readyz` |
+| Health endpoints | is this process alive and is it ready to work | `/livez`, `/readyz` |
 | Self-telemetry | what has the stack been doing | the `dfe.otel_*` tables |
-| The self test | did an event actually get through | `make post` |
+| The self test | did an event actually get through | `make post`, in [self-test.md](self-test.md) |
 
-Ingested data is a different question -- [troubleshooting.md](troubleshooting.md).
+Ingested data is a different question - [troubleshooting.md](troubleshooting.md). What `make post` claims is in [self-test.md](self-test.md) and the components and transports in [architecture.md](architecture.md).
 
 ## The health surface is three paths, with no aliases
 
@@ -29,21 +29,19 @@ aimed at one.
 
 | Service | Host port | Notes |
 |---|---|---|
-| dfe-receiver / loader / archiver / fetcher / transforms | 9090, 9091, 9093-9096 | all three paths |
+| dfe-receiver / loader / archiver | 9090, 9091, 9093 | all three paths |
+| dfe-fetcher and transform instances | none | all three paths on container port 9090, over the Docker network |
 | dfe-engine | 8003 | `/metrics` is on its container's own 9090, unpublished |
 | dfe-ui | none | all three on `:3000`, alongside the app |
 | dfe-proxy | 3000 | `/livez`, answered by Envoy itself |
 | otel-collector | 13133 | the `health_check` extension |
-| hyperdx | 8000 | `/health` -- third party, its own convention |
+| dfe-hyperdx | 8000 | `/health`, upstream HyperDX's own convention |
 
-These bind `DFE_BIND_HOST` (`127.0.0.1`), so curl them from the box, not your
-laptop.
+The metrics ports bind `DFE_BIND_HOST` and the engine, proxy and dfe-hyperdx ports `DFE_UI_BIND_HOST`, both `127.0.0.1` by default, so curl them from the box, not your laptop.
 
-On dfe-ui, an unknown path returns the 200 app shell rather than a 404 -- Next.js
-routes anything it does not recognise to the page. Only the three paths above are
-real there.
+On dfe-ui, an unknown path returns the 200 app shell rather than a 404 - Next.js routes anything it does not recognise to the page. Only the three paths above are served there.
 
-## Compose picks liveness or readiness for you
+## Compose gates on readiness, so the gated services report it
 
 Compose has no readiness condition. `depends_on: service_healthy` is the only
 startup gate, so anything others wait on must report READINESS.
@@ -52,6 +50,8 @@ startup gate, so anything others wait on must report READINESS.
 |---|---|---|
 | dfe-loader | `/readyz` | receiver and fetcher wait on it |
 | dfe-engine | `/readyz` | loader and proxy wait on it, and it provisions their schema |
+| dfe-proxy, dfe-hyperdx-proxy | Envoy admin `/ready` on 9901 | no curl in the image, so bash `/dev/tcp` sends the request |
+| dfe-hyperdx | `/health` on 8000 | its own convention, through `node`, as the image has no curl |
 | everything else | `/livez` | nothing gates on them |
 | otel-collector | none | distroless, so nothing inside can probe `:13133` |
 
@@ -60,64 +60,131 @@ the receiver starts against it.
 
 Kubernetes has separate probes and ignores `HEALTHCHECK`, so it never chooses.
 
-## Self-telemetry is pushed, never scraped
+## Self-telemetry is pushed, bar four pulls
 
-The stack's own telemetry leaves by a different door from the data it ingests, so
-a broken ingest pipeline cannot take the reporting on it down too.
+The stack's own telemetry leaves by a different door from the data it ingests, so a broken ingest pipeline cannot take the reporting on it down. Services push to the collector, the collector pulls ClickHouse and the host and dfe-hyperdx queries what it writes.
 
 ```mermaid
-flowchart LR
-    apps["DFE services"] -->|OTLP push :4317| col["otel-collector"]
-    apps -->|stdout| drv["Docker log driver"]
-    drv -->|fluent_forward :24224| col
-    chsrv[(ClickHouse system tables)] -->|sql_query pull| col
-    host("docker host /proc") -->|host_metrics pull| col
-    col -->|self-telemetry :8888| col
-    col -->|clickhouse exporter| ch[(dfe.otel_* tables)]
-    ch -.->|queries it| hdx["HyperDX"]
-
-    classDef on fill:#009E73,color:#ffffff,stroke:#000000
-    class col,ch on
+---
+config:
+  theme: base
+  look: neo
+  fontFamily: Inter, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif
+  flowchart:
+    curve: linear
+    nodeSpacing: 40
+    rankSpacing: 64
+    padding: 18
+    wrappingWidth: 280
+    htmlLabels: true
+  elk:
+    preset: modelOrder
+  themeVariables:
+    fontSize: 15px
+    lineColor: "#64748B"
+    primaryTextColor: "#0F172A"
+    nodeBorder: "#334155"
+    clusterBorder: "#0072B2"
+    edgeLabelBackground: "#FFFFFF"
+  themeCSS: >-
+    p{margin:0}
+    .node[data-look] rect,.node[data-look] path,.node[data-look] polygon,.node[data-look] .outer-path{filter:drop-shadow(0 1px 2px rgba(15,23,42,.10)) drop-shadow(0 6px 14px rgba(15,23,42,.10))}
+    .node rect{rx:10px;ry:10px}
+    .cluster rect{rx:16px;ry:16px}
+    .node .label div{min-width:150px}
+    .node.decision .label div{min-width:0}
+    .cluster[data-look] rect{filter:none}
+    .nodeLabel{line-height:1.35}
+    .nodeLabel b{font-weight:600;font-size:15px;letter-spacing:-0.01em}
+    .nodeLabel span{font-size:12.5px;font-weight:400;color:#334155}
+    .cluster-label span.nodeLabel{display:inline-block;background:#FFFFFF;color:#0B2A3F;border:1.5px solid #0072B2;border-radius:999px;padding:2px 12px;font-size:11.5px;font-weight:700;letter-spacing:.09em;text-transform:uppercase}
+    .flowchart-link{stroke-width:1.75px}
+    .labelBkg{background:transparent!important}
+    span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
+    span.edgeLabel p{background:transparent!important}
+    .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
+    .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
+    .icon-shape p{background:transparent!important;color:#0F172A}
+    .ingest .label-icon{color:#0E8A7D}
+    .xform .label-icon{color:#7B4FB0}
+    .load .label-icon{color:#0072B2}
+    .bus .label-icon{color:#A8517F}
+    .store .label-icon{color:#00785A}
+    .ui .label-icon{color:#D9480F}
+    .ext .label-icon{color:#64748B}
+---
+flowchart TB
+    accTitle: L4 Detail -- Self-telemetry
+    accDescr: DFE services push metrics and traces over OTLP to the otel-collector. Docker's log driver forwards the stdout of the DFE containers to it while container log shipping is on. The collector pulls ClickHouse's system tables and the host's CPUs itself. It writes logs, metrics and traces to the dfe.otel_ tables, which dfe-hyperdx queries.
+    subgraph pushed["Pushed"]
+        direction LR
+        apps("<b>DFE services</b><br/><span>OTLP :4317</span>")
+        driver("<b>Docker log driver</b><br/><span>fluent :24224</span>")
+    end
+    subgraph pulled["Pulled"]
+        direction LR
+        chsys[("<b>ClickHouse</b><br/><span>system tables</span>")]
+        host("<b>Host /proc</b>")
+    end
+    subgraph collect["Collect and query"]
+        direction LR
+        col("<b>otel-collector</b>")
+        otel[("<b>dfe.otel_* tables</b>")]
+        hdx("<b>dfe-hyperdx</b>")
+        col -->|writes| otel
+        otel -.-> hdx
+    end
+    pushed -->|pushed| collect
+    pulled -->|scraped| collect
+    class apps,col part
+    class driver,host ext
+    class chsys,otel store
+    class hdx ui
+  classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
+  classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
+  classDef xform fill:#FFFFFF,stroke:#7B4FB0,stroke-width:3px,color:#0F172A
+  classDef load fill:#FFFFFF,stroke:#0072B2,stroke-width:3px,color:#0F172A
+  classDef bus fill:#FFFFFF,stroke:#A8517F,stroke-width:3px,color:#0F172A
+  classDef store fill:#FFFFFF,stroke:#00785A,stroke-width:3px,color:#0F172A
+  classDef ui fill:#FFFFFF,stroke:#D9480F,stroke-width:3px,color:#0F172A
+  classDef decision fill:#FFFFFF,stroke:#9A6700,stroke-width:3px,color:#0F172A
+  classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
+  classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
+  classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
+  style pushed fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+  style pulled fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+  style collect fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
 ```
 
-Services PUSH. HyperDX reads ClickHouse rather than receiving anything -- the
+*Figure 1. L4 Detail - Self-telemetry. The arrow to dfe-hyperdx is a read, and the collector's own `:8888` metrics and dfe-hyperdx's `:8000` are scraped.* Up: [dfe-docker documentation](README.md).
+
+Services PUSH. dfe-hyperdx reads ClickHouse rather than receiving anything -- the
 fork ships no OTLP receiver, so the collector's exporter writes the tables it
 queries. This is the same chain Kubernetes runs.
 
-Three of the collector's inputs are PULLS, not pushes, because their sources cannot
-push. `host_metrics` reads the docker host's CPUs for the usage readings below.
-`sql_query` reads ClickHouse's own `system.metrics`, `system.events` and
-`system.parts` on a 30s interval -- the `:9363` Prometheus endpoint is not exposed
-by the stack's image, and these system tables are readable on any provider,
-managed ClickHouse included. The `prometheus` receiver scrapes the collector's own
-`service.telemetry` endpoint on loopback, which is what puts queue depth and
-refused/failed counts (`otelcol_*`) into the same pipeline as everything else.
+Four of the collector's inputs are PULLS, because their sources cannot push. `host_metrics` reads the docker host's CPUs for the usage readings below. `sql_query` reads ClickHouse's own `system.metrics`, `system.events` and `system.parts` on a 30s interval - the `:9363` Prometheus endpoint is not exposed by the stack's image and these system tables are readable on any provider, managed ClickHouse included. The `prometheus` receiver scrapes the collector's own `service.telemetry` endpoint on 127.0.0.1:8888, which puts queue depth and refused/failed counts (`otelcol_*`) into the same pipeline and dfe-hyperdx's API at `dfe-hyperdx:8000`. `sql_query/usage` is the fourth, below.
 
-Between them they are what the pre-canned DFE ClickHouse Health and DFE Pipeline
-Health dashboards read. Without them those dashboards render empty here while
-working on Kubernetes.
+The DFE ClickHouse Health and DFE Pipeline Health dashboards read `sql_query` and `prometheus`. DFE Kafka reads `kafka_metrics`, on a profile with a broker ([configuration](configuration.md)).
 
-`/metrics` is a SEPARATE pathway, for anything that scrapes. This repo ships
-nothing that does. Enabling push does not disable it: a Prometheus estate and a
-HyperDX estate are both served.
+`/metrics` is a SEPARATE pathway, for anything that scrapes. Nothing in this repo scrapes a DFE app's `/metrics` and enabling push does not disable it, so a Prometheus estate and an OTLP one are both served.
 
-dfe-engine's Overview counts cores from the usage rollup dfe-schemas declares, and that rollup reads the Kubernetes shape. So the collector reports Compose in it:
+dfe-engine's Overview counts cores from the usage rollup dfe-schemas declares. That rollup reads the Kubernetes metric names, so the collector reports Compose in it:
 
 | Reading | Where it comes from here | Table |
 |---|---|---|
 | `k8s.container.cpu_request` | `sql_query/usage`: the CPU limit of each service the stack runs | `otel_metrics_gauge` |
-| `k8s.pod.phase`, 2 (Running) | the same query, at the same instant, which the rollup requires beside each limit | `otel_metrics_gauge` |
+| `k8s.pod.phase`, 2 (Running) | the same query, at the same instant, which the rollup needs beside each limit | `otel_metrics_gauge` |
 | `system.cpu.logical.count` | `host_metrics`, through the host's `/proc` mounted read-only at `/hostfs/proc` | `otel_metrics_sum` |
 
-All three carry `k8s.node.name`, the docker host's name, which joins a service's cores to its host's.
+All three have `k8s.node.name`, the docker host's name, which joins a service's cores to its host's.
 
-- Compose carries CPU limits where Kubernetes counts requests, so a service counts its ceiling. Limits can add up to more than the host has, and then cores deployed reads higher than worker-node cores.
+- Compose sets CPU limits where Kubernetes counts requests, so a service counts its ceiling. When limits add up to more than the host has, cores deployed reads higher than worker-node cores.
 - A one-shot (`restart: "no"`) exits once its job is done and does not count. A service with no CPU limit (`DFE_SERVICE_CPUS=0`, say) counts every core on the host.
-- `make dev`, `ci`, `up` and `apply` read the limits from the compose model of what `up` starts and hand them to the collector as `DFE_USAGE_CPU_LIMITS` and `DFE_USAGE_NODE_NAME`. A collector started by a plain `docker compose up` has neither, so cores deployed reads as not measured. `make apply` recreates the collector when an added or deleted source moved them.
+- `make dev`, `ci`, `up`, `infra` and `apply` read the limits from the compose model of what `up` starts and hand them to the collector as `DFE_USAGE_CPU_LIMITS` and `DFE_USAGE_NODE_NAME`. A collector started by a plain `docker compose up` has neither, so cores deployed reads as not measured. `make apply` recreates the collector when an added or deleted source moved them.
 
-## Turning self-monitoring on and off
+## What reports, and turning it off
 
-Every profile declares `otel: true`. `DFE_OTEL_ENABLED=false` turns it off.
+Every profile declares `otel: true`. `DFE_OTEL_ENABLED=false` turns it off. Container stdout reaches `dfe.otel_logs` through Docker's fluentd log driver unless `DFE_CONTAINER_LOGS_ENABLED=false`, below.
 
 | Variable | Default | Effect |
 |---|---|---|
@@ -125,33 +192,28 @@ Every profile declares `otel: true`. `DFE_OTEL_ENABLED=false` turns it off.
 | `DFE_OTEL_EXPORTER_ENDPOINT` | empty | where services push -- **empty exports nothing** |
 | `DFE_OTEL_DATABASE` | `dfe` | database the collector writes |
 | `DFE_OTEL_HEALTH_PORT` | `13133` | the `health_check` extension |
-| `DFE_ENGINE_METRICS_BACKEND` | `prometheus` | `opentelemetry` makes dfe-engine push |
+| `DFE_ENGINE_API_METRICS_BACKEND` in `env/engine.env` | `opentelemetry` | makes dfe-engine push. `prometheus` serves `/metrics` only |
 
-The endpoint picks the shape. Enabling the profile points services at the bundled
-collector. Name your own endpoint and they push there instead, which is how you
-feed an external OTLP backend with no bundled collector at all.
+The endpoint decides where services push. Enabling the profile points services at the bundled collector. Name your own endpoint and they push there instead, which is how you feed an external OTLP backend with no bundled collector at all.
 
 The collector's OTLP ports are NOT published. Self-monitoring stays on the
 Compose network. Note `4317`/`4318` on the host are dfe-receiver's OTLP INGEST
 edge -- data coming in from your estate, pointing the other way.
 
-## What reports
+What reports:
 
 | Component | Pushes? | Why |
 |---|---|---|
-| the six Rust services | metrics and traces, when built against scalo >= 2.10.11 | scalo's `metrics` feature pulls `otel-metrics` and `otel-tracing`, so OTLP export is on by default (scalo-rs#30) |
-| dfe-engine | metrics and traces, once the profile sets the backend | scalo-py has an exporter, its CLI defaults the backend to prometheus (scalo-py#11) |
-| dfe-hunt-runner | metrics, as `dfe_hunt_*` | it has no listener to scrape, and scalo-py's default backend pushes on `OTEL_EXPORTER_OTLP_ENDPOINT` alone |
-| dfe-ui | no metrics | `@opentelemetry/api` only, no SDK. Serves `/metrics` on `:3000` |
+| the seven Rust services | metrics and traces | scalo's `metrics` feature pulls `otel-metrics` and `otel-tracing`, so OTLP export is on by default (scalo-rs#30) |
+| dfe-engine | metrics and traces, on the `opentelemetry` backend `env/engine.env` ships | scalo-py's exporter and its CLI defaults the backend to `opentelemetry` (scalo-py#11) |
+| dfe-hunt-runner | metrics, as `dfe_hunt_*` | it has no listener to scrape and its default `opentelemetry` backend pushes on `OTEL_EXPORTER_OTLP_ENDPOINT` alone |
+| dfe-ui | metrics, over OTLP/HTTP | `@opentelemetry/sdk-metrics` from its `instrumentation.ts`, on `DFE_OTEL_EXPORTER_HTTP_ENDPOINT`. It serves `/metrics` on `:3000`. The self test needs its rows, like every pusher here (`OTEL_PUSHER_PREFIXES` in `scripts/post.py`) |
 | every DFE service | LOGS, via Docker's log driver | nothing in the stack exports logs over OTLP, so stdout is shipped instead -- see below |
 
 `OTEL_EXPORTER_OTLP_ENDPOINT` is set on every service regardless, so a rebuilt
 component starts reporting with no config change here.
 
-Each Rust service pushes the scalo chassis set -- the `worker_pool_*` family,
-`process_*` and `container_*` -- plus whatever it defines itself; the loader adds
-`rdkafka_*`. What decides whether a service reports is the scalo version its image
-links, not this repo's configuration.
+Each Rust service pushes the scalo chassis set - the `worker_pool_*` family, `process_*` and `container_*` - plus whatever it defines itself and the loader adds `rdkafka_*`. What decides whether a service reports is the scalo version its image links, not this repo's configuration.
 
 The `opentelemetry` backend is DUAL -- it pushes and keeps serving `/metrics`
 (`readers=[otlp(grpc)->..., prometheus(/metrics)]`), so the switch costs a
@@ -159,7 +221,7 @@ scraping estate nothing.
 
 ## Container logs go through the log driver, not a file reader
 
-Nothing in the stack exports logs over OTLP, so the lines a service writes to stdout reach ClickHouse a different way: Docker's own `fluentd` log driver sends them to the collector's `fluent_forward` receiver, which turns the driver's tag into `ServiceName` and writes `dfe.otel_logs`. Search them in HyperDX on the `otel_logs` source.
+Nothing in the stack exports logs over OTLP, so the lines a service writes to stdout reach ClickHouse a different way: Docker's own `fluentd` log driver sends them to the collector's `fluent_forward` receiver, which turns the driver's tag into `ServiceName` and writes `dfe.otel_logs`. Search them in dfe-hyperdx on the `otel_logs` source.
 
 Kubernetes reads the same lines off the node with a DaemonSet filelog receiver.
 That does not port: the files live under the daemon's data-root, which is not
@@ -167,74 +229,20 @@ That does not port: the files live under the daemon's data-root, which is not
 Desktop, and listing that directory needs root. The log driver needs no host path
 and no privilege.
 
-**`docker compose logs` cannot read back a fluentd-driven stream.** Only DFE's
-own services move onto the driver -- ClickHouse, the broker, the proxies and
-HyperDX keep `json-file`, because those are what you read when the DFE side is
-the thing that is broken. Put every service back with:
+**`docker compose logs` still reads these services.** Docker's dual logging keeps a local copy of each line, so the driver adds the collector without taking the CLI away. Only DFE's own services and dfe-hyperdx move onto the driver: ClickHouse, the broker and the proxies keep `json-file`. Put every service back with:
 
-```
+```bash
 DFE_CONTAINER_LOGS_ENABLED=false
 ```
 
 | Variable | Default | Effect |
 |---|---|---|
 | `DFE_CONTAINER_LOGS_ENABLED` | `true` | ships DFE container stdout when a collector runs |
-| `DFE_CONTAINER_LOG_ADDRESS` | `tcp://127.0.0.1:24224` | where the DAEMON sends it |
+| `DFE_CONTAINER_LOG_ADDRESS` | `tcp://<DFE_BIND_HOST>:<DFE_OTEL_FLUENT_PORT>` | where the DAEMON sends it |
 | `DFE_OTEL_FLUENT_PORT` | `24224` | the collector's receiver, on `DFE_BIND_HOST` |
 
-The driver runs with `fluentd-async`, so a container starts whether or not the
-collector is up. Without it Docker refuses to create a container it cannot reach
-a logging endpoint for, which would put the collector on the startup path of the
-whole stack. Lines written while the collector is down queue in the daemon and
-are sent when it answers.
+The driver runs with `fluentd-async`, so a container starts whether or not the collector is up. Without it Docker will not create a container it cannot reach a logging endpoint for, which would put the collector on the startup path of the whole stack. Lines written while the collector is down queue in the daemon and are sent when it answers.
 
-It also runs with `fluentd-request-ack`, and the queue depends on it. The
-collector's host port is Docker's port proxy, which accepts connections from the
-moment the container starts, before the collector inside is listening, and drops
-what it is sent. Without an ack the driver counts those lines as delivered, and a
-service starting beside the collector loses its startup lines.
+It runs with `fluentd-request-ack` and the queue depends on it. The collector's host port is Docker's port proxy, which accepts connections from the moment the container starts, before the collector inside is listening and drops what it is sent. Without an ack the driver counts those lines as delivered and a service starting beside the collector loses its startup lines.
 
 Of the host's own metrics only its CPUs are collected, for the usage readings.
-
-## What a passing self test proves
-
-`make post` makes up to seven claims and each one the profile can make must hold:
-
-- **Ingest.** Three marked events posted at the profile's ingest edge come back
-  as those exact rows in `dfe.main` inside 60s.
-- **Self-monitoring**, when a collector is running. Rows in the `dfe.otel_*` tables
-  NEWER than five minutes, and a row in `dfe.otel_logs` under each of
-  `dfe-engine`, `dfe-loader` and `dfe-receiver` written since that container
-  started. On the gRPC tier the loader logs at startup and is quiet after it, so
-  a five-minute window can age its only lines out while the earlier claims run.
-  Every service that pushes has fresh metric rows under its own name, and the hunt
-  runner also reports `dfe_hunt_backlog` and `dfe_hunt_tick_duration_seconds`.
-- **Observability**, when HyperDX is running. Its API returns the six seeded
-  sources and at least one provisioned dashboard, read through the proxy that
-  gives it an identity.
-- **Console.** Those same marked rows read back through the engine query API.
-- **Hunts.** A hunt created while the runner is up is picked up without a
-  restart, and a run queued through the API detects exactly the events its rule
-  matches and none of its near misses.
-- **Subscription**, where the tier has a bus. The loader is fetching at least one
-  topic. It skips on the gRPC tiers.
-- **Routing**, where the engine renders the tier's app config. A source created
-  through the API reaches the running receiver, and a record matching its rule
-  lands in a table of its own. The source is deleted afterwards and then that
-  table is dropped, because the engine's source delete leaves the table.
-
-Once every claim has run, the three ingest rows are deleted: a lightweight `DELETE`, or a mutation (`ALTER TABLE ... DELETE`) on a table whose projections refuse one. A delete that does not finish within 60s is reported, never failed.
-
-The freshness window is what makes the second claim mean "streaming now" rather
-than "streamed once". The first two are the pair the Kubernetes bootstrap smoke
-asserts as CORE 1 and CORE 2.
-
-`complete-single-node-stack` asserts them, plus the HTTP surface through the
-proxy. Outcomes and opt-out:
-[operating.md](operating.md#the-power-on-self-test-and-what-a-pass-proves).
-
-## Related
-
-- [operating.md](operating.md) -- exposure, limits, secrets, upgrades, the dial
-- [troubleshooting.md](troubleshooting.md) -- reading stack state, diagnosing failures
-- [architecture.md](architecture.md) -- components, transports, how data moves

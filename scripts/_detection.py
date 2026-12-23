@@ -36,7 +36,7 @@ HUNT_CRON = "* * * * *"
 SEVERITY = "high"
 # Each event's label rides in `_tags` beside the marker, which the landing schema keeps.
 LABEL_EXPRESSION = "toString(`_tags`.event)"
-# The tenant field: the receiver binds it and dfe-loader reads it alone.
+# The tenant field: the receiver binds it and dfe-loader reads it alone
 ORG_ID_FIELD = "_org_id"
 
 POLL_SECONDS = 3.0
@@ -268,7 +268,12 @@ def last_load_ms(raw: str) -> int | None:
 
 def _hunt_rows(*, target: str, hunt: str) -> str:
     """The FROM and WHERE that select one hunt's detections in `target`."""
-    return f"FROM {target} WHERE hunt_name = '{escape_literal(hunt)}'"
+    return f"FROM {target} WHERE {hunt_predicate(hunt=hunt)}"
+
+
+def hunt_predicate(*, hunt: str) -> str:
+    """The condition that selects one hunt's detections."""
+    return f"hunt_name = '{escape_literal(hunt)}'"
 
 
 def detection_count_sql(*, target: str, hunt: str) -> str:

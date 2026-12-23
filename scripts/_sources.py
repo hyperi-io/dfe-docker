@@ -24,6 +24,8 @@ from urllib.parse import quote
 import instances
 import resolve_profile
 from _common import (
+    COMPOSE_ONE_SHOTS_FILE,
+    CONFIG_CHECK_PREFIX,
     FALSY,
     PER_SOURCE_APP_KEYS,
     SERVICE_CONFIG_FILE,
@@ -43,17 +45,19 @@ ENGINES = tuple(
 )
 # The dfe-engine setting each tier variable resolve_profile.py exports reaches (docker-compose.yml dfe-engine `environment`)
 ENGINE_SETTINGS = {
-    resolve_profile.APP_CONFIG_MOUNT_VAR: "DFE_DEPLOYMENT_APP_CONFIG_MOUNT",
-    resolve_profile.ENGINE_APP_CONFIG_BASE_DIR_VAR: "DFE_DEPLOYMENT_APP_CONFIG_BASE_DIR",
-    resolve_profile.ENGINE_APP_CONFIG_DIR_VAR: "DFE_DEPLOYMENT_APP_CONFIG_DIR",
-    resolve_profile.ENGINE_BROKER_ENV_VAR: "DFE_KAFKA_BOOTSTRAP_SERVERS",
-    resolve_profile.ENGINE_CONTRACT_DIR_VAR: "DFE_APP_CONTRACT_DIR",
-    resolve_profile.STACK_PROFILE_VAR: "DFE_PROFILE",
-    resolve_profile.TRANSPORT_BUS_PRESENT_VAR: "DFE_TRANSPORT_BUS_PRESENT",
-    resolve_profile.TRANSPORT_DEFAULT_VAR: "DFE_TRANSPORT_DEFAULT",
+    resolve_profile.APP_CONFIG_MOUNT_VAR: "DFE_ENGINE_DEPLOYMENT_APP_CONFIG_MOUNT",
+    resolve_profile.ENGINE_APP_CONFIG_BASE_DIR_VAR: "DFE_ENGINE_DEPLOYMENT_APP_CONFIG_BASE_DIR",
+    resolve_profile.ENGINE_APP_CONFIG_DIR_VAR: "DFE_ENGINE_DEPLOYMENT_APP_CONFIG_DIR",
+    resolve_profile.ENGINE_BROKER_ENV_VAR: "DFE_ENGINE_KAFKA_BOOTSTRAP_SERVERS",
+    resolve_profile.ENGINE_CONTRACT_DIR_VAR: "DFE_ENGINE_APP_CONTRACT_DIR",
+    resolve_profile.STACK_PROFILE_VAR: "DFE_ENGINE_PROFILE",
+    resolve_profile.TRANSPORT_BUS_PRESENT_VAR: "DFE_ENGINE_TRANSPORT_BUS_PRESENT",
+    resolve_profile.TRANSPORT_DEFAULT_VAR: "DFE_ENGINE_TRANSPORT_DEFAULT",
 }
 # Where a source's upload fixtures live, relative to the repo root
 FIXTURE_DIR = Path("tests") / "e2e"
+# Where dfe-engine writes each service's custom keys and each app's instance index (docker-compose.yml dfe-engine `volumes`)
+APP_ENV_MOUNT = "/app/app-env"
 # The service each engine restart hint names (dfe-engine appmgmt/appconfig.py APPLY_COMMAND)
 HINT_SERVICE = re.compile(r"SERVICES=(\S+)")
 LAND_SUFFIX = "_land"
@@ -71,7 +75,7 @@ SCHEMA_KEYS = frozenset(
     }
 )
 # The header and schema resources/seed/sources/syslog.yaml gives a receiver source
-SOURCE_HEADER = {"type": "common-header/timeseries", "version": "1.0.1"}
+SOURCE_HEADER = {"type": "common-header/timeseries", "version": "1.0.4"}
 SOURCE_KEYS = frozenset({"files", "name", "schema", "transform"})
 # The field the receiver labels a record by, which each source matches on its own name
 SOURCE_LABEL_FIELD = "_source"
@@ -296,7 +300,6 @@ def engine_environment(*, profile_name: str, transport: str) -> dict[str, str]:
     """
     tier = resolve_profile.engine_tier(
         configured_broker="",
-        content_dir=resolve_profile.ENGINE_CONTENT_DIR,
         profile_name=profile_name,
         renders=True,
         transport=transport,
@@ -335,11 +338,40 @@ def hinted_services(*, replies: Sequence[object]) -> list[str]:
     return named
 
 
-def indexed(*, sources: Sequence[Source]) -> dict[str, list[str]]:
-    """The sources dfe-engine's instance index lists now, by app, the shape scripts/instances.py writes a fragment from."""
+def app_env_volume(*, env_dir: Path) -> str:
+    """The mount giving dfe-engine `env_dir` as the tree it writes custom keys and instance indexes into."""
+    return f"{env_dir}:{APP_ENV_MOUNT}"
+
+
+def suite_env_override(*, compose_text: str, env_dir: Path) -> str:
+    """A compose override giving each app the custom keys in `env_dir` in place of the checkout's.
+
+    Each app's `env_file` list is restated with `!override`, the operator's own env file kept and the engine-written `env/<app>.custom.env` moved to `env_dir`. An app's config check gets the same list, as its `extends` reads the committed file.
+    """
+    lines = ["services:"]
+    one_shots = COMPOSE_ONE_SHOTS_FILE.read_text(encoding="utf-8")
+    for name, paths in sorted(
+        instances.committed_env_files(compose_text=compose_text).items()
+    ):
+        if not (any(path.endswith(instances.CUSTOM_ENV_SUFFIX) for path in paths)):
+            continue
+        check = f"{CONFIG_CHECK_PREFIX}{name}"
+        for service in [name, check] if f"\n  {check}:\n" in one_shots else [name]:
+            lines += [f"  {service}:", "    env_file: !override"]
+            for path in instances.env_files_in(env_dir=env_dir, paths=paths):
+                lines += [f"      - path: {path}", "        required: false"]
+    return "\n".join(lines) + "\n"
+
+
+def indexed(
+    *, sources: Sequence[Source], env_dir: Path | None = None
+) -> dict[str, list[str]]:
+    """The sources dfe-engine's instance index in `env_dir` lists now, by app, the shape scripts/instances.py writes a fragment from."""
     found = {}
     for source in sources:
-        listed = instances.read_index(path=instances.index_file(service=source.app))
+        listed = instances.read_index(
+            path=instances.index_file(service=source.app, env_dir=env_dir)
+        )
         if source.name in listed:
             found.setdefault(source.app, []).append(source.name)
     return found
@@ -356,10 +388,7 @@ def kafka_bootstrap(*, transport: str) -> str:
 
 
 def engine_transport(*, transport: str) -> dict[str, str]:
-    """The three settings that tell dfe-engine whether a bus exists, keyed by the variable each reaches it through.
-
-    The engine creates and waits for dead-letter topics on any deployment whose bus is present, so a direct gRPC test run from a Kafka profile's `.env` has to say it has none.
-    """
+    """The settings that tell dfe-engine whether a bus exists, since it waits for dead-letter topics on any deployment that has one."""
     bus = transport == "kafka"
     return {
         resolve_profile.ENGINE_BROKER_ENV_VAR: kafka_bootstrap(transport=transport),

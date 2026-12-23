@@ -13,7 +13,7 @@ Reads service_profiles.yaml, resolves the active profile (overridable via DFE_PR
 For kafka transport, KAFKA_BACKEND selects the backend (defaults to redpanda).
 
 A profile declares its whole FOOTPRINT, not just the data plane. The optional
-``core`` / ``kafbat`` / ``hyperdx`` / ``clickhouse`` / ``otel`` / ``auth`` keys
+``core`` / ``kafbat`` / ``hyperdx`` / ``clickhouse`` / ``otel`` / ``gnmic`` / ``auth`` keys
 say which of those components run; an absent key keeps the historical default, so
 a profile that declares none behaves exactly as it did before the keys existed.
 
@@ -56,9 +56,11 @@ from _common import (  # noqa: E402
     SERVICE_CONFIG_FILE,
     SERVICE_PROFILES_FILE,
     SERVICE_TO_RENDERED_CONFIG_VAR,
+    SHARED_SOURCE_APPS,
     _load_dotenv,
     _print,
     _rel_path,
+    proxy_tls_on,
 )
 from build_dev_images import (  # noqa: E402
     buildable_components,
@@ -68,7 +70,7 @@ from build_dev_images import (  # noqa: E402
 
 AUTH_ENABLED_ENV_VAR = "DFE_AUTH_ENABLED"
 # One proxy per infra-UI ORIGIN, not per UI: oauth2-proxy serves a single
-# --http-address, and HyperDX's app and API are two origins of one UI. Each list
+# --http-address, and dfe-hyperdx's app and API are two origins of one UI. Each list
 # rides on its UI being in the footprint -- a proxy in front of a UI that is not
 # running is a port bound to nothing.
 AUTH_KAFBAT_SERVICES = ["oauth2-proxy-kafbat"]
@@ -95,6 +97,9 @@ IN_STACK_BROKER = "kafka:9092"
 STACK_PROFILE_VAR = "DFE_STACK_PROFILE"
 TRANSPORT_BUS_PRESENT_VAR = "DFE_TRANSPORT_BUS_PRESENT"
 TRANSPORT_DEFAULT_VAR = "DFE_TRANSPORT_DEFAULT"
+PROFILE_ENV_NAME = "profile.env"
+# The receiver's dead-letter backend, unset to keep its cascade of Kafka first and the spool file behind it
+RECEIVER_DLQ_MODE_VAR = "DFE_RECEIVER_DLQ_MODE"
 
 # `make stack` pins dfe-ui as a container reference (tag@sha256:...), which is
 # what the image line needs and is not a version anyone reads. The engine reports
@@ -106,28 +111,33 @@ CORE_ENABLED_ENV_VAR = "DFE_CORE_ENABLED"
 CORE_SERVICES = ["dfe-engine", "dfe-hunt-runner", "dfe-ui", "dfe-proxy"]
 
 HYPERDX_ENABLED_ENV_VAR = "DFE_HYPERDX_ENABLED"
-# What the ENGINE is handed, so its HyperDX control surface follows the resolved
+# What the ENGINE is handed, so its dfe-hyperdx control surface follows the resolved
 # footprint rather than a second switch an operator has to remember.
 HYPERDX_RESOLVED_VAR = "DFE_HYPERDX_RESOLVED"
 HYPERDX_RESOLVED_BASE_URL_VAR = "DFE_HYPERDX_RESOLVED_BASE_URL"
 # The in-stack API by service name and container port; .env names an external
-# HyperDX instead, the same precedence the broker above has.
+# dfe-hyperdx instead, the same precedence the broker above has.
 HYPERDX_BASE_URL_ENV_VAR = "DFE_HYPERDX_BASE_URL"
-IN_STACK_HYPERDX = "http://hyperdx:8000"
+IN_STACK_HYPERDX = "http://dfe-hyperdx:8000"
 # dfe-dashboards is the one-shot that writes the engine's shipped dashboards into
-# the volume HyperDX's provisioner reads; it exits before hyperdx starts.
-# dfe-hyperdx-proxy carries the two HyperDX host ports, so the infra exposure
+# the volume dfe-hyperdx's provisioner reads; it exits before dfe-hyperdx starts.
+# dfe-hyperdx-proxy carries the two dfe-hyperdx host ports, so the infra exposure
 # dials and the `auth` profile govern one service.
 HYPERDX_SERVICES = [
     "dfe-dashboards",
+    "dfe-hyperdx",
     "dfe-hyperdx-proxy",
-    "hyperdx",
     "hyperdx-documentdb",
     "hyperdx-documentdb-tls",
 ]
 
 OTEL_ENABLED_ENV_VAR = "DFE_OTEL_ENABLED"
 OTEL_SERVICES = ["otel-collector"]
+
+# gnmic pushes OTLP to the bundled collector, so needs otel
+GNMIC_ENABLED_ENV_VAR = "DFE_GNMIC_ENABLED"
+GNMIC_SERVICES = ["gnmic"]
+
 # Where the services push when the bundled collector runs and .env names no
 # endpoint of its own. Empty exports nothing, which is the stack default.
 OTEL_ENDPOINT_ENV_VAR = "DFE_OTEL_EXPORTER_ENDPOINT"
@@ -144,14 +154,7 @@ def otel_http_endpoint(endpoint: str) -> str:
     return endpoint
 
 
-# The Rust services push whenever the endpoint is set. dfe-engine also needs its
-# backend switched, because scalo-py's CLI defaults it to prometheus (scalo-py#11).
-# `opentelemetry` is dual -- it pushes AND keeps serving /metrics, so switching
-# costs a scraping estate nothing.
-OTEL_ENGINE_BACKEND_ENV_VAR = "DFE_ENGINE_METRICS_BACKEND"
-OTEL_ENGINE_BACKEND = "opentelemetry"
-
-# What the engine is handed as DFE_ADMIN_LINKS: the JSON list of admin UIs a
+# What the engine is handed as DFE_ENGINE_ADMIN_LINKS: the JSON list of admin UIs a
 # browser can open on this stack.
 ADMIN_LINKS_VAR = "DFE_ADMIN_LINKS_RESOLVED"
 # Compose's own fallback for DFE_EXTERNAL_ORIGIN, and the override the
@@ -194,15 +197,6 @@ ADMIN_UIS = {
         probe_url="http://kafka-ui:8080",
         origin_var="",
     ),
-    "hyperdx": _AdminUi(
-        name="Search",
-        purpose="Logs, metrics and traces",
-        port_var="DFE_HYPERDX_APP_PORT",
-        default_port="8090",
-        # The proxy carrying HyperDX's host port, so one probe answers for both.
-        probe_url="http://dfe-hyperdx-proxy:8090",
-        origin_var="DFE_HYPERDX_APP_URL",
-    ),
 }
 
 # Footprint components a profile may declare: yaml key -> (env override, default
@@ -212,6 +206,7 @@ FOOTPRINT_KEYS = {
     "auth": (AUTH_ENABLED_ENV_VAR, False),
     "clickhouse": ("DFE_CLICKHOUSE_ENABLED", True),
     "core": (CORE_ENABLED_ENV_VAR, True),
+    "gnmic": (GNMIC_ENABLED_ENV_VAR, False),
     "hyperdx": (HYPERDX_ENABLED_ENV_VAR, False),
     "kafbat": ("KAFBAT_ENABLED", True),
     "otel": (OTEL_ENABLED_ENV_VAR, False),
@@ -221,33 +216,37 @@ PROFILE_ENV_VAR = "DFE_PROFILE"
 PROFILE_ACTIVE_YAML_FIELD = "active_profile"
 PROFILE_LIST_YAML_FIELD = "profiles"
 PROFILE_SERVICE_CONFIG_YAML_FIELD = "config_path"
-# Every retired profile name and the profile its refusal names instead: one that ran a fetcher, an archiver or a transform runs on single, the rest on slim
+# The transport each profile runs, which its `transport` key must agree with
+PROFILE_TRANSPORTS = {"slim": "grpc", "single": "kafka"}
+# Every retired profile name and the profile its refusal names instead. A name that ran a per-source app or an archiver moves to single, the rest of the gRPC ones to slim, and every Kafka one to single because slim has no broker
 RETIRED_PROFILES = {
-    "grpc-fetcher": "single-grpc",
-    "grpc-full": "single-grpc",
-    "grpc-minimal": "slim-grpc",
-    "grpc-receiver": "slim-grpc",
-    "grpc-receiver-transform-vrl": "single-grpc",
-    "kafka-elastic-cisco-ios": "single-kafka",
-    "kafka-fetcher": "single-kafka",
-    "kafka-filebeat": "single-kafka",
-    "kafka-filebeat-vector": "single-kafka",
-    "kafka-full": "single-kafka",
-    "kafka-full-transform-elastic": "single-kafka",
-    "kafka-full-transform-vrl": "single-kafka",
-    "kafka-minimal": "slim-kafka",
-    "kafka-receiver": "slim-kafka",
-    "kafka-receiver-archiver": "single-kafka",
-    "kafka-receiver-transform-vector": "single-kafka",
-    "kafka-resilience": "single-kafka",
-    "single": "single-kafka",
-    "slim": "slim-grpc",
+    "grpc-fetcher": "single",
+    "grpc-full": "single",
+    "grpc-minimal": "slim",
+    "grpc-receiver": "slim",
+    "grpc-receiver-transform-vrl": "single",
+    "kafka-elastic-cisco-ios": "single",
+    "kafka-fetcher": "single",
+    "kafka-filebeat": "single",
+    "kafka-filebeat-vector": "single",
+    "kafka-full": "single",
+    "kafka-full-transform-elastic": "single",
+    "kafka-full-transform-vrl": "single",
+    "kafka-minimal": "single",
+    "kafka-receiver": "single",
+    "kafka-receiver-archiver": "single",
+    "kafka-receiver-transform-vector": "single",
+    "kafka-resilience": "single",
+    "single-grpc": "slim",
+    "single-kafka": "single",
+    "slim-grpc": "slim",
+    "slim-kafka": "single",
 }
 
 SERVICE_KAFKA_DEFAULT = "redpanda"
 SERVICE_KAFKA_OPTIONS = {
-    "redpanda": "kafka-redpanda",
     "apache": "kafka-apache",
+    "redpanda": "kafka-redpanda",
 }
 SERVICE_TO_CONFIG_VAR = {
     "dfe-archiver": "DFE_ARCHIVER_CONFIG",
@@ -269,14 +268,12 @@ APP_CONFIG_MOUNT = "/etc/dfe/apps"
 # can require the mount beside the path, rather than the path alone.
 APP_CONFIG_VOLUME = "dfe-app-config"
 # Where the contract one-shots write each app's container contract, and where the
-# engine reads it back from. It hangs off the content volume's own mount, so an
-# operator who moves that path moves both halves together.
-ENGINE_CONTENT_DIR_VAR = "DFE_ENGINE_CONTENT_DIR"
+# engine reads it back from, under the content volume's mount.
 ENGINE_CONTENT_DIR = "/app/content"
 ENGINE_CONTRACT_DIR_VAR = "DFE_ENGINE_CONTRACT_DIR"
 ENGINE_CONTRACT_SUBDIR = "contract"
-# The per-source apps are absent: dfe-engine starts one instance per source, never a profile.
-# A profile runs each one's with its PER_SOURCE_APP_KEYS key set true.
+# The per-source apps are absent: a profile runs each with its PER_SOURCE_APP_KEYS key set true,
+# a SHARED_SOURCE_APPS one as its committed service and any other one instance per source.
 SERVICES = [
     "dfe-archiver",
     "dfe-loader",
@@ -284,6 +281,19 @@ SERVICES = [
 ]
 
 TRANSPORT_TYPES = ["grpc", "kafka"]
+
+
+def _retired_message(*, name: str, replacement: str) -> str:
+    """Refuse a retired profile name, saying so where the replacement moves the stack to the other transport."""
+    parts = name.split("-")
+    old = next((part for part in (parts[0], parts[-1]) if part in TRANSPORT_TYPES), "")
+    new = PROFILE_TRANSPORTS[replacement]
+    moved = (
+        f", which runs on {new} where {name!r} ran on {old}"
+        if old not in ("", new)
+        else ""
+    )
+    return f"Profile {name!r} is retired. Set {PROFILE_ENV_VAR!r} or {PROFILE_ACTIVE_YAML_FIELD!r} to {replacement!r} instead{moved}"
 
 
 class ProfileError(Exception):
@@ -354,6 +364,7 @@ def _disabled_instances(*, found: Mapping[str, Sequence[str]]) -> str:
 
 def _instance_services(
     *,
+    container_logs: bool = False,
     enabled: Collection[str],
     local: Collection[str],
     profile: str,
@@ -386,7 +397,7 @@ def _instance_services(
         _print(header=profile, msg=_disabled_instances(found=disabled))
     running = {app: names for app, names in found.items() if app in enabled}
     images = local_image_services(components=[app for app in running if app in local])
-    instances.write(images=images, instances=running)
+    instances.write(container_logs=container_logs, images=images, instances=running)
     return instances.services(instances=running)
 
 
@@ -404,8 +415,13 @@ def _footprint(*, profile: dict[str, object], profile_name: str) -> dict[str, bo
             default if declared is None else declared.strip().lower() not in FALSY
         )
         resolved[key] = _env_truthy(default=fallback, name=env_var)
-    # HyperDX signs callers in with dfe-engine's token, so without core nobody could sign in
+    # dfe-hyperdx signs callers in with dfe-engine's token, so without core nobody could sign in
     resolved["hyperdx"] = resolved["hyperdx"] and resolved["core"]
+    if resolved["gnmic"] and not (resolved["otel"]):
+        raise ProfileError(
+            header=profile_name,
+            msg=f"gnmic pushes to the bundled collector, so {GNMIC_ENABLED_ENV_VAR!r} needs the otel footprint on",
+        )
     return resolved
 
 
@@ -430,7 +446,7 @@ def _resolve_profile(
     replacement = RETIRED_PROFILES.get(active_profile)
     if replacement:
         raise ProfileError(
-            msg=f"Profile {active_profile!r} is retired. Set {PROFILE_ENV_VAR!r} or {PROFILE_ACTIVE_YAML_FIELD!r} to {replacement!r} instead"
+            msg=_retired_message(name=active_profile, replacement=replacement)
         )
     if (active_profile not in RENDERED_PROFILES) or (active_profile not in profiles):
         available_profiles = [
@@ -463,7 +479,7 @@ def _resolve_profile(
             header=active_profile,
             msg=f"Transport type {transport!r} unknown. Available transport types:\n{'\n'.join([f'- {transport_type}' for transport_type in TRANSPORT_TYPES])}",
         )
-    named_transport = active_profile.partition("-")[2]
+    named_transport = PROFILE_TRANSPORTS[active_profile]
     if transport != named_transport:
         raise ProfileError(
             header=active_profile,
@@ -523,12 +539,14 @@ def _admin_links(
     running: Collection[str],
     unpublished: Collection[str],
 ) -> list[dict[str, str]]:
-    """Return the admin UIs this stack runs and publishes, as DFE_ADMIN_LINKS entries.
+    """Return the admin UIs this stack runs and publishes, as DFE_ENGINE_ADMIN_LINKS entries.
 
     Each URL is the one docker-compose.yml builds for that surface: its origin
     override, else DFE_EXTERNAL_ORIGIN, then the host port. Behind the auth
     profile the override is the oauth2-proxy one, because the proxy's callback is
-    where the browser lands after sign-in.
+    where the browser lands after sign-in. Under console TLS the UI itself serves
+    plain http and only its oauth2-proxy serves https, so an ungated link takes the
+    http scheme.
     """
     links: list[dict[str, str]] = []
     for component, ui in ADMIN_UIS.items():
@@ -539,6 +557,8 @@ def _admin_links(
             environ=environ,
             keys=[key for key in (override, EXTERNAL_ORIGIN_KEY) if key],
         )
+        if proxy_tls_on(values=environ) and not (auth):
+            origin = f"http://{origin.partition('://')[2] or origin}"
         port = environ.get(ui.port_var, "").strip() or ui.default_port
         links.append(
             {
@@ -595,7 +615,6 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
 def engine_tier(
     *,
     configured_broker: str,
-    content_dir: str,
     profile_name: str,
     renders: bool,
     transport: str,
@@ -613,10 +632,10 @@ def engine_tier(
             configured=configured_broker, transport=transport
         ),
         ENGINE_CONTRACT_DIR_VAR: (
-            f"{content_dir}/{ENGINE_CONTRACT_SUBDIR}" if renders else ""
+            f"{ENGINE_CONTENT_DIR}/{ENGINE_CONTRACT_SUBDIR}" if renders else ""
         ),
         # docker-slim or docker-single, which the engine seeds its default app instances from and reports as its deployment profile
-        STACK_PROFILE_VAR: f"docker-{profile_name.partition('-')[0]}",
+        STACK_PROFILE_VAR: f"docker-{profile_name}",
         # The engine refuses a source on the other transport at save
         TRANSPORT_BUS_PRESENT_VAR: "true" if bus else "false",
         TRANSPORT_DEFAULT_VAR: "bus" if bus else "direct",
@@ -674,11 +693,33 @@ def per_source_apps(
     return enabled if renders else []
 
 
+def profile_env(*, lines: Sequence[str]) -> str:
+    """The `export NAME := value` lines of profile.mk as a dotenv file, so a bare `docker compose --env-file .tmp/profile.env` gets what make hands it."""
+    out = []
+    for line in lines:
+        name, sep, value = line.removeprefix("export ").partition(" := ")
+        if not (sep) or not (name.startswith("DFE_")):
+            continue
+        if "'" in value:
+            escaped = (
+                value.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$")
+            )
+            out.append(f'{name}="{escaped}"')
+        else:
+            out.append(f"{name}='{value}'")
+    return "\n".join(out) + "\n"
+
+
 def tier_broker(*, configured: str, transport: str) -> str:
     """The broker a tier's apps and dfe-engine dial: `configured`, else the in-stack one, on the bus and none on direct gRPC, so no app opens a Kafka client there."""
     if transport != "kafka":
         return ""
     return (configured.strip()) or (IN_STACK_BROKER)
+
+
+def tier_receiver_dlq_mode(*, transport: str) -> str:
+    """The receiver's dead-letter backend: the spool file alone on direct gRPC, where no broker exists to try first, else unset for its cascade."""
+    return "" if transport == "kafka" else "file_only"
 
 
 def main(argv: Sequence[str] = ()) -> int:
@@ -705,6 +746,8 @@ def main(argv: Sequence[str] = ()) -> int:
             profiles.append("clickhouse")
         if footprint["otel"]:
             profiles.append("otel")
+        if footprint["gnmic"]:
+            profiles.append("gnmic")
         kafka_ui_enabled = False
         if transport == "kafka":
             backend = (
@@ -738,7 +781,9 @@ def main(argv: Sequence[str] = ()) -> int:
         if args.local_per_source:
             local += source_apps
         instance_services = _instance_services(
-            enabled=source_apps,
+            container_logs=footprint["otel"]
+            and _env_truthy(default=True, name="DFE_CONTAINER_LOGS_ENABLED"),
+            enabled=[app for app in source_apps if app not in SHARED_SOURCE_APPS],
             local=local,
             profile=active_profile,
             renders=renders,
@@ -748,6 +793,7 @@ def main(argv: Sequence[str] = ()) -> int:
         # and the depends_on of whatever needs it. DFE_SERVICES is also what
         # build_dev_images.py builds and what `SERVICES=` narrows against.
         service_list = sorted(services.keys())
+        service_list.extend(app for app in source_apps if app in SHARED_SOURCE_APPS)
         # A generated instance service nothing names is a container never started.
         service_list.extend(instance_services)
         if kafka_ui_enabled:
@@ -758,6 +804,8 @@ def main(argv: Sequence[str] = ()) -> int:
             service_list.extend(HYPERDX_SERVICES)
         if footprint["otel"]:
             service_list.extend(OTEL_SERVICES)
+        if footprint["gnmic"]:
+            service_list.extend(GNMIC_SERVICES)
         if footprint["auth"]:
             if kafka_ui_enabled:
                 service_list.extend(AUTH_KAFBAT_SERVICES)
@@ -765,23 +813,27 @@ def main(argv: Sequence[str] = ()) -> int:
                 service_list.extend(AUTH_HYPERDX_SERVICES)
         lines.append(f"export DFE_SERVICES := {' '.join(service_list)}")
 
-        # The limits the collector reports, read from the services this resolve starts, so only a stack with a collector needs them.
+        # The limits the collector reports, read from the services this resolve starts, so only a stack with a collector needs them
         if args.usage and footprint["otel"]:
             fragment = instances.COMPOSE_INSTANCES_FILE if instance_services else None
             lines += usage_cores.profile_lines(
-                profiles=profiles, services=service_list, fragment=fragment
+                fragment=fragment,
+                profiles=profiles,
+                services=service_list,
             )
 
         # What the engine is told about this tier, each line emitted unconditionally and empty where it does not apply, so the included file settles. .env may name another broker and move the content volume's mount
         tier = engine_tier(
             configured_broker=os.environ.get(ENGINE_BROKER_ENV_VAR, ""),
-            content_dir=(os.environ.get(ENGINE_CONTENT_DIR_VAR, "").strip())
-            or (ENGINE_CONTENT_DIR),
             profile_name=active_profile,
             renders=renders,
             transport=transport,
         )
         lines += [f"export {name} := {value}" for name, value in tier.items()]
+
+        lines.append(
+            f"export {RECEIVER_DLQ_MODE_VAR} := {tier_receiver_dlq_mode(transport=transport)}"
+        )
 
         # The console version the engine reports. Emitted unconditionally, empty
         # when nothing is pinned, so the included file settles on every make pass.
@@ -809,8 +861,8 @@ def main(argv: Sequence[str] = ()) -> int:
             f"export DFE_OTEL_RESOLVED := {'true' if footprint['otel'] else 'false'}"
         )
 
-        # The engine drives HyperDX's team, connections and sources, so it is
-        # pointed at HyperDX exactly when the resolved footprint runs it. Both
+        # The engine drives dfe-hyperdx's team, connections and sources, so it is
+        # pointed at dfe-hyperdx exactly when the resolved footprint runs it. Both
         # lines are emitted unconditionally, so the included file settles.
         lines.append(
             f"export {HYPERDX_RESOLVED_VAR} := "
@@ -841,27 +893,21 @@ def main(argv: Sequence[str] = ()) -> int:
             f"export {ADMIN_LINKS_VAR} := {json.dumps(links, separators=(',', ':'))}"
         )
 
-        # Point the services at the bundled collector, unless .env already names
-        # an endpoint -- an external OTLP backend is the other supported shape.
+        # Point the services at the endpoint .env names, an external OTLP backend,
+        # else at the bundled collector when it runs, else nowhere.
         #
         # Emitted UNCONDITIONALLY, taking the env value when there is one. Make
         # re-execs after rebuilding an included makefile, so a line that appears
         # only when its own variable is unset removes itself on the next pass and
         # the file never settles -- `make ci` then restarts forever.
-        if footprint["otel"]:
-            endpoint = (
-                os.environ.get(OTEL_ENDPOINT_ENV_VAR, "").strip()
-                or OTEL_BUNDLED_ENDPOINT
-            )
-            lines.append(f"export {OTEL_ENDPOINT_ENV_VAR} := {endpoint}")
-            lines.append(
-                f"export {OTEL_HTTP_ENDPOINT_ENV_VAR} := {otel_http_endpoint(endpoint)}"
-            )
-            backend = (
-                os.environ.get(OTEL_ENGINE_BACKEND_ENV_VAR, "").strip()
-                or OTEL_ENGINE_BACKEND
-            )
-            lines.append(f"export {OTEL_ENGINE_BACKEND_ENV_VAR} := {backend}")
+        endpoint = os.environ.get(OTEL_ENDPOINT_ENV_VAR, "").strip() or (
+            OTEL_BUNDLED_ENDPOINT if footprint["otel"] else ""
+        )
+        lines.append(f"export {OTEL_ENDPOINT_ENV_VAR} := {endpoint}")
+        lines.append(
+            f"export {OTEL_HTTP_ENDPOINT_ENV_VAR} := "
+            f"{otel_http_endpoint(endpoint) if endpoint else ''}"
+        )
 
         for service_name, service_config in services.items():
             var_name = SERVICE_TO_CONFIG_VAR[service_name]
@@ -890,8 +936,16 @@ def main(argv: Sequence[str] = ()) -> int:
         ):
             PROFILE_MK.parent.mkdir(exist_ok=True, parents=True)
             PROFILE_MK.write_text(new_content, encoding="utf-8")
+        # Same values for a bare `docker compose`, which never reads make's environment
+        env_content = profile_env(lines=lines)
+        profile_env_file = PROFILE_MK.with_name(PROFILE_ENV_NAME)
+        if not (profile_env_file.exists()) or (
+            profile_env_file.read_text(encoding="utf-8") != env_content
+        ):
+            profile_env_file.write_text(env_content, encoding="utf-8")
     except ProfileError as error:
         PROFILE_MK.unlink(missing_ok=True)
+        PROFILE_MK.with_name(PROFILE_ENV_NAME).unlink(missing_ok=True)
         _print(header=error.header, msg=error.msg)
         return 1
     return 0

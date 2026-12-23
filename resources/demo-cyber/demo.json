@@ -1,0 +1,43 @@
+{
+  "archive": {
+    "max_megabytes": 200,
+    "retention_minutes": 15,
+    "sources": [
+      "demo-syslog"
+    ],
+    "sweep_minutes": 5
+  },
+  "console": {
+    "dashboards": [
+      "demo-cyber-bad-networks",
+      "demo-cyber-denied",
+      "demo-cyber-edr",
+      "demo-cyber-o365-admin",
+      "demo-cyber-sign-ins"
+    ],
+    "searches": [
+      "demo-cyber-cisco-asa-live",
+      "demo-cyber-crowdstrike-live",
+      "demo-cyber-denied-bad-network",
+      "demo-cyber-failed-sign-ins",
+      "demo-cyber-fortinet-live",
+      "demo-cyber-o365-live",
+      "demo-cyber-okta-live"
+    ]
+  },
+  "hunts": [
+    "demo-cyber-anonymous-link",
+    "demo-cyber-bad-network-sign-in",
+    "demo-cyber-ransomware"
+  ],
+  "sources": [
+    "cisco-asa",
+    "crowdstrike",
+    "demo-syslog",
+    "fortinet",
+    "o365",
+    "okta"
+  ],
+  "title": "Cyber",
+  "use_case": "/solutions/security-monitoring/"
+}

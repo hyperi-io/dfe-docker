@@ -20,13 +20,38 @@ from __future__ import annotations
 
 import datetime
 import json
+import stat
+from pathlib import Path
+from typing import TypedDict
 
 import pytest
 
+import _common
 import _pipeline
+import init
 import post
 
+# Kept before the autouse fixture replaces it in every test
+_REAL_INGEST_TOKEN = post.ingest_token
+
 _HOST_URL = "http://localhost:8003/api/v1/auth/login"
+
+
+def _fixed_ingest_token(*, base: str, ingest_url: str, token: str) -> str:
+    """Answer every ingest token request with one fixed token."""
+    return "ingest-token"
+
+
+def _logged_in(*, base: str) -> post.Login:
+    """Answer every login with a session token."""
+    return post.Login(fault="", status=200, token="t", username="u")
+
+
+@pytest.fixture(autouse=True)
+def ingest_credential(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give the senders a fixed ingest token and session, so no test reaches an engine for them."""
+    monkeypatch.setattr(post, "ingest_token", _fixed_ingest_token)
+    monkeypatch.setattr(post, "login", _logged_in)
 
 
 def test_the_ui_class_apis_are_read_over_the_compose_network(
@@ -179,11 +204,11 @@ def test_only_the_services_that_push_their_own_metrics_are_expected() -> None:
     services = [
         "dfe-engine",
         "dfe-hunt-runner",
+        "dfe-hyperdx",
         "dfe-loader",
         "dfe-transform-elastic",
         "dfe-transform-vrl-filebeat",
         "dfe-ui",
-        "hyperdx",
         "otel-collector",
     ]
 
@@ -193,7 +218,40 @@ def test_only_the_services_that_push_their_own_metrics_are_expected() -> None:
         "dfe-loader",
         "dfe-transform-elastic",
         "dfe-transform-vrl-filebeat",
+        "dfe-ui",
     ]
+
+
+@pytest.mark.parametrize(
+    ("ui_version", "expects_ui"),
+    [
+        ("v1.7.34@sha256:" + "0" * 64, False),
+        ("v1.7.39", False),
+        ("v1.7.40", True),
+        ("1.7.44@sha256:" + "0" * 64, True),
+        ("v2.0.0", True),
+        ("", True),
+        ("local", True),
+    ],
+    ids=[
+        "2.2.1 pin",
+        "just before",
+        "first pusher",
+        "unprefixed",
+        "major",
+        "unset",
+        "local build",
+    ],
+)
+def test_dfe_ui_is_expected_only_from_the_release_that_pushes_metrics(
+    ui_version: str, expects_ui: bool
+) -> None:
+    expected = post._otel_expected_services(
+        services=["dfe-engine", "dfe-ui"], unapplied=set(), ui_version=ui_version
+    )
+
+    assert ("dfe-ui" in expected) is expects_ui
+    assert "dfe-engine" in expected
 
 
 def test_an_instance_make_apply_has_not_created_is_not_expected() -> None:
@@ -265,6 +323,79 @@ def test_one_failed_claim_fails_the_run() -> None:
     claims = {"ingest": post.HELD, "hunts": post.Claim(asserted=True, failed=1)}
 
     assert post._report_claims(claims=claims) == 1
+
+
+@pytest.mark.usefixtures("dotenv")
+@pytest.mark.parametrize(
+    ("licence", "needle"),
+    [
+        (["core_balancing_continuous"], "docker compose up kafka-redpanda-config"),
+        (post.BrokerLicenceError("rpk exited 1"), "licence unreadable"),
+    ],
+    ids=["feature-in-use", "unreadable"],
+)
+def test_a_broker_enterprise_feature_fails_post_before_any_claim(
+    capsys: pytest.CaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    licence: list[str] | Exception,
+    needle: str,
+) -> None:
+    def licence_info() -> list[str]:
+        if isinstance(licence, Exception):
+            raise licence
+        return licence
+
+    def no_claim() -> None:
+        pytest.fail("a claim ran")
+
+    _stub_main(monkeypatch=monkeypatch)
+    monkeypatch.setattr(post, "_broker_enterprise_features", licence_info)
+    monkeypatch.setattr(post, "_wait_schema_converged", no_claim)
+
+    assert post.main() == 1
+    assert needle in capsys.readouterr().err
+
+
+@pytest.mark.usefixtures("dotenv")
+def test_a_licensed_broker_is_not_held_to_the_trial_features(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def licence_info() -> dict:
+        return {"license_violation": False}
+
+    def schema_wait() -> int:
+        return 1
+
+    def trial_features() -> None:
+        pytest.fail("a licensed broker was checked for trial features")
+
+    _stub_main(monkeypatch=monkeypatch)
+    monkeypatch.setenv(post.BROKER_LICENCE_VAR, "licence")
+    monkeypatch.setattr(post, "_broker_enterprise_features", trial_features)
+    monkeypatch.setattr(post, "_broker_licence_info", licence_info)
+    monkeypatch.setattr(post, "_wait_schema_converged", schema_wait)
+
+    # 1 is the stubbed schema wait, past the broker check
+    assert post.main() == 1
+
+
+@pytest.mark.usefixtures("dotenv")
+def test_a_licensed_broker_with_a_violation_fails_post(
+    capsys: pytest.CaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def licence_info() -> dict:
+        return {"license_violation": True}
+
+    def no_claim() -> None:
+        pytest.fail("a claim ran")
+
+    _stub_main(monkeypatch=monkeypatch)
+    monkeypatch.setenv(post.BROKER_LICENCE_VAR, "licence")
+    monkeypatch.setattr(post, "_broker_licence_info", licence_info)
+    monkeypatch.setattr(post, "_wait_schema_converged", no_claim)
+
+    assert post.main() == 1
+    assert "licence violation" in capsys.readouterr().err
 
 
 @pytest.mark.usefixtures("dotenv")
@@ -352,8 +483,19 @@ class _Clock:
 def _routed_row_at(
     monkeypatch: pytest.MonkeyPatch, *, bus: bool, lands_at: float | None
 ) -> _Clock:
-    """Make the new source's row land `lands_at` seconds into the wait, or never."""
+    """Make every post land in the new source's table from `lands_at` seconds into the wait, or never."""
+
+    def _post(**kwargs) -> int:
+        posts.append(clock.now)
+        return 200
+
+    def _rows(*, database: str, marker: str, table: str) -> int:
+        if (lands_at is None) or (table != _ROUTED) or (clock.now < lands_at):
+            return 0
+        return len(posts)
+
     clock = _Clock()
+    posts = []
     monkeypatch.setattr(_pipeline, "time", clock)
     monkeypatch.setattr(post, "_tier_has_bus", lambda: bus)
     monkeypatch.setattr(
@@ -361,13 +503,20 @@ def _routed_row_at(
         "_ingest_target",
         lambda *, table: ("dfe-receiver", "http://ingest/ingest"),
     )
-    monkeypatch.setattr(post, "http_post", lambda *args, **kwargs: 200)
-
-    def _rows(*args) -> int:
-        return int(lands_at is not None and clock.now >= lands_at)
-
+    monkeypatch.setattr(post, "http_post", _post)
     monkeypatch.setattr(post, "ch_marker_count", _rows)
     return clock
+
+
+def _await_routed_name() -> int:
+    return post._await_routed_row(
+        base="http://engine.invalid",
+        catch_all="main",
+        database="dfe",
+        marker="m",
+        name=_ROUTED,
+        token="t",
+    )
 
 
 @pytest.mark.parametrize(
@@ -384,7 +533,7 @@ def test_the_routing_wait_outlasts_the_loaders_next_topic_refresh(
 ) -> None:
     _routed_row_at(monkeypatch, bus=True, lands_at=lands_at)
 
-    assert post._await_routed_row(database="dfe", name="postroutetest") == 0
+    assert _await_routed_name() == 0
 
 
 def test_a_loader_that_never_subscribes_fails_the_claim_and_is_named(
@@ -392,7 +541,7 @@ def test_a_loader_that_never_subscribes_fails_the_claim_and_is_named(
 ) -> None:
     clock = _routed_row_at(monkeypatch, bus=True, lands_at=None)
 
-    assert post._await_routed_row(database="dfe", name="postroutetest") == 1
+    assert _await_routed_name() == 1
     window = post._routing_timeout_seconds(bus=True)
     assert window <= clock.now < window + post.ROUTING_INTERVAL_SECONDS
     assert "never subscribed to its landing topic" in capsys.readouterr().err
@@ -406,13 +555,77 @@ def test_only_a_tier_with_a_bus_waits_out_a_topic_refresh(
     for bus in (True, False):
         clock = _routed_row_at(monkeypatch, bus=bus, lands_at=None)
         capsys.readouterr()
-        assert post._await_routed_row(database="dfe", name="postroutetest") == 1
+        assert _await_routed_name() == 1
         gave_up_at[bus] = clock.now
 
     assert "subscribed" not in capsys.readouterr().err
     assert gave_up_at[True] - gave_up_at[False] >= (
         post.LOADER_TOPIC_REFRESH_SECONDS - post.ROUTING_INTERVAL_SECONDS
     )
+
+
+@pytest.mark.parametrize(
+    ("own", "strays", "late"),
+    [
+        pytest.param(3, 0, False, id="all-in-its-own-table"),
+        pytest.param(2, 1, False, id="one-in-the-catch-all"),
+        pytest.param(4, 0, False, id="one-delivered-twice"),
+        pytest.param(2, 0, True, id="one-never-lands"),
+    ],
+)
+def test_the_routing_claim_waits_for_every_accepted_post(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    own: int,
+    strays: int,
+    late: bool,
+) -> None:
+    def _rows(*, database: str, marker: str, table: str) -> int:
+        return own if table == _ROUTED else strays
+
+    clock = _Clock()
+    monkeypatch.setattr(_pipeline, "time", clock)
+    monkeypatch.setattr(post, "ch_marker_count", _rows)
+
+    post._await_routing_posts(
+        accepted=3, catch_all="main", database="dfe", marker="m", name=_ROUTED
+    )
+
+    assert ("2 of the 3 accepted post(s)" in capsys.readouterr().err) == late
+    assert (clock.now >= post.LAND_TIMEOUT_SECONDS) == late
+
+
+def test_a_routing_pass_waits_on_only_the_posts_the_receiver_accepted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _post(**kwargs) -> int:
+        statuses.append(503 if len(statuses) % 2 else 200)
+        return statuses[-1]
+
+    def _record(**kwargs) -> None:
+        waits.append(kwargs)
+
+    def _rows(*, database: str, marker: str, table: str) -> int:
+        return int(clock.now >= 50.0)
+
+    statuses = []
+    waits = []
+    clock = _routed_row_at(monkeypatch, bus=True, lands_at=50.0)
+    monkeypatch.setattr(post, "_await_routing_posts", _record)
+    monkeypatch.setattr(post, "ch_marker_count", _rows)
+    monkeypatch.setattr(post, "http_post", _post)
+
+    assert _await_routed_name() == 0
+    assert 503 in statuses
+    assert waits == [
+        {
+            "accepted": statuses.count(200),
+            "catch_all": "main",
+            "database": "dfe",
+            "marker": "m",
+            "name": _ROUTED,
+        }
+    ]
 
 
 @pytest.mark.parametrize(
@@ -431,7 +644,11 @@ def _no_host_port(url, **kwargs):
 
 
 def _engine_answers(
-    monkeypatch: pytest.MonkeyPatch, *, readyz: dict, schema_status: int
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    readyz: dict,
+    schema_status: int,
+    readyz_status: int = 200,
 ) -> list[str]:
     """Serve /readyz and the schema route in-network; return the URLs asked."""
     asked: list[str] = []
@@ -442,7 +659,7 @@ def _engine_answers(
         url = json.loads(kwargs["env"][post.API_REQUEST_KEY])["url"]
         asked.append(url)
         if url.endswith("/readyz"):
-            return _completed(stdout=f"200\n{json.dumps(readyz)}")
+            return _completed(stdout=f"{readyz_status}\n{json.dumps(readyz)}")
         return _completed(stdout=f"{schema_status}\n{{}}")
 
     monkeypatch.setattr(post.subprocess, "run", _run)
@@ -532,6 +749,40 @@ def test_an_engine_serving_the_route_without_the_check_is_waited_on(
     assert post._wait_schema_converged() == 1
 
 
+@pytest.mark.parametrize(
+    ("status", "code", "state"),
+    [
+        ("ready", 200, post.SCHEMA_CONVERGED),
+        ("not_ready", 503, post.SCHEMA_PENDING),
+        ("starting", 503, post.SCHEMA_PENDING),
+    ],
+)
+def test_a_status_only_readyz_is_judged_on_its_status_alone(
+    monkeypatch: pytest.MonkeyPatch, status: str, code: int, state: str
+) -> None:
+    """The route needs a login, so asking it would read a 401 as pending forever."""
+    asked = _engine_answers(
+        monkeypatch, readyz={"status": status}, readyz_status=code, schema_status=401
+    )
+
+    assert post._schema_state() == state
+    assert asked == ["http://dfe-engine:8000/readyz"]
+
+
+def test_an_engine_with_no_readyz_route_is_still_skipped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Engines before v1.7.2 serve no health router, so /readyz 404s with a detail body."""
+    _engine_answers(
+        monkeypatch,
+        readyz={"detail": "Not Found"},
+        readyz_status=404,
+        schema_status=404,
+    )
+
+    assert post._schema_state() == post.SCHEMA_UNSERVED
+
+
 def test_a_converged_schema_check_passes_without_asking_the_route(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -576,10 +827,73 @@ def _completed(*, code: int = 0, stdout: str = "", stderr: str = "") -> _Complet
     return _Completed(code=code, stdout=stdout, stderr=stderr)
 
 
+_LICENCE = '{"type":"free_trial","enterprise_features_in_use":%s}'
+
+
+@pytest.mark.parametrize(
+    ("ps", "rpk", "expected"),
+    [
+        (_completed(stdout=""), None, None),
+        (_completed(stdout="b0b\n"), _completed(stdout=_LICENCE % "[]"), []),
+        (
+            _completed(stdout="b0b\n"),
+            _completed(stdout=_LICENCE % '["core_balancing_continuous"]'),
+            ["core_balancing_continuous"],
+        ),
+        (_completed(code=1, stderr="no project"), None, "docker compose ps failed"),
+        (_completed(stdout="b0b\n"), _completed(code=1, stderr="refused"), "exited 1"),
+        (
+            _completed(stdout="b0b\n"),
+            _completed(stdout="LICENSE INFORMATION"),
+            "no feature list",
+        ),
+        (
+            _completed(stdout="b0b\n"),
+            _completed(stdout='{"type":"free_trial"}'),
+            "no feature list",
+        ),
+    ],
+    ids=[
+        "no-broker",
+        "none-in-use",
+        "in-use",
+        "ps-fails",
+        "rpk-fails",
+        "not-json",
+        "no-field",
+    ],
+)
+def test_the_broker_licence_check_reads_rpk_json_from_this_projects_broker(
+    monkeypatch: pytest.MonkeyPatch,
+    ps: _Completed,
+    rpk: _Completed | None,
+    expected: list[str] | str | None,
+) -> None:
+    def run(args: list[str], **kwargs: object) -> _Completed | None:
+        if args[:3] == ["docker", "compose", "ps"]:
+            assert post.BROKER_SERVICE in args
+            return ps
+        assert args[:3] == ["docker", "exec", "b0b"]
+        return rpk
+
+    monkeypatch.setattr(post.subprocess, "run", run)
+
+    if isinstance(expected, str):
+        with pytest.raises(post.BrokerLicenceError, match=expected):
+            post._broker_enterprise_features()
+    else:
+        assert post._broker_enterprise_features() == expected
+
+
 def _stub_main(monkeypatch: pytest.MonkeyPatch) -> None:
     """Let main() run without a stack or the developer's own environment, its caller holding the `dotenv` fixture so their .env is never read."""
+
+    def no_broker() -> None:
+        return None
+
     monkeypatch.delenv("DFE_POST_ENABLED", raising=False)
     monkeypatch.setattr(post, "_weak_secrets", list)
+    monkeypatch.setattr(post, "_broker_enterprise_features", no_broker)
     monkeypatch.setattr(post, "_cleanup", lambda *args: None)
     # Unstubbed, this polls the engine's /readyz for 300s against whatever the
     # developer happens to have on the host, and passes on a live stack.
@@ -750,6 +1064,7 @@ class _HuntStack:
         self.rules: list[dict] = []
         self.sent: list[dict] = []
         self.queued: list[int] = []
+        self.statements: list[str] = []
 
     def _last_run(self, name: str) -> int | None:
         last_run = self.hunts[name]
@@ -807,6 +1122,15 @@ class _HuntStack:
             self.hunts.pop(name, None)
         return 204
 
+    def delete_json(
+        self,
+        url: str,
+        token: str = "",
+        timeout: int = 10,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, object]:
+        return self.delete(url, token, timeout), ""
+
     def ingest(self, url: str, body: str, *args, **kwargs) -> int:
         self.sent.append(json.loads(body))
         return 200
@@ -820,7 +1144,24 @@ class _HuntStack:
         return "".join(f"{uuid}\t{label}\n" for label, uuid in _HUNT_UUIDS.items())
 
     def count(self, sql: str) -> int:
-        return len(self.detected)
+        """Count the detections or the hunt's events, until a delete of that table lands."""
+        table = sql.split(" FROM ", 1)[1].split()[0]
+        if any(
+            statement.startswith(f"DELETE FROM {table} ")
+            for statement in self.statements
+        ):
+            return 0
+        if table == f"dfe.{post.HUNT_TARGET_TABLE}":
+            return len(self.detected)
+        return len(self.sent)
+
+    def execute(self, sql: str, *, timeout: int) -> tuple[bool, str]:
+        self.statements.append(sql)
+        return True, ""
+
+    def deleted_from(self) -> list[str]:
+        """The table each DELETE named, in order."""
+        return [sql.split()[2] for sql in self.statements if sql.startswith("DELETE")]
 
 
 def _hunt_stack(monkeypatch: pytest.MonkeyPatch, **kwargs) -> _HuntStack:
@@ -833,9 +1174,11 @@ def _hunt_stack(monkeypatch: pytest.MonkeyPatch, **kwargs) -> _HuntStack:
     monkeypatch.setattr(post, "_api_get_json", stack.get_json)
     monkeypatch.setattr(post, "_api_post_json", stack.post_json)
     monkeypatch.setattr(post, "_api_delete", stack.delete)
+    monkeypatch.setattr(post, "_api_delete_json", stack.delete_json)
     monkeypatch.setattr(post, "http_post", stack.ingest)
     monkeypatch.setattr(post, "ch_query", stack.query)
     monkeypatch.setattr(post, "ch_int", stack.count)
+    monkeypatch.setattr(post, "ch_execute", stack.execute)
     monkeypatch.setenv(post.ADMIN_PASSWORD_KEY, "a-password")
     return stack
 
@@ -854,6 +1197,9 @@ def test_the_hunt_claim_holds_on_exactly_the_matching_event(
     assert _hunt_claim() == post.HELD
     assert len(stack.queued) == 1
     assert stack.hunts == {}
+    assert stack.deleted_from() == ["dfe.main", f"dfe.{post.HUNT_TARGET_TABLE}"]
+    assert "'m-hunt'" in stack.statements[0]
+    assert "hunt_name = 'm-hunt'" in stack.statements[1]
     assert "set by the queued run" in capsys.readouterr().err
 
 
@@ -875,7 +1221,13 @@ def test_the_hunt_runs_for_an_org_it_makes_and_removes(
 def test_an_org_the_engine_holds_is_read_for_its_tenant_and_left_in_place(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    held = {"post": {"name": "post", "display_name": "Post", "org_ids": ["acme"]}}
+    held = {
+        post.HUNT_CUSTOMER: {
+            "name": post.HUNT_CUSTOMER,
+            "display_name": "Default",
+            "org_ids": ["acme"],
+        }
+    }
     stack = _hunt_stack(monkeypatch, detected=["matching-000"], orgs=held)
 
     assert _hunt_claim() == post.HELD
@@ -912,13 +1264,14 @@ def test_a_detected_near_miss_fails_the_hunt_claim(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """An over-broad rule: every failed login, root or not."""
-    _hunt_stack(monkeypatch, detected=["matching-000", "other-000"])
+    stack = _hunt_stack(monkeypatch, detected=["matching-000", "other-000"])
 
     assert _hunt_claim() == post.Claim(asserted=True, failed=1)
     assert (
         "events the rule must not match were detected: other-000"
         in capsys.readouterr().err
     )
+    assert stack.deleted_from() == ["dfe.main", f"dfe.{post.HUNT_TARGET_TABLE}"]
 
 
 def test_a_missed_matching_event_fails_the_hunt_claim(
@@ -951,6 +1304,7 @@ def test_a_hunt_the_runner_never_takes_up_fails_the_claim(
     assert "the runner committed no window for 'm-hunt'" in capsys.readouterr().err
     assert stack.sent == []
     assert stack.hunts == {}
+    assert stack.statements == []
 
 
 def test_no_live_runner_fails_the_claim_before_anything_is_created(
@@ -975,10 +1329,13 @@ _RUNNER_PASSWORD_KEY = "DFE_HUNT_RUNNER_CLICKHOUSE_PASSWORD"
 def _only_the_runner_password_in_play(
     monkeypatch: pytest.MonkeyPatch, services: list[str]
 ) -> None:
-    """The bundled ClickHouse with its admin password set, and these services running."""
+    """The bundled ClickHouse with its admin password set, every env/<component>.env secret minted and these services running."""
     monkeypatch.setattr(post, "_resolved_services", lambda: services)
     monkeypatch.delenv("CLICKHOUSE_HOST", raising=False)
     monkeypatch.setenv("CLICKHOUSE_PASSWORD", "aMintedAdminValue123")
+    # Minted into .env, which a clean checkout does not have
+    monkeypatch.setenv("DFE_ENGINE_API_JWT_SECRET", "aMintedSigningValue123")
+    _mint_env_file_secrets()
 
 
 def test_an_unset_hunt_runner_password_fails_the_self_test(
@@ -1011,8 +1368,21 @@ def test_a_stack_without_the_runner_needs_no_runner_password(
 _APP_PASSWORDS = {
     "DFE_LOADER_CLICKHOUSE_PASSWORD": "dfe-loader",
     "DFE_OTEL_WRITER_CLICKHOUSE_PASSWORD": "otel-collector",
-    "DFE_QUERY_READER_CLICKHOUSE_PASSWORD": "hyperdx",
+    "DFE_QUERY_READER_CLICKHOUSE_PASSWORD": "dfe-hyperdx",
 }
+
+
+def _mint_env_file_secrets(*, skip: str = "") -> None:
+    """Write every env/<component>.env secret `make init` mints, but `skip`, into the throwaway env/."""
+    _common.ENV_DIR.mkdir(exist_ok=True)
+    for name, keys in init.GENERATED_SECRETS.items():
+        if name == ".env":
+            continue
+        (_common.ENV_DIR / name).write_text(
+            "".join(f"{key}=aMintedOtherValue123\n" for key in keys if key != skip),
+            encoding="utf-8",
+            newline="\n",
+        )
 
 
 def _only_this_app_password_in_play(
@@ -1022,6 +1392,50 @@ def _only_this_app_password_in_play(
     _only_the_runner_password_in_play(monkeypatch, ["dfe-engine", service])
     for other in post.WEAK_SECRET_DEFAULTS:
         monkeypatch.setenv(other, "aMintedOtherValue123")
+
+
+# Each env/<component>.env secret POST enforces and the service that reads it
+_ENV_FILE_SECRETS = {
+    "EXPRESS_SESSION_SECRET": "dfe-hyperdx",
+    "NEXTAUTH_SECRET": "dfe-ui",
+    "TOKEN_ENCRYPTION_KEY": "dfe-hyperdx",
+}
+
+
+@pytest.mark.parametrize(("key", "service"), sorted(_ENV_FILE_SECRETS.items()))
+def test_an_env_file_secret_is_read_from_its_file_not_the_environment(
+    monkeypatch: pytest.MonkeyPatch, key: str, service: str
+) -> None:
+    _only_this_app_password_in_play(
+        key="HYPERDX_DOCUMENTDB_PASSWORD", monkeypatch=monkeypatch, service=service
+    )
+    _mint_env_file_secrets(skip=key)
+
+    assert [name for name, _value in post._weak_secrets()] == [key]
+
+
+@pytest.mark.parametrize(("key", "service"), sorted(_ENV_FILE_SECRETS.items()))
+def test_a_minted_env_file_secret_passes(
+    monkeypatch: pytest.MonkeyPatch, key: str, service: str
+) -> None:
+    _only_this_app_password_in_play(
+        key="HYPERDX_DOCUMENTDB_PASSWORD", monkeypatch=monkeypatch, service=service
+    )
+
+    assert post._weak_secrets() == []
+
+
+def test_the_engines_published_jwt_placeholder_fails_the_self_test(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _only_the_runner_password_in_play(monkeypatch, ["dfe-engine"])
+    monkeypatch.setenv(
+        "DFE_ENGINE_API_JWT_SECRET", "dev-secret-key-change-in-production"
+    )
+
+    assert post._weak_secrets() == [
+        ("DFE_ENGINE_API_JWT_SECRET", "dev-secret-key-change-in-production")
+    ]
 
 
 @pytest.mark.parametrize(("key", "service"), sorted(_APP_PASSWORDS.items()))
@@ -1134,7 +1548,7 @@ def test_rows_still_there_at_the_deadline_are_reported(
 
     post._cleanup("dfe", "main", "post-1-abcd")
 
-    assert "3 synthetic row(s) tagged post-1-abcd remain" in capsys.readouterr().err
+    assert "3 synthetic row(s) tagged 'post-1-abcd' remain" in capsys.readouterr().err
 
 
 def test_no_marked_row_means_nothing_is_deleted(
@@ -1166,6 +1580,10 @@ def test_the_rows_are_deleted_after_the_console_reads_them_back(
     assert calls.index("_verify_ui_query") < calls.index("_cleanup")
 
 
+# A name of the shape the routing claim gives its own source.
+_ROUTED = "postroute1a2b3c4d"
+
+
 def _stub_routed_removal(
     monkeypatch: pytest.MonkeyPatch, delete
 ) -> tuple[list[tuple[str, int]], list[str]]:
@@ -1183,6 +1601,8 @@ def _stub_routed_removal(
 
     monkeypatch.setattr(post, "_api_delete", _delete)
     monkeypatch.setattr(post, "ch_execute", _execute)
+    # A quiet table, so no case reaches a ClickHouse on the test host.
+    monkeypatch.setattr(post, "ch_query", lambda sql: "0")
     return deletes, statements
 
 
@@ -1193,16 +1613,58 @@ def test_the_routing_table_is_dropped_once_its_source_is_gone(
     deletes, statements = _stub_routed_removal(monkeypatch, lambda: status)
 
     post._remove_routed_source(
-        base="http://engine/api/v1", database="dfe", name="postroute", token="t"
+        base="http://engine/api/v1", database="dfe", name=_ROUTED, token="t"
     )
 
     assert deletes == [
         (
-            "http://engine/api/v1/sources/postroute",
+            f"http://engine/api/v1/sources/{_ROUTED}",
             post.ROUTING_DELETE_TIMEOUT_SECONDS,
         )
     ]
-    assert statements == ["DROP TABLE IF EXISTS dfe.postroute SYNC"]
+    assert statements == ["DROP TABLE IF EXISTS dfe.postroute1a2b3c4d SYNC"]
+
+
+@pytest.mark.parametrize(
+    ("answers", "timeout", "probes", "noted"),
+    [(["3", "1", "0"], 60, 3, False), (["2"] * 50, 0.05, None, True)],
+    ids=["waits-for-quiet", "drops-after-timeout"],
+)
+def test_the_drop_waits_until_the_loader_stops_writing(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture,
+    answers: list[str],
+    timeout: float,
+    probes: int | None,
+    noted: bool,
+) -> None:
+    _, statements = _stub_routed_removal(monkeypatch, lambda: 204)
+    asked: list[str] = []
+    flushes: list[str] = []
+    replies = iter(answers)
+
+    def answer(sql: str) -> str:
+        if sql == "SYSTEM FLUSH LOGS":
+            flushes.append(sql)
+            return ""
+        asked.append(sql)
+        return next(replies, "2")
+
+    monkeypatch.setattr(post, "ch_query", answer)
+    monkeypatch.setattr(post.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(post, "ROUTING_QUIET_TIMEOUT_SECONDS", timeout)
+
+    post._remove_routed_source(
+        base="http://engine/api/v1", database="dfe", name=_ROUTED, token="t"
+    )
+
+    assert statements == ["DROP TABLE IF EXISTS dfe.postroute1a2b3c4d SYNC"]
+    assert f"has(tables, 'dfe.{_ROUTED}')" in asked[0]
+    assert "'AsyncInsertFlush'" in asked[0]
+    assert len(flushes) == len(asked)
+    if probes is not None:
+        assert len(asked) == probes
+    assert ("still took inserts" in capsys.readouterr().err) is noted
 
 
 def test_the_routing_table_stays_while_its_source_remains(
@@ -1211,14 +1673,18 @@ def test_the_routing_table_stays_while_its_source_remains(
     _, statements = _stub_routed_removal(monkeypatch, lambda: 500)
 
     post._remove_routed_source(
-        base="http://engine/api/v1", database="dfe", name="postroute", token="t"
+        base="http://engine/api/v1", database="dfe", name=_ROUTED, token="t"
     )
 
     assert statements == []
-    assert "dfe.postroute is kept while its source remains" in (capsys.readouterr().err)
+    assert f"dfe.{_ROUTED} is kept while its source remains" in (
+        capsys.readouterr().err
+    )
 
 
-@pytest.mark.parametrize("name", ["main", "postroute1a2b3c4d", "postroute; x"])
+@pytest.mark.parametrize(
+    "name", ["main", "postroute", "postroute1a2b3c4dx", "postroute; x"]
+)
 def test_a_table_this_claim_did_not_name_is_never_dropped(
     monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
@@ -1240,10 +1706,213 @@ def test_a_source_delete_with_no_answer_keeps_the_table_and_does_not_raise(
     _, statements = _stub_routed_removal(monkeypatch, _unanswered)
 
     post._remove_routed_source(
-        base="http://engine/api/v1", database="dfe", name="postroute", token="t"
+        base="http://engine/api/v1", database="dfe", name=_ROUTED, token="t"
     )
 
     assert statements == []
+
+
+def _ago(seconds: float) -> float:
+    return datetime.datetime.now(datetime.UTC).timestamp() - seconds
+
+
+class _RoutingEngine:
+    """An engine that already holds an operator's source, recording what POST does.
+
+    `sources` maps each source to the Unix second it was last written, and
+    `tables` each table of the routing database to the second its metadata was.
+    """
+
+    def __init__(
+        self,
+        *,
+        create_status: int,
+        sources: dict[str, float | None] | None = None,
+        strays: int = 0,
+        tables: dict[str, float] | None = None,
+    ) -> None:
+        self.create_status = create_status
+        self.sources = {"postroute": _ago(7200)} if sources is None else dict(sources)
+        self.strays = strays
+        self.tables = dict(tables or {})
+        self.cleaned: list[tuple[str, list[str]]] = []
+        self.created: list[str] = []
+        self.deleted: list[str] = []
+        self.statements: list[str] = []
+
+    def cleanup(self, database: str, table: str, marker: str) -> None:
+        """Record the table cleaned and the sources already deleted by then."""
+        self.cleaned.append((table, list(self.deleted)))
+
+    def marker_count(self, *, database: str, marker: str, table: str) -> int:
+        """The routing posts the loader wrote to the catch-all table."""
+        return self.strays if table == "main" else 0
+
+    def get_json(self, url: str, token: str = "", timeout: int = 30):
+        items = [
+            {
+                "name": name,
+                "updated_at": ""
+                if written is None
+                else datetime.datetime.fromtimestamp(written, datetime.UTC).isoformat(),
+            }
+            for name, written in self.sources.items()
+        ]
+        return 200, {"items": items}
+
+    def query(self, sql: str, **kwargs) -> str:
+        if "system.query_log" in sql:
+            return "0"
+        return "\n".join(f"{name}\t{int(at)}" for name, at in self.tables.items())
+
+    def post_json(self, url: str, payload: dict, token: str = "", timeout: int = 30):
+        if url.endswith("/deploy"):
+            return 200, {"applied": True}
+        if payload["source"] in self.sources:
+            return 409, {"detail": {"code": "conflict"}}
+        if self.create_status not in (201, 202):
+            return self.create_status, {"detail": {"code": "validation_error"}}
+        self.sources[payload["source"]] = _ago(0)
+        self.created.append(payload["source"])
+        return self.create_status, {"source": payload["source"]}
+
+    def delete(self, url: str, token: str = "", timeout: int = 10) -> int:
+        name = url.rsplit("/", 1)[-1]
+        self.deleted.append(name)
+        self.sources.pop(name, None)
+        return 204
+
+    def execute(self, sql: str, *, timeout: int) -> tuple[bool, str]:
+        self.statements.append(sql)
+        return True, ""
+
+
+def _routing_engine(
+    monkeypatch: pytest.MonkeyPatch, *, create_status: int = 201, **state
+) -> _RoutingEngine:
+    def app_config_dir(*, key: str) -> str:
+        return "/etc/dfe/apps"
+
+    def landed(
+        *, base: str, catch_all: str, database: str, marker: str, name: str, token: str
+    ) -> int:
+        return 0
+
+    def routing_services() -> list[str]:
+        return list(post.ROUTING_SERVICES)
+
+    engine = _RoutingEngine(create_status=create_status, **state)
+    monkeypatch.setattr(post, "_cleanup", engine.cleanup)
+    monkeypatch.setattr(post, "ch_marker_count", engine.marker_count)
+    monkeypatch.setattr(post, "_api_get_json", engine.get_json)
+    monkeypatch.setattr(post, "ch_query", engine.query)
+    monkeypatch.setattr(post, "_profile_mk_value", app_config_dir)
+    monkeypatch.setattr(post, "_resolved_services", routing_services)
+    monkeypatch.setattr(post, "login", _logged_in)
+    monkeypatch.setattr(post, "_api_post_json", engine.post_json)
+    monkeypatch.setattr(post, "_api_delete", engine.delete)
+    monkeypatch.setattr(post, "ch_execute", engine.execute)
+    monkeypatch.setattr(post, "_await_routed_row", landed)
+    return engine
+
+
+@pytest.mark.parametrize(
+    ("create_status", "failed"),
+    [
+        pytest.param(201, 0, id="created"),
+        pytest.param(202, 1, id="stored-apps-behind"),
+        pytest.param(422, 1, id="refused"),
+    ],
+)
+def test_the_routing_claim_removes_only_the_source_it_created(
+    monkeypatch: pytest.MonkeyPatch, create_status: int, failed: int
+) -> None:
+    engine = _routing_engine(monkeypatch, create_status=create_status)
+
+    claim = post._verify_routing_applied(catch_all="main", database="dfe")
+
+    assert claim.failed == failed
+    assert "postroute" in engine.sources
+    assert engine.deleted == engine.created
+    dropped = [sql.removesuffix(" SYNC").rsplit(" ", 1)[1] for sql in engine.statements]
+    assert dropped == [f"dfe.{name}" for name in engine.created]
+
+
+def test_each_routing_run_makes_a_source_of_its_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = _routing_engine(monkeypatch)
+
+    post._verify_routing_applied(catch_all="main", database="dfe")
+    post._verify_routing_applied(catch_all="main", database="dfe")
+
+    assert len(set(engine.created)) == 2
+    assert all(post.ROUTING_SOURCE_PATTERN.fullmatch(n) for n in engine.created)
+
+
+@pytest.mark.parametrize(
+    ("strays", "cleaned"),
+    [
+        pytest.param(0, False, id="none-in-the-catch-all"),
+        pytest.param(1, True, id="one-in-the-catch-all"),
+    ],
+)
+def test_routing_posts_in_the_catch_all_go_once_the_source_has(
+    monkeypatch: pytest.MonkeyPatch, strays: int, cleaned: bool
+) -> None:
+    engine = _routing_engine(monkeypatch, strays=strays)
+
+    post._verify_routing_applied(catch_all="main", database="dfe")
+
+    assert engine.cleaned == ([("main", engine.created)] if cleaned else [])
+
+
+@pytest.mark.parametrize(
+    ("source", "written", "swept"),
+    [
+        pytest.param("postroute0badf00d", _ago(7200), True, id="stale"),
+        pytest.param("postroutecafe0001", _ago(60), False, id="another-run-in-flight"),
+        pytest.param("postroute0badf00d", None, False, id="age-unknown"),
+        pytest.param("postroute", _ago(7200), False, id="operator-name"),
+        pytest.param("postroute0BADF00D", _ago(7200), False, id="not-the-shape"),
+    ],
+)
+def test_a_routing_run_sweeps_only_stale_sources_of_its_own_shape(
+    monkeypatch: pytest.MonkeyPatch, source: str, written: float | None, swept: bool
+) -> None:
+    engine = _routing_engine(monkeypatch, sources={source: written})
+
+    post._verify_routing_applied(catch_all="main", database="dfe")
+
+    assert (source not in engine.sources) == swept
+    assert (f"dfe.{source} SYNC" in " ".join(engine.statements)) == swept
+
+
+@pytest.mark.parametrize(
+    ("table", "written", "swept"),
+    [
+        pytest.param("postroutedeadbeef", _ago(7200), True, id="stale-orphan"),
+        pytest.param("postroutedeadbeef", _ago(60), False, id="fresh-orphan"),
+        pytest.param("postroute", _ago(7200), False, id="operator-name"),
+    ],
+)
+def test_a_routing_run_drops_only_stale_tables_no_source_holds(
+    monkeypatch: pytest.MonkeyPatch, table: str, written: float, swept: bool
+) -> None:
+    engine = _routing_engine(monkeypatch, sources={}, tables={table: written})
+
+    post._verify_routing_applied(catch_all="main", database="dfe")
+
+    assert (f"dfe.{table} SYNC" in " ".join(engine.statements)) == swept
+
+
+def test_the_sweep_waits_out_the_longest_a_run_holds_its_source() -> None:
+    longest = (
+        post._routing_timeout_seconds(bus=True)
+        + 2 * post.ROUTING_DELETE_TIMEOUT_SECONDS
+    )
+
+    assert post.ROUTING_STALE_AFTER_SECONDS > 2 * longest
 
 
 def _reported(monkeypatch: pytest.MonkeyPatch, *, names: set[str]) -> list[str]:
@@ -1311,3 +1980,473 @@ def test_a_profile_without_the_runner_is_not_asked_for_its_metrics(
 
     assert asked == []
     assert "dfe-hunt-runner is not in the active profile" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("selected", "started", "expected"),
+    [
+        pytest.param(
+            "",
+            None,
+            ["dfe-engine", "dfe-loader", "dfe-receiver", "dfe-ui"],
+            id="whole-profile",
+        ),
+        pytest.param(
+            "dfe-loader dfe-ui",
+            {"dfe-engine", "dfe-loader", "dfe-ui", "clickhouse"},
+            ["dfe-engine", "dfe-loader", "dfe-ui"],
+            id="subset-and-its-dependencies",
+        ),
+        pytest.param(
+            "dfe-loader dfe-ui",
+            None,
+            ["dfe-engine", "dfe-loader", "dfe-receiver", "dfe-ui"],
+            id="containers-unreadable",
+        ),
+    ],
+)
+def test_a_subset_start_scopes_post_to_what_it_started(
+    monkeypatch: pytest.MonkeyPatch,
+    selected: str,
+    started: set[str] | None,
+    expected: list[str],
+) -> None:
+    """`make ci SERVICES=...` starts a subset, and POST waits only on what is there."""
+    monkeypatch.setattr(
+        post,
+        "_profile_services",
+        lambda: ["dfe-engine", "dfe-loader", "dfe-receiver", "dfe-ui"],
+        raising=False,
+    )
+    monkeypatch.setattr(post, "_compose_services", lambda: started, raising=False)
+    monkeypatch.setenv("DFE_POST_SERVICES", selected)
+
+    assert post._resolved_services() == expected
+
+
+def test_a_subset_without_the_receiver_has_no_ingest_edge_to_wait_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        post,
+        "_profile_services",
+        lambda: ["dfe-engine", "dfe-loader", "dfe-receiver"],
+        raising=False,
+    )
+    monkeypatch.setattr(
+        post, "_compose_services", lambda: {"dfe-engine", "dfe-loader"}, raising=False
+    )
+    monkeypatch.setenv("DFE_POST_SERVICES", "dfe-loader")
+
+    with pytest.raises(post.NoIngestComponent):
+        post._ingest_target(table="main")
+
+
+class _CredentialEngine:
+    """The engine's credential routes: GET answers `held`, a rotate or mint answers `minted` with `status`.
+
+    With `ask` it answers a write 403 `reauth_required` until the request carries the grant its re-auth route hands out, as an engine that guards ingest credentials does.
+    """
+
+    GRANT = {"X-DFE-Reauth": "grant-1"}
+
+    def __init__(
+        self,
+        *,
+        held: int,
+        ask: bool = False,
+        grant_status: int = 200,
+        minted: str = "minted",
+        status: int = 201,
+    ) -> None:
+        self.ask = ask
+        self.grant_status = grant_status
+        self.held = held
+        self.minted = minted
+        self.status = status
+        self.calls = []
+
+    def _guarded(self, headers: dict[str, str] | None) -> tuple[int, object] | None:
+        """The refusal an unguarded write meets, None once the grant is attached."""
+        if self.ask and not (self.GRANT.items() <= (headers or {}).items()):
+            return 403, {"code": "reauth_required"}
+        return None
+
+    def get_json(
+        self, *, timeout: int = 30, token: str = "", url: str
+    ) -> tuple[int, object]:
+        """Answer the credential read with `held`."""
+        self.calls.append(("get", url))
+        return self.held, {}
+
+    def post_json(
+        self,
+        url: str,
+        payload: dict,
+        token: str = "",
+        timeout: int = 30,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, object]:
+        """Answer a re-auth with a grant, or a rotate with the minted token."""
+        self.calls.append(("post", url, payload, headers))
+        if url.endswith("/auth/reauth"):
+            if self.grant_status != 200:
+                return self.grant_status, {"code": "invalid_password"}
+            return 200, {"grant": self.GRANT["X-DFE-Reauth"], "expires_in": 600}
+        return self._guarded(headers) or (200, {"token": self.minted})
+
+    def put_json(
+        self,
+        *,
+        headers: dict[str, str] | None = None,
+        payload: dict,
+        timeout: int = 30,
+        token: str = "",
+        url: str,
+    ) -> tuple[int, object]:
+        """Answer a mint with `status` and the minted token."""
+        self.calls.append(("put", headers, payload))
+        guarded = self._guarded(headers)
+        if guarded:
+            return guarded
+        return self.status, (
+            {"token": self.minted} if self.status == 201 else {"code": "conflict"}
+        )
+
+
+def _credential_engine(
+    *, engine: _CredentialEngine, monkeypatch: pytest.MonkeyPatch, recorded: str
+) -> list[str]:
+    """Route ingest_token's engine calls to `engine`, with `recorded` in the token file, and return the tokens it records."""
+
+    def held_org(*, base: str, token: str) -> None:
+        """Hold the seed org already."""
+
+    def record(*, minted: str) -> None:
+        recorded_tokens.append(minted)
+
+    def taken(*, ingest_url: str, minted: str) -> None:
+        """Take the token as soon as it is minted."""
+
+    recorded_tokens = []
+    monkeypatch.setattr(post, "_api_get_json", engine.get_json)
+    monkeypatch.setattr(post, "_api_post_json", engine.post_json)
+    monkeypatch.setattr(post, "api_put_json", engine.put_json)
+    monkeypatch.setattr(post, "_recorded_ingest_token", lambda: recorded)
+    monkeypatch.setattr(post, "_record_ingest_token", record)
+    monkeypatch.setattr(post, "_await_ingest_token", taken)
+    monkeypatch.setattr(post, "_ensure_ingest_org", held_org)
+    return recorded_tokens
+
+
+class TestIngestToken:
+    def test_reuses_the_recorded_token(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        engine = _CredentialEngine(held=200)
+        recorded = _credential_engine(
+            engine=engine, monkeypatch=monkeypatch, recorded="kept"
+        )
+
+        token = _REAL_INGEST_TOKEN(
+            base="http://engine.invalid", ingest_url="http://r.invalid", token="t"
+        )
+
+        assert (token, recorded, [call[0] for call in engine.calls]) == (
+            "kept",
+            [],
+            ["get"],
+        )
+
+    def test_rotates_a_credential_whose_token_was_not_kept(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        engine = _CredentialEngine(held=200)
+        recorded = _credential_engine(
+            engine=engine, monkeypatch=monkeypatch, recorded=""
+        )
+
+        token = _REAL_INGEST_TOKEN(
+            base="http://engine.invalid", ingest_url="http://r.invalid", token="t"
+        )
+
+        assert (token, recorded, engine.calls[-1][1].endswith("/rotate")) == (
+            "minted",
+            ["minted"],
+            True,
+        )
+
+    def test_mints_one_bound_to_the_seed_org(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        engine = _CredentialEngine(held=404)
+        recorded = _credential_engine(
+            engine=engine, monkeypatch=monkeypatch, recorded=""
+        )
+
+        token = _REAL_INGEST_TOKEN(
+            base="http://engine.invalid", ingest_url="http://r.invalid", token="t"
+        )
+
+        assert (token, recorded, engine.calls[-1]) == (
+            "minted",
+            ["minted"],
+            (
+                "put",
+                {"If-None-Match": "*"},
+                {"default_org": "acme", "listeners": ["http"], "orgs": ["acme"]},
+            ),
+        )
+
+    def test_rejects_a_refused_mint(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        engine = _CredentialEngine(held=404, status=409)
+        _credential_engine(engine=engine, monkeypatch=monkeypatch, recorded="")
+
+        with pytest.raises(
+            post.IngestCredentialError, match="was not minted: HTTP 409"
+        ):
+            _REAL_INGEST_TOKEN(
+                base="http://engine.invalid", ingest_url="http://r.invalid", token="t"
+            )
+
+
+class TestIngestTokenReauth:
+    """An engine that guards ingest-credential writes gets the caller's password once, only after it asks."""
+
+    @pytest.mark.parametrize(
+        ("held", "kinds"),
+        [
+            (200, ["get", "post", "post", "post"]),
+            (404, ["get", "put", "post", "put"]),
+        ],
+        ids=["rotate", "mint"],
+    )
+    def test_a_write_refused_for_a_grant_is_sent_again_with_it(
+        self, monkeypatch: pytest.MonkeyPatch, held: int, kinds: list[str]
+    ) -> None:
+        engine = _CredentialEngine(held=held, ask=True)
+        recorded = _credential_engine(
+            engine=engine, monkeypatch=monkeypatch, recorded=""
+        )
+        monkeypatch.setenv(post.ADMIN_PASSWORD_KEY, "pw")
+
+        token = _REAL_INGEST_TOKEN(
+            base="http://engine.invalid", ingest_url="http://r.invalid", token="t"
+        )
+
+        reauth = [call for call in engine.calls if "/auth/reauth" in str(call[1])]
+        assert (token, recorded, [call[0] for call in engine.calls]) == (
+            "minted",
+            ["minted"],
+            kinds,
+        )
+        assert [call[2] for call in reauth] == [
+            {"kind": "credential", "password": "pw", "target": post.INGEST_CREDENTIAL}
+        ]
+
+    @pytest.mark.parametrize(
+        ("password", "grant_status", "refusal"),
+        [
+            ("pw", 403, "HTTP 403: {'code': 'invalid_password'}"),
+            ("", 200, "HTTP 403: {'code': 'reauth_required'}"),
+        ],
+        ids=["wrong-password", "no-password"],
+    )
+    def test_a_grant_that_cannot_be_earned_fails_the_mint_with_the_refusal(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        password: str,
+        grant_status: int,
+        refusal: str,
+    ) -> None:
+        engine = _CredentialEngine(held=404, ask=True, grant_status=grant_status)
+        _credential_engine(engine=engine, monkeypatch=monkeypatch, recorded="")
+        monkeypatch.setenv(post.ADMIN_PASSWORD_KEY, password)
+
+        with pytest.raises(post.IngestCredentialError, match="was not minted") as err:
+            _REAL_INGEST_TOKEN(
+                base="http://engine.invalid", ingest_url="http://r.invalid", token="t"
+            )
+
+        assert refusal in str(err.value)
+        assert "pw" not in str(err.value)
+
+
+class TestRemoveOrganisation:
+    """An org delete the engine guards is sent again with the grant it asks for, and a refusal stays visible."""
+
+    @pytest.mark.parametrize(
+        ("answers", "expected", "note"),
+        [
+            ([(204, "")], True, ""),
+            ([(403, {"code": "reauth_required"}), (204, "")], True, ""),
+            ([(404, "")], True, ""),
+            (
+                [
+                    (403, {"code": "reauth_required"}),
+                    (403, {"code": "reauth_required"}),
+                ],
+                False,
+                "(HTTP 403)",
+            ),
+        ],
+        ids=["engine-never-asks", "asks-then-removed", "already-gone", "still-refused"],
+    )
+    def test_the_delete_follows_the_engines_answer(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        answers: list[tuple[int, object]],
+        expected: bool,
+        note: str,
+    ) -> None:
+        seen: list[dict[str, str] | None] = []
+        replies = iter(answers)
+
+        def delete(
+            url: str,
+            token: str = "",
+            timeout: int = 10,
+            headers: dict[str, str] | None = None,
+        ) -> tuple[int, object]:
+            seen.append(headers)
+            return next(replies)
+
+        def reauth(
+            url: str, payload: dict, token: str = "", headers=None
+        ) -> tuple[int, object]:
+            return 200, {"grant": "g1", "expires_in": 600}
+
+        monkeypatch.setattr(post, "_api_delete_json", delete)
+        monkeypatch.setattr(post, "_api_post_json", reauth)
+        monkeypatch.setenv(post.ADMIN_PASSWORD_KEY, "pw")
+
+        removed = post._remove(
+            "http://engine.invalid/api/v1/orgs/e2e",
+            base="http://engine.invalid/api/v1",
+            grant_kind="org",
+            kind="organisation",
+            name="e2e",
+            token="t",
+        )
+
+        assert removed is expected
+        assert note in capsys.readouterr().err
+        assert seen == [None, *([{"X-DFE-Reauth": "g1"}] * (len(answers) - 1))]
+
+
+class TestIngestTokenFile:
+    def test_round_trips_and_is_owner_only(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        token_file = tmp_path / ".tmp" / "ingest-token"
+        monkeypatch.setattr(post, "INGEST_TOKEN_FILE", token_file)
+
+        absent = post._recorded_ingest_token()
+        post._record_ingest_token(minted="first")
+        post._record_ingest_token(minted="second")
+
+        assert (absent, post._recorded_ingest_token()) == ("", "second")
+        assert stat.S_IMODE(token_file.stat().st_mode) == 0o600
+        assert [path.name for path in token_file.parent.iterdir()] == ["ingest-token"]
+
+
+class TestAwaitIngestToken:
+    def test_returns_once_the_receiver_takes_the_token(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def authenticating(*, body: bytes, timeout: int, token: str, url: str) -> int:
+            return 401 if token == "not-a-token" else 400
+
+        monkeypatch.setattr(post, "http_post", authenticating)
+
+        post._await_ingest_token(ingest_url="http://r.invalid", minted="minted")
+
+    def test_restarts_a_receiver_that_takes_any_token_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def receiver(*, body: bytes, timeout: int, token: str, url: str) -> int:
+            if restarts == [1] and not (answered):
+                answered.append(1)
+                raise ConnectionResetError("restarting")
+            if restarts and token == "not-a-token":
+                return 401
+            return 400
+
+        def restart() -> None:
+            restarts.append(1)
+
+        def no_wait(seconds: float) -> None:
+            """Skip the wait between probes."""
+
+        answered = []
+        restarts = []
+        monkeypatch.setattr(post, "http_post", receiver)
+        monkeypatch.setattr(post, "_restart_receiver", restart)
+        monkeypatch.setattr(post.time, "sleep", no_wait)
+
+        post._await_ingest_token(ingest_url="http://r.invalid", minted="minted")
+
+        assert (restarts, answered) == ([1], [1])
+
+    def test_rejects_a_receiver_that_never_takes_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def refusing(*, body: bytes, timeout: int, token: str, url: str) -> int:
+            return 401
+
+        monkeypatch.setattr(post, "http_post", refusing)
+        monkeypatch.setattr(post, "INGEST_TOKEN_WAIT_SECONDS", 0.0)
+
+        with pytest.raises(
+            post.IngestCredentialError, match="did not take ingest credential"
+        ):
+            post._await_ingest_token(ingest_url="http://r.invalid", minted="minted")
+
+
+class IngestBearerCase(TypedDict):
+    """The engine session, the token file's token and the bearer the marked events go with."""
+
+    expected: str
+    recorded: str
+    session: post.Login
+
+
+_NO_SESSION = post.Login(
+    fault="no password for 'admin' is set", status=0, token="", username="admin"
+)
+
+INGEST_BEARER_CASES = [
+    pytest.param(
+        IngestBearerCase(
+            expected="ingest-token",
+            recorded="kept",
+            session=post.Login(fault="", status=200, token="t", username="admin"),
+        ),
+        id="session-goes-through-the-engine",
+    ),
+    pytest.param(
+        IngestBearerCase(expected="kept", recorded="kept", session=_NO_SESSION),
+        id="no-session-sends-the-recorded-token",
+    ),
+    pytest.param(
+        IngestBearerCase(expected="", recorded="", session=_NO_SESSION),
+        id="no-session-and-none-recorded-sends-none",
+    ),
+]
+
+
+class TestIngestBearer:
+    @pytest.mark.parametrize("case", INGEST_BEARER_CASES)
+    def test_matches_expected(
+        self, monkeypatch: pytest.MonkeyPatch, case: IngestBearerCase
+    ) -> None:
+        def logged(*, base: str) -> post.Login:
+            return case["session"]
+
+        monkeypatch.setattr(post, "_recorded_ingest_token", lambda: case["recorded"])
+        monkeypatch.setattr(post, "login", logged)
+
+        bearer = post._ingest_bearer(
+            base="http://engine.invalid", ingest_url="http://r.invalid"
+        )
+
+        assert bearer == case["expected"]

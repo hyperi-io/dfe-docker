@@ -10,99 +10,129 @@ Copyright: (c) 2026 HYPERI PTY LIMITED
 
 # Operating the DFE Compose stack
 
-This applies to you if people other than you depend on this stack -- a single
-box, an edge site, or a partner deployment. Small is still production.
+This applies to you if other people depend on this stack: a single box, an edge site or a partner deployment. Small is still production and the defaults are tuned for a laptop. Kubernetes remains the primary path, so if both would work, choose Kubernetes. This page covers access, port exposure and resource limits. Secrets and what a backup has to cover are in [secrets-and-storage.md](secrets-and-storage.md) and the broker in [broker.md](broker.md).
 
-Compose is a supported deploy target for small environments, but the defaults are
-tuned for a laptop. Six things change when someone else depends on the box:
-access control, port exposure, resource limits, the broker, secrets, and what
-your backup actually covers. Kubernetes remains the primary path -- if both would
-work, choose Kubernetes.
+## Only the console and its Search authenticate
 
-## Only the console authenticates -- everything else is bounded by that
+The engine's API needs a login. `make init` mints two passwords into `env/engine.env` and `make creds` hands them over: `admin` from `DFE_ENGINE_AUTH_LOCAL_ADMIN_PASSWORD` and the `breakglass` recovery admin. The engine commits its hash to its deploy repo on first boot, so it outlives the engine, the UI and `env/engine.env`.
 
-The engine's API requires a login. `make init` mints two passwords into `.env` and `make creds` hands them over: `admin` from `DFE_AUTH_LOCAL_ADMIN_PASSWORD`, and the `breakglass` recovery admin, whose hash the engine commits to its deploy repo on the first boot and which therefore outlives the engine, the UI and `.env`.
+The engine issues `admin` with a forced change at first login, which `make post` makes and records back in `env/engine.env`. Rotate it by changing the value there and running `make up`. The value the engine last issued or the account's current password, re-issues nothing, so a restart never undoes a change. The engine will not start when that password is empty or the shipped default and `DFE_ENGINE_ENV` is not a dev environment and compose sets an unset `DFE_ENGINE_ENV` to `production`.
 
-The engine issues `admin` with a forced change at first login, which `make post` makes and records back in `.env`. Rotate it by changing the value in `.env` and running `make up`. A value the engine last issued, or the account's current password, re-issues nothing, so a restart never undoes a change.
+`make init` and `make up` write `access-summary.md` (0600, gitignored) with both passwords in plaintext. Once your own admin exists, retire the bootstrap admin from the console wizard's last step or `POST /api/v1/auth/setup/retire-admin`, then delete `DFE_ENGINE_AUTH_LOCAL_ADMIN_PASSWORD` from `env/engine.env`. The account stays disabled and is never reseeded. Keep the break-glass password offline and delete both plaintexts, that file included: the engine keeps only the hash.
 
-The engine refuses to start when `DFE_AUTH_LOCAL_ADMIN_PASSWORD` is empty or the shipped default and `DFE_ENV` is not a dev posture. An unset `DFE_ENV` counts as `production`, so only a `.env` that says `dev` gets to run on the shipped password.
+dfe-hyperdx, the console's Search, authenticates by verifying the engine's token and holds no logins of its own. ClickHouse takes its generated password. The receiver's HTTP listener takes only bearer tokens once `make post` has made the [ingest credential](seeding.md#what-each-target-creates). The other ingest edges, every metrics port and Kafka answer whoever can route to them and so does Kafbat unless the `auth` profile is armed, where the gate is at the proxy, not inside the UI.
 
-`make init` and `make up` also write `access-summary.md` (0600, gitignored) with
-both minted passwords in plaintext. Retire the bootstrap admin from the console
-wizard's last step, or `POST /api/v1/auth/setup/retire-admin`, once your own admin
-exists, then delete `DFE_AUTH_LOCAL_ADMIN_PASSWORD` from `.env` -- the account
-stays disabled and is never reseeded. Keep the break-glass password offline and
-delete both plaintexts, including that file: the engine keeps only the hash.
-
-HyperDX is the one other thing that authenticates, and it does it by verifying the
-engine's token rather than by holding logins of its own. Nothing else does, and
-that is the hard limit on what "production" can mean here: the ingest edges, every
-metrics port, ClickHouse and Kafka are open to whoever can route to them. So is
-Kafbat, unless the opt-in `auth` profile below is armed -- and even then the gate
-is at the proxy, not inside the UI.
-
-Envoy is the entrypoint on both tiers now, so the boundary is worth stating
-exactly. **dfe-docker can never assume an OIDC issuer exists**, and no profile
-may come to require one. Where OIDC is wired in, it is scoped per origin and only
-while the issuer runs. The opt-in `auth` profile below covers the infra UIs
-today; the product origin -- the DFE UI and the engine's interactive paths --
-gets the same treatment through dfe-proxy's own filter chain when dfe-engine
-becomes the issuer. Ingest edges, machine API paths, `/.well-known`, `/livez`,
-every metrics port, ClickHouse and Kafka stay outside it either way. That mirrors
-the Kubernetes tier, which applies OIDC per interactive route rather than at the
-Gateway, precisely so machine paths are never redirected to a login.
+By default, off-box clients reach the receiver's ingest ports and every other port answers on the box alone.
 
 ```mermaid
-flowchart LR
-    user(["Anyone who can route to the box"])
+---
+config:
+  theme: base
+  look: neo
+  fontFamily: Inter, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif
+  flowchart:
+    curve: linear
+    nodeSpacing: 40
+    rankSpacing: 64
+    padding: 18
+    wrappingWidth: 280
+    htmlLabels: true
+  elk:
+    preset: modelOrder
+  themeVariables:
+    fontSize: 15px
+    lineColor: "#64748B"
+    primaryTextColor: "#0F172A"
+    nodeBorder: "#334155"
+    clusterBorder: "#0072B2"
+    edgeLabelBackground: "#FFFFFF"
+  themeCSS: >-
+    p{margin:0}
+    .node[data-look] rect,.node[data-look] path,.node[data-look] polygon,.node[data-look] .outer-path{filter:drop-shadow(0 1px 2px rgba(15,23,42,.10)) drop-shadow(0 6px 14px rgba(15,23,42,.10))}
+    .node rect{rx:10px;ry:10px}
+    .cluster rect{rx:16px;ry:16px}
+    .node .label div{min-width:150px}
+    .node.decision .label div{min-width:0}
+    .cluster[data-look] rect{filter:none}
+    .nodeLabel{line-height:1.35}
+    .nodeLabel b{font-weight:600;font-size:15px;letter-spacing:-0.01em}
+    .nodeLabel span{font-size:12.5px;font-weight:400;color:#334155}
+    .cluster-label span.nodeLabel{display:inline-block;background:#FFFFFF;color:#0B2A3F;border:1.5px solid #0072B2;border-radius:999px;padding:2px 12px;font-size:11.5px;font-weight:700;letter-spacing:.09em;text-transform:uppercase}
+    .flowchart-link{stroke-width:1.75px}
+    .labelBkg{background:transparent!important}
+    span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
+    span.edgeLabel p{background:transparent!important}
+    .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
+    .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
+    .icon-shape p{background:transparent!important;color:#0F172A}
+    .ingest .label-icon{color:#0E8A7D}
+    .xform .label-icon{color:#7B4FB0}
+    .load .label-icon{color:#0072B2}
+    .bus .label-icon{color:#A8517F}
+    .store .label-icon{color:#00785A}
+    .ui .label-icon{color:#D9480F}
+    .ext .label-icon{color:#64748B}
+---
+flowchart TB
+    accTitle: L4 Detail -- Who reaches which port
+    accDescr: A client off the box reaches dfe-receiver on any address, because its ingest ports bind 0.0.0.0. The product UIs on 3000 and 8003, the infra UIs on 8081, 8090 and 8000 and the operator ports, ClickHouse among them, bind 127.0.0.1 by default and answer only on the box.
 
-    subgraph ingress["DFE_INGRESS_BIND_HOST -- default 0.0.0.0"]
-        recv["dfe-receiver :8080"]
+    client("<b>Client off the box</b>")
+
+    subgraph ingress["DFE_INGRESS_BIND_HOST"]
+        direction LR
+        recv("<b>dfe-receiver</b><br/><span>:8080</span>")
     end
 
-    subgraph uis["DFE_UI_BIND_HOST -- DFE_BIND_SCOPE, default 127.0.0.1"]
-        proxy["dfe-proxy :3000 -- product"]
-        engine["dfe-engine :8003 -- product"]
-        kafbat["kafka-ui :8081 -- infra"]
-        hdx["dfe-hyperdx-proxy :8090 :8000 -- infra"]
+    subgraph uis["DFE_UI_BIND_HOST"]
+        direction LR
+        product("<b>Product UIs</b><br/><span>:3000 :8003</span>")
+        infra("<b>Infra UIs</b><br/><span>:8081 :8090 :8000</span>")
     end
 
-    subgraph operator["DFE_BIND_HOST -- default 127.0.0.1"]
-        ch[(ClickHouse :8123 :9000)]
+    subgraph operator["DFE_BIND_HOST"]
+        direction LR
+        ch[("<b>ClickHouse</b><br/><span>:8123 :9000</span>")]
     end
 
-    user --> recv
-    user --> proxy
-    proxy -->|proxies /api/v1 paths| engine
-    hdx -.->|HyperDX queries for the browser| ch
+    client -->|any address| ingress
+    client -.->|loopback only| uis
+    client -.->|loopback only| operator
 
-    classDef open fill:#D55E00,color:#ffffff,stroke:#000000
-    classDef loop fill:#0072B2,color:#ffffff,stroke:#000000
-    class recv open
-    class proxy,engine,kafbat,hdx,ch loop
+    class client ext
+    class recv ingest
+    class product ui
+    class infra part
+    class ch store
+  classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
+  classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
+  classDef xform fill:#FFFFFF,stroke:#7B4FB0,stroke-width:3px,color:#0F172A
+  classDef load fill:#FFFFFF,stroke:#0072B2,stroke-width:3px,color:#0F172A
+  classDef bus fill:#FFFFFF,stroke:#A8517F,stroke-width:3px,color:#0F172A
+  classDef store fill:#FFFFFF,stroke:#00785A,stroke-width:3px,color:#0F172A
+  classDef ui fill:#FFFFFF,stroke:#D9480F,stroke-width:3px,color:#0F172A
+  classDef decision fill:#FFFFFF,stroke:#9A6700,stroke-width:3px,color:#0F172A
+  classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
+  classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
+  classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
+  style ingress fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+  style uis fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+  style operator fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
 ```
 
-Two consequences survive the loopback defaults below.
+*Figure 1. L4 Detail - Who reaches which port. The loopback only arrow to the web UIs opens with `DFE_BIND_SCOPE=all`, and the one to the operator ports with `DFE_BIND_HOST=0.0.0.0`.* Up: [dfe-docker documentation](README.md).
 
-**The engine API is reachable from wherever the UI is, regardless of its own
-binding.** `dfe-proxy` reverse-proxies `/api/v1/*` straight through to the
-dfe-engine API on the Docker network (`config/proxy/envoy.yaml`). Unpublishing
-the engine's own `:8003` does not take that API off `:3000`. The proxy adds no
-authentication, so the engine's own login protects it there as on `:8003`.
+Behind those ports, dfe-proxy sends `/api/v1/*` to the engine ([console origin](#console-origin-and-the-port-6000-listeners)) and dfe-hyperdx queries ClickHouse for the browser.
 
-**HyperDX asks the engine who you are.** It runs in `oidc-proxy` mode, as it does
-on Kubernetes: it verifies the engine's ES384 token against the engine's JWKS,
-and a caller carrying none is unauthenticated. The console mirrors its session
-into a `dfe_token` cookie and cookies ignore ports, so one console login covers
-`:8090`, `:8091` and `:8000` too. Its ClickHouse credential stays server-side --
-queries go through HyperDX's own proxy -- so the page never hands out the
-database password either.
+## Two consequences survive the loopback defaults
 
-Everything the console does not bound still answers whoever can route to it, so
-put the stack behind something: a VPN, an SSH tunnel, a firewall, or an
-authenticating reverse proxy in front of `:3000`. Wire an OIDC issuer and the
-`auth` profile does the last of those for the infra UIs. The bindings below
-reduce the accidental surface. They are not access control.
+**The engine API is reachable from wherever the console is.** `dfe-proxy` reverse-proxies `/api/v1/*` straight through to the dfe-engine API on the Docker network (`config/proxy/envoy.yaml`), so unpublishing the engine's own `:8003` does not take that API off `:3000`. The proxy adds no authentication and the engine's own login protects it there as on `:8003`.
+
+**dfe-hyperdx asks the engine who you are.** It runs in `oidc-proxy` mode, as on Kubernetes: it verifies the engine's ES384 token against the engine's JWKS and a caller carrying none is unauthenticated. The console mirrors its session into a `dfe_token` cookie and cookies ignore ports, so one console login covers `:8090`, `:8091` and `:8000`. Its ClickHouse credential stays server-side, because queries go through dfe-hyperdx's own proxy.
+
+dfe-docker never assumes an OIDC issuer exists and no profile may require one. The `auth` profile ([auth-profile.md](auth-profile.md)) scopes OIDC to the infra UIs while the issuer runs. Ingest edges, machine API paths, `/.well-known`, `/livez`, every metrics port, ClickHouse and Kafka stay outside it. The Kubernetes tier does the same, applying OIDC per interactive route rather than at the Gateway, so a machine path is never redirected to a login.
+
+Everything else answers whoever can route to it, so put the stack behind a VPN, an SSH tunnel, a firewall or an authenticating reverse proxy in front of `:3000`. The bindings below reduce the accidental surface. They are not access control.
 
 ## Port exposure is split by audience
 
@@ -119,33 +149,205 @@ Per-port, as published in `docker-compose.yml`:
 | Host port | Service | Binds | Purpose |
 |---|---|---|---|
 | 3000 | dfe-proxy | ui | UI, plus `/api/v1/*` to the engine |
+| 8091 | dfe-proxy | ui | dfe-hyperdx, as the console frames it |
 | 8080 | dfe-receiver | ingress | HTTP ingest |
-| 8090 | dfe-hyperdx-proxy | ui | HyperDX app UI |
-| 8000 | dfe-hyperdx-proxy | ui | HyperDX API |
+| 8090 | dfe-hyperdx-proxy | ui | dfe-hyperdx app UI |
+| 8000 | dfe-hyperdx-proxy | ui | dfe-hyperdx API |
 | 8003 | dfe-engine | ui | Config and schema API (container `:8000`) |
 | 8081 | kafka-ui | ui | Kafbat UI (container `:8080`) |
 | 8123 / 9000 | clickhouse | operator | HTTP and native protocol |
-| 9092 / 19092 | kafka (either backend) | operator | Plaintext listeners |
+| 19092 | kafka (either backend) | operator | Plaintext host listener |
 | 9090 | dfe-receiver | operator | Metrics and health |
 | 9091 | dfe-loader | operator | Metrics and health |
 | 9093 | dfe-archiver | operator | Metrics and health |
 | 13133 | otel-collector | operator | `health_check` extension |
-| 50051 | dfe-loader | operator | Internal `DfeTransport/Push` gRPC, container port 6000 |
+| 24224 | otel-collector | operator | `fluent_forward`, where the Docker daemon sends container stdout |
 
-dfe-fetcher and the three transforms run one instance per source. An instance publishes no host port, so their ingest, Vector API and metrics ports are reached over the Docker network. The receiver's Vector protocol on 6000 publishes only once its line in `docker-compose.yml` is uncommented.
+dfe-fetcher runs one container for every source and the three transforms run one instance per source. Neither publishes a host port, so their ingest, Vector API and metrics ports are reached over the Docker network. So is dfe-loader's `scalo.transport.v1.Transport/Push` listener on 6000. The receiver's Vector protocol on 6000 publishes only once `DFE_RECEIVER_GRPC_PORT` is set.
 
-`dfe-ui`, `hyperdx` and `hyperdx-documentdb` publish no host
-ports at all -- they are reached over the Docker network, HyperDX through the
-proxy that holds both its origins. The collector publishes only `24224`, which the
-DOCKER DAEMON sends container stdout to; its OTLP ports stay on the Compose
-network. The receiver's OTLP
-(`4317`, `4318`), Beats (`5044`) and HEC (`8088`) mappings are present but
-commented out; uncomment them to expose those ingest protocols. Note that those
-`4317`/`4318` are the receiver's *ingest* edge, not the collector's.
+`dfe-ui`, `dfe-hyperdx` and `hyperdx-documentdb` publish no host ports at all - they are reached over the Docker network, dfe-hyperdx through the proxy that holds both its origins. The collector's OTLP ports stay on the Compose network. The receiver's OTLP (`4317`, `4318`), Beats (`5044`), HEC (`8088`), syslog (`514` UDP and TCP, `6514`) and flow (`2055`, `4739`, `6343` UDP) listeners publish once their port key is set in `.env`. Those `4317`/`4318` are the receiver's *ingest* edge, not the collector's.
 
-Setting `DFE_BIND_HOST=0.0.0.0` opens every operator port at once, including a
-ClickHouse whose `CLICKHOUSE_PASSWORD` defaults to empty and which runs with
-`CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1`. Do it knowingly.
+Setting `DFE_BIND_HOST=0.0.0.0` opens every operator port at once, including a ClickHouse that runs with `CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1` behind one password. Do it knowingly.
+
+## Console origin and the port 6000 listeners
+
+The console's client calls the engine with a relative `/api/v1/...` base URL, so `dfe-proxy` gives both one origin. It sends `/api/v1` to dfe-engine and every other path to dfe-ui.
+
+```mermaid
+---
+config:
+  theme: base
+  look: neo
+  fontFamily: Inter, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif
+  flowchart:
+    curve: linear
+    nodeSpacing: 40
+    rankSpacing: 64
+    padding: 18
+    wrappingWidth: 280
+    htmlLabels: true
+  elk:
+    preset: modelOrder
+  themeVariables:
+    fontSize: 15px
+    lineColor: "#64748B"
+    primaryTextColor: "#0F172A"
+    nodeBorder: "#334155"
+    clusterBorder: "#0072B2"
+    edgeLabelBackground: "#FFFFFF"
+  themeCSS: >-
+    p{margin:0}
+    .node[data-look] rect,.node[data-look] path,.node[data-look] polygon,.node[data-look] .outer-path{filter:drop-shadow(0 1px 2px rgba(15,23,42,.10)) drop-shadow(0 6px 14px rgba(15,23,42,.10))}
+    .node rect{rx:10px;ry:10px}
+    .cluster rect{rx:16px;ry:16px}
+    .node .label div{min-width:150px}
+    .node.decision .label div{min-width:0}
+    .cluster[data-look] rect{filter:none}
+    .nodeLabel{line-height:1.35}
+    .nodeLabel b{font-weight:600;font-size:15px;letter-spacing:-0.01em}
+    .nodeLabel span{font-size:12.5px;font-weight:400;color:#334155}
+    .cluster-label span.nodeLabel{display:inline-block;background:#FFFFFF;color:#0B2A3F;border:1.5px solid #0072B2;border-radius:999px;padding:2px 12px;font-size:11.5px;font-weight:700;letter-spacing:.09em;text-transform:uppercase}
+    .flowchart-link{stroke-width:1.75px}
+    .labelBkg{background:transparent!important}
+    span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
+    span.edgeLabel p{background:transparent!important}
+    .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
+    .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
+    .icon-shape p{background:transparent!important;color:#0F172A}
+    .ingest .label-icon{color:#0E8A7D}
+    .xform .label-icon{color:#7B4FB0}
+    .load .label-icon{color:#0072B2}
+    .bus .label-icon{color:#A8517F}
+    .store .label-icon{color:#00785A}
+    .ui .label-icon{color:#D9480F}
+    .ext .label-icon{color:#64748B}
+---
+flowchart TB
+    accTitle: L4 Detail -- One console origin
+    accDescr: A browser reaches dfe-proxy on host port 3000. dfe-proxy sends paths under /api/v1 to dfe-engine and every other path to dfe-ui. dfe-engine reads and writes ClickHouse.
+    subgraph front["Front"]
+        direction LR
+        browser("<b>Browser</b>")
+        proxy("<b>dfe-proxy</b>")
+        browser -->|host :3000| proxy
+    end
+    subgraph back["Behind the proxy"]
+        direction LR
+        console("<b>dfe-ui</b><br/><span>:3000, other paths</span>")
+        engine("<b>dfe-engine</b><br/><span>:8000, /api/v1</span>")
+        ch[("<b>ClickHouse</b>")]
+        engine --> ch
+    end
+    front --> back
+    class browser ext
+    class proxy part
+    class engine control
+    class console ui
+    class ch store
+  classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
+  classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
+  classDef xform fill:#FFFFFF,stroke:#7B4FB0,stroke-width:3px,color:#0F172A
+  classDef load fill:#FFFFFF,stroke:#0072B2,stroke-width:3px,color:#0F172A
+  classDef bus fill:#FFFFFF,stroke:#A8517F,stroke-width:3px,color:#0F172A
+  classDef store fill:#FFFFFF,stroke:#00785A,stroke-width:3px,color:#0F172A
+  classDef ui fill:#FFFFFF,stroke:#D9480F,stroke-width:3px,color:#0F172A
+  classDef decision fill:#FFFFFF,stroke:#9A6700,stroke-width:3px,color:#0F172A
+  classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
+  classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
+  classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
+  style front fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+  style back fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+```
+
+*Figure 2. L4 Detail -- One console origin. The ports in the boxes are container ports.* Up: [L2 Services -- DFE Compose stack](architecture.md).
+
+Two gRPC listeners share port 6000, and they aren't the same thing. `slim` runs both.
+
+```mermaid
+---
+config:
+  theme: base
+  look: neo
+  fontFamily: Inter, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif
+  flowchart:
+    curve: linear
+    nodeSpacing: 40
+    rankSpacing: 64
+    padding: 18
+    wrappingWidth: 280
+    htmlLabels: true
+  elk:
+    preset: modelOrder
+  themeVariables:
+    fontSize: 15px
+    lineColor: "#64748B"
+    primaryTextColor: "#0F172A"
+    nodeBorder: "#334155"
+    clusterBorder: "#0072B2"
+    edgeLabelBackground: "#FFFFFF"
+  themeCSS: >-
+    p{margin:0}
+    .node[data-look] rect,.node[data-look] path,.node[data-look] polygon,.node[data-look] .outer-path{filter:drop-shadow(0 1px 2px rgba(15,23,42,.10)) drop-shadow(0 6px 14px rgba(15,23,42,.10))}
+    .node rect{rx:10px;ry:10px}
+    .cluster rect{rx:16px;ry:16px}
+    .node .label div{min-width:150px}
+    .node.decision .label div{min-width:0}
+    .cluster[data-look] rect{filter:none}
+    .nodeLabel{line-height:1.35}
+    .nodeLabel b{font-weight:600;font-size:15px;letter-spacing:-0.01em}
+    .nodeLabel span{font-size:12.5px;font-weight:400;color:#334155}
+    .cluster-label span.nodeLabel{display:inline-block;background:#FFFFFF;color:#0B2A3F;border:1.5px solid #0072B2;border-radius:999px;padding:2px 12px;font-size:11.5px;font-weight:700;letter-spacing:.09em;text-transform:uppercase}
+    .flowchart-link{stroke-width:1.75px}
+    .labelBkg{background:transparent!important}
+    span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
+    span.edgeLabel p{background:transparent!important}
+    .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
+    .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
+    .icon-shape p{background:transparent!important;color:#0F172A}
+    .ingest .label-icon{color:#0E8A7D}
+    .xform .label-icon{color:#7B4FB0}
+    .load .label-icon{color:#0072B2}
+    .bus .label-icon{color:#A8517F}
+    .store .label-icon{color:#00785A}
+    .ui .label-icon{color:#D9480F}
+    .ext .label-icon{color:#64748B}
+---
+flowchart TB
+    accTitle: L4 Detail -- Two listeners on port 6000
+    accDescr: An external Vector client can push to dfe-receiver's Vector protocol listener on port 6000 once it is enabled. dfe-receiver pushes to dfe-loader's internal Push listener, also on port 6000, over the compose network.
+    client("<b>Vector client</b>")
+    subgraph net["Compose network"]
+        direction LR
+        receiver("<b>dfe-receiver</b>")
+        loader("<b>dfe-loader</b>")
+        receiver -->|Push :6000| loader
+    end
+    client -.->|Vector :6000, to dfe-receiver| net
+    class client ext
+    class receiver ingest
+    class loader load
+  classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
+  classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
+  classDef xform fill:#FFFFFF,stroke:#7B4FB0,stroke-width:3px,color:#0F172A
+  classDef load fill:#FFFFFF,stroke:#0072B2,stroke-width:3px,color:#0F172A
+  classDef bus fill:#FFFFFF,stroke:#A8517F,stroke-width:3px,color:#0F172A
+  classDef store fill:#FFFFFF,stroke:#00785A,stroke-width:3px,color:#0F172A
+  classDef ui fill:#FFFFFF,stroke:#D9480F,stroke-width:3px,color:#0F172A
+  classDef decision fill:#FFFFFF,stroke:#9A6700,stroke-width:3px,color:#0F172A
+  classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
+  classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
+  classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
+  style net fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+```
+
+*Figure 3. L4 Detail -- Two listeners on port 6000. The arrow into the Compose network is off until `config.grpc.enabled` is set.* Up: [L2 Services -- DFE Compose stack](architecture.md).
+
+| Container port | Host port | Owner | Protocol | Audience | Binds |
+|---|---|---|---|---|---|
+| 6000 | none, until `DFE_RECEIVER_GRPC_PORT` is set | dfe-receiver | Vector protocol, an ingest source that listens only once `config.grpc.enabled` is set through the engine | external clients | `DFE_INGRESS_BIND_HOST` (`0.0.0.0`) |
+| 6000 | none | dfe-loader | `scalo.transport.v1.Transport/Push`, internal transport | dfe-receiver, on `slim` | the compose network |
+
+Every Push listener in the suite answers on 6000 and dfe-engine compiles each sender's endpoint against that port. The receiver's listener is meant to be reachable from outside the stack. The loader's is not, so it publishes no host port.
 
 ## Web UIs: one scope dial, one kill switch
 
@@ -159,339 +361,93 @@ Every web UI publishes by default. `DFE_BIND_SCOPE` says where:
 It moves the UI ports and nothing else. Ingest and the backing services keep the
 two surfaces above, so widening the UIs never opens ClickHouse.
 
-`all` also needs `DFE_EXTERNAL_ORIGIN` set to the address browsers use. The
-console embeds HyperDX behind a `frame-ancestors` policy built from that origin,
-and next-auth builds its redirects from it, so at the default both name the
-browser's own machine: the console loads with its observability views blocked and
-sends logins back to loopback. Nothing can infer the address, so `make dev`,
-`make ci`, `make up`, `make infra`, `make post`, `make test-source` and
-`make test-flows` stop and name the key instead of starting a console that is
-broken in that one place. The lifecycle and check goals are exempt -- `make down`
-has to work whatever the configuration says.
+`all` needs `DFE_EXTERNAL_ORIGIN` set to the address browsers use. The console embeds dfe-hyperdx behind a `frame-ancestors` policy built from that origin and next-auth builds its redirects from it, so at the default both name the browser's own machine: the console loads with its observability views blocked and sends logins back to loopback. Nothing can infer the address, so `make dev`, `make ci`, `make up`, `make apply`, `make infra`, `make post`, `make test-source` and `make test-flows` stop and name the key instead of starting a console that is broken in that one place. The lifecycle and check goals are exempt - `make down` has to work whatever the configuration says.
 
-The origin joins the ancestors list rather than replacing it: both loopback forms
-stay, so an operator on the box reads the same console the network does.
-
-Each UI carries a class, and the class decides what can take it dark:
+Each UI has a class and the class decides what can take it dark:
 
 | UI | Service | Class | Flag |
 |---|---|---|---|
 | DFE UI | dfe-proxy | product | `DFE_UI_EXTERNAL` |
 | Engine API | dfe-engine | product | `DFE_ENGINE_API_EXTERNAL` |
 | Kafbat | kafka-ui | infra | `DFE_KAFBAT_UI_EXTERNAL` |
-| HyperDX | dfe-hyperdx-proxy | infra | `DFE_HYPERDX_UI_EXTERNAL` |
+| dfe-hyperdx | dfe-hyperdx-proxy | infra | `DFE_HYPERDX_UI_EXTERNAL` |
 
 `DFE_INFRA_UIS_EXTERNAL=false` is the kill switch: it unpublishes every
 infra-class UI at once and beats their individual flags. The product UIs are
 exempt, so locking the ops surfaces down never takes the DFE UI with it.
 
-Both dials take effect through `make`, which resolves the scope into
-`DFE_UI_BIND_HOST` and chains a `docker-compose.unpublish-*.yml` fragment per
-opted-out UI. Compose merging can add a ports mapping but never remove one, so
-an opt-out has to arrive as a `!reset` fragment rather than an override. A raw
-`docker compose` outside `make` therefore publishes everything on loopback.
+The console frames dfe-hyperdx from dfe-proxy's `:8091`, so dfe-hyperdx's two flags unpublish that port and the console's own `:3000` stays. Switching dfe-hyperdx off this way takes the console's observability views dark.
 
-Unpublishing leaves the container running and reachable on the compose network.
-It reduces the accidental surface; it is not access control, and only the console
-and HyperDX ask for a login.
+Both dials take effect through `make`, which resolves the scope into `DFE_UI_BIND_HOST`, writes a `!reset` ports entry per opted-out UI into `.tmp/docker-compose.unpublish.yml` and chains it. Compose merging can add a ports mapping but never remove one, so an opt-out has to arrive as a `!reset` rather than an override. The embed alone drops through a `!override` that restates the console's line. A raw `docker compose` outside `make` therefore publishes everything on loopback.
 
-`make check-compose` asserts all of it: that every UI follows the scope on both
-addresses, that no ingest or backing-service port moves with it, and that each
-fragment drops only its own UI.
+Unpublishing leaves the container running and reachable on the compose network, so it is not access control.
 
-## Gating the infra UIs with OIDC
-
-`DFE_AUTH_ENABLED=true` arms the `auth` profile, which puts an oauth2-proxy in
-front of each infra UI. Reaching Kafbat or HyperDX then needs an OIDC sign-in
-**and** membership of one of `DFE_OIDC_ALLOWED_GROUPS` (`dfe-infra`,
-`dfe-admin` by default). The group check is the gate -- authentication alone is
-not, which is the same rule the Kubernetes tier applies at the Envoy edge.
-
-Three proxies, one per origin, because oauth2-proxy serves a single listener and
-HyperDX is one UI across two origins:
-
-| Host port | Proxy | Upstream |
-|---|---|---|
-| 8081 | oauth2-proxy-kafbat | kafka-ui |
-| 8090 | oauth2-proxy-hyperdx | HyperDX app |
-| 8000 | oauth2-proxy-hyperdx-api | HyperDX API, an operator surface |
-
-They take those ports over and the UIs stop publishing their own, so nothing
-moves for anyone using them. All three share one cookie secret, and cookies are
-not port-scoped, so a single sign-in covers the set. Register all three redirect
-URIs (`<origin>:<port>/oauth2/callback`) with the IdP, and make sure it emits a
-groups claim or every sign-in is refused.
-
-The infra kill switch still wins: `DFE_INFRA_UIS_EXTERNAL=false` unpublishes the
-proxies as well as the UIs. A gated door is still a door.
-
-Three limits, none of them cosmetic:
-
-- **It gates page access only.** Neither UI learns who signed in from the proxy: HyperDX identifies callers by the engine token. Neither gains roles or an audit trail from the proxy.
-- **An expired session on the API origin fails opaquely.** A cross-origin XHR
-  that gets a redirect to the IdP is blocked by the browser, so the app shows
-  failed requests rather than a login prompt. Reload the app page to sign back
-  in.
-- **Nothing else moves behind it.** Ingest, ClickHouse, Kafka, the metrics ports
-  and the product UIs are untouched.
-
-Off by default, and it must stay possible to run every other profile without an
-issuer. Arming it with a setting missing stops `make` and names the key rather
-than starting a proxy that redirects nowhere.
+`make check-compose` asserts all of it: that every UI follows the scope on both addresses, that no ingest or backing-service port moves with it, that each opt-out drops only its own UI and that the kill switch drops every infra UI.
 
 ## Resource limits: four tiers, ceilings not reservations
 
-Every service declares `deploy.resources.limits`, which `docker compose up`
-honours outside Swarm. An unlimited service on a single box is how one runaway
-container takes the host down.
+Every service extends a tier in `compose/limits.yml` for its `deploy.resources.limits`, which `docker compose up` honours outside Swarm. An unlimited service on a single box is how one runaway container takes the host down.
 
 | Tier | Applies to |
 |---|---|
 | `DFE_CLICKHOUSE_*` | clickhouse |
-| `DFE_BROKER_*` | kafka-redpanda, kafka-apache |
-| `DFE_SERVICE_*` | the DFE components, engine, UI, kafka-ui, HyperDX, its DocumentDB store. HyperDX's memory is `DFE_HYPERDX_MEMORY` |
-| `DFE_SIDECAR_*` | dlq-init, bearer-tokens-init, dfe-dashboards, hyperdx-documentdb-tls, dfe-proxy |
+| `DFE_BROKER_*` | kafka-apache, kafka-redpanda |
+| `DFE_SERVICE_*` | the DFE components, engine, UI, kafka-ui, dfe-hyperdx, its DocumentDB store. dfe-hyperdx's memory is `DFE_HYPERDX_MEMORY` |
+| `DFE_SIDECAR_*` | the init and contract one-shots, dfe-dashboards, hyperdx-documentdb-tls, both Envoy proxies, otel-collector and the oauth2-proxy gates |
 
-For the actual values and totals, ask the stack rather than this page:
+`make limits` prints the values and totals from the resolved config:
 
 ```bash
 make limits
 ```
 
-No numbers are written down here on purpose. They were, and they were wrong in
-three documents within a day of a service changing tier -- a stale number that
-people believe is worse than no number. `make limits` reads the resolved config,
-so it cannot drift.
+The sizing assumes a 16 GB box **that is running an operating system and whatever else that box does**: 16 GB of RAM is not 16 GB of headroom. A box with every profile enabled wants retuning, not these defaults.
 
-The sizing assumes a 16 GB box **that is also running an operating system and
-whatever else that box does**: 16 GB of RAM is not 16 GB of headroom. A box with
-every profile enabled wants retuning, not these defaults.
+Limits are ceilings, not reservations, so an idle service costs nothing. Docker permits an equal amount of **swap** alongside a memory limit, so a 3G limit can become 3G RAM plus 3G swap on a swap-enabled host. Set `memswap_limit` equal to the memory limit per service if you need a hard cap.
 
-Two properties worth internalising. Limits are ceilings, not reservations --
-nothing is pre-allocated, so an idle service costs nothing. And Docker permits an
-equal amount of **swap** alongside a memory limit, so a 3G limit can become 3G
-RAM plus 3G swap on a swap-enabled host. Set `memswap_limit` equal to the memory
-limit per service if you need a genuinely hard cap.
-
-Reservations are omitted deliberately: only memory maps outside Swarm, and a soft
-floor that half-applies reads as configuration doing more than it does. The
-sidecar tier is 512M rather than less because a sidecar's whole job is to exit
-cleanly, and a smaller cap risks an OOM kill on one.
+Reservations are omitted: outside Swarm only memory maps and a floor that half-applies reads as more than it does. The sidecar tier is 512M rather than less because a sidecar's whole job is to exit cleanly and a smaller cap risks an OOM kill on one.
 
 ### `DFE_SERVICE_CPUS` has a floor of 2.0, and it is not about speed
 
-Trimming this one to fit a smaller box does not make the DFE services slower --
-it makes their health endpoints stop answering while the pipeline carries on
-moving data.
+Below 2.0 a scalo service with its one worker thread held by its Kafka loop did not slow down. Its health endpoints stopped answering while the pipeline carried on moving data.
 
-Tokio sizes its worker pool from `available_parallelism()`, which reads the
-cgroup CPU quota and floors it. Any ceiling under 2.0 therefore leaves a scalo
-service with exactly **one** worker thread, and its Kafka poll loop is
-synchronous, so that loop owns the thread. The HTTP server carrying `/readyz`,
-`/livez` and `/metrics` never gets scheduled: it accepts your connection and
-then answers nothing at all.
+
+Tokio sizes its worker pool from `available_parallelism()`, which reads the cgroup CPU quota and floors it, so any ceiling under 2.0 leaves a scalo service with exactly **one** worker thread. A service with its Kafka loop on that thread never scheduled the HTTP server carrying `/readyz`, `/livez` and `/metrics`: it accepted the connection and then answered nothing at all.
 
 The symptom on dfe-archiver at a 1.5 ceiling is a healthcheck that times out
 forever while events archive normally. `TOKIO_WORKER_THREADS=4` at that same
 ceiling restores the endpoints, which is how you tell worker-thread starvation
 from a shortage of CPU.
 
-`make check-compose` refuses any value under 2.0 on a service that gates on
-`/readyz`, so you cannot ship this by accident. If you need the ceiling lower
-than the floor, the fix belongs upstream in scalo (its Kafka `recv` wants
-`spawn_blocking` or a `StreamConsumer`), not in your `.env`.
+`make check-compose` rejects any value under 2.0 on a service that gates on `/readyz`, so you cannot ship this by accident. scalo-rs polls Kafka on tokio's blocking pool (`src/transport/kafka/mod.rs` in scalo-rs) and nobody has tested whether an image built on it still needs the floor, so keep it.
 
-## Redpanda ships in developer mode
+### ClickHouse memory: merges leave room for inserts
 
-The default broker command is `--mode=dev-container --smp=1 --memory=1G`. That is
-Redpanda's own developer mode (relaxed fsync, single core, 1 GB), chosen so the
-stack fits a 4 GB CI runner. It is not a production configuration.
+ClickHouse refuses inserts and queries with code 241 (`MEMORY_LIMIT_EXCEEDED`) at its server limit. On the demo packs the cause was background merges of wide tables, which hold a write buffer per column. `config/clickhouse/merge-memory.xml` sets these:
 
-For a small-environment deploy, set `REDPANDA_MODE=production` with real
-`REDPANDA_SMP` and `REDPANDA_MEMORY` values -- and raise `DFE_BROKER_MEMORY`
-**above** `REDPANDA_MEMORY`. Seastar reserves its `--memory` up front, so a
-container limit that does not exceed it means the broker is OOM-killed rather
-than backpressured.
+- `max_server_memory_usage_to_ram_ratio` 0.75 sets the server limit. Memory ClickHouse does not track then stays inside the container, so a merge gets a 241 rather than the kernel's OOM kill and a restart loop.
+- `merges_mutations_memory_usage_soft_limit` caps the memory running merges may hold at 512 MiB. Past it no new merge starts. The ratio setting is gone, because the soft limit overrides it: with the ratio at 0.25 the server still logged 512 MiB, not 768 MiB.
+- `max_compress_block_size` is the write buffer per column. At 64 KiB every merge and insert of a wide table needs less memory.
 
-Redpanda subtracts the HOST's `vm.min_free_kbytes` from the container limit before it checks `--memory`, so the usable figure is lower than the limit you set, and it varies by host: a 92 GiB host reserving 1.84 GiB left the 2560M default 675M against a 1G request. `redpanda/start.sh` reads both at start and passes the smaller of `REDPANDA_MEMORY` and what the limit leaves, with a WARN naming the `DFE_BROKER_MEMORY` that restores the full amount. Under 512M it refuses to start and names the value that would fit. Check a host with `sysctl vm.min_free_kbytes`.
+`config/clickhouse/system-logs.xml` keeps `metric_log` and `asynchronous_metric_log` for one day, because the shipped dashboards read them. It removes four system logs nothing reads.
 
-## Kafka backend licensing is a human decision
+Changing a TTL renames the existing table to `<table>_0` and keeps its old TTL. A stack that already has a removed table keeps it on its volume. Once on such a stack, run `DROP TABLE` for `system.metric_log_0`, `system.asynchronous_metric_log_0`, `system.trace_log`, `system.query_metric_log`, `system.background_schedule_pool_log` and `system.aggregated_zookeeper_log`. Do not drop the live `metric_log` or `asynchronous_metric_log`.
 
-Redpanda's core is source-available under the BSL. It is not OSS. Local
-development and CI sit inside its Additional Use Grant. A partner or edge
-deployment is a per-deployment licence check, and that check is a question for a
-human, not an assumption.
+## Deploying, upgrading and the self test
 
-If it does not come back clean, `KAFKA_BACKEND=apache` selects Apache Kafka
-(Apache-2.0). The two backends are mutually exclusive, share the `kafka:9092`
-network alias and the same host ports, so nothing downstream changes -- configs
-address `kafka:9092` either way, and dfe-engine creates the bootstrap topic set
-over the Kafka protocol on both, so the Apache path pulls and runs no
-BSL-licensed artefact.
+A deploy turns one file - `deployment.yaml` - and pins one stack version. `make dial && make stack && make ci` is the whole loop. Tracking a channel instead of a pin and what an upgrade does to a running stack, are in [deploying.md](deploying.md).
 
-Be precise about what that buys. No Redpanda image is pulled or run, but
-`REDPANDA_VERSION` must still be **pinned** for the compose file to resolve,
-because Compose interpolates every service before profiles filter anything. A
-Redpanda pin in `.env` is not a Redpanda deployment -- but if your licence
-position requires zero reference to the artefact, that is the remaining edge.
-
-## Secrets: generated by make init
-
-`make init` mints a random value for every key in `GENERATED_SECRETS`
-(`scripts/init.py`), including topping up an existing `.env` that predates any
-of them. Compose carries a
-sentinel (or empty) default rather than a `${VAR:?}` hard-fail -- interpolation is
-not profile-gated, so a hard-fail would abort `make down` too, for a service the
-operator may not even run. The check lives in the power-on self test instead:
-`make post` exits non-zero while any is still at its default.
-
-Be aware of the gap that leaves. The self test auto-runs after `make dev` /
-`make ci` but is currently **non-fatal** there, so those commands still succeed
-with a default secret in place -- you get a loud message, not a failure. If you
-want it enforced, run `make post` as its own step and check the exit code.
-
-`CLICKHOUSE_PASSWORD` guards the ClickHouse default user, which runs with
-`CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1` -- full admin. It was blank. `make post`
-skips it when `CLICKHOUSE_HOST` points at an external instance, because then the
-credential is the operator's, not the stack's. See the upgrade note below -- a
-generated password against an existing warehouse volume is a breaking change.
-
-Only dfe-engine connects with it. Every other service connects as its own user,
-which the engine creates on a password `make init` mints, and the service connects
-with the same value:
-
-| `.env` key | User | Service | Reaches |
-|---|---|---|---|
-| `DFE_HUNT_RUNNER_CLICKHOUSE_PASSWORD` | `dfe_hunt_runner` | dfe-hunt-runner | `SELECT` and `INSERT` on the data database |
-| `DFE_LOADER_CLICKHOUSE_PASSWORD` | `dfe_loader` | dfe-loader | `INSERT` on the data database, and its schema |
-| `DFE_OTEL_WRITER_CLICKHOUSE_PASSWORD` | `dfe_otel_writer` | otel-collector | `INSERT` on the otel tables, and server health |
-| `DFE_QUERY_READER_CLICKHOUSE_PASSWORD` | `dfe_query_reader` | The platform connection dfe-engine hands HyperDX | `SELECT` on the data database |
-
-An existing `.env` takes the new keys on the next `make init`, and the engine
-creates each user on its next start.
-
-`CLICKHOUSE_KEEPER_PASSWORD` is the identity ClickHouse's embedded Keeper creates every znode under, so compose refuses to start without it and it is fixed for the life of `clickhouse-data`. Under any other value the server cannot read its own znodes and exits with code 231 at start. Putting the old value back in `.env` followed by `make ci` recovers it whole.
-
-If the old value is lost, stop ClickHouse, move `coordination/` in the volume aside (`docker compose run --rm --no-deps --entrypoint mv clickhouse /var/lib/clickhouse/coordination /var/lib/clickhouse/coordination.lost`) and start it under the new value. Then run `SYSTEM RESTORE DATABASE REPLICA <db>` for each Replicated database and `SYSTEM RESTORE REPLICA <db>.<table>` for each replicated table. The rows survive and the engine re-creates its SQL users and roles on its next start.
-
-Never commit `.env`.
-
-**File modes.** `.env` and the files in `env/` are created `0640`, or `0660` when the checkout root is setgid, which is how a checkout shared with the daemon user is marked. Others never get a bit. A rewrite keeps whatever group-write bit the file has and drops any bit for others. The setup is in [deploying.md](deploying.md#updating-a-daemon-vm-without-sudo).
-
-## Persistence: what survives, and what `make clean` destroys
-
-These named volumes hold all durable state:
-
-| Volume | Holds |
-|---|---|
-| `clickhouse-data` | The ClickHouse warehouse (`/var/lib/clickhouse`) |
-| `kafka-redpanda-data` / `kafka-apache-data` | Broker log and offsets, per backend |
-| `kafka-apache-secrets` / `kafka-apache-config` | Apache Kafka's TLS and property-file inputs, empty unless a deployment supplies them |
-| `archiver-data` | dfe-archiver output (`/var/data/archive`) |
-| `dlq-spool` | Shared dead-letter spool (`/var/spool/dfe`) |
-| `fetcher-cursors` | dfe-fetcher cursors (`/var/lib/dfe-fetcher`), one directory per fetcher service |
-| `dfe-engine-config` / `dfe-engine-schemas` | Engine config and schemas, seeded from the engine image on first run |
-| `hyperdx-documentdb-data` | HyperDX metadata store, DocumentDB's PostgreSQL cluster (`/data`) |
-| `hyperdx-documentdb-tls` | The CA and gateway certificate `hyperdx-documentdb-tls` mints, renewed when it nears expiry |
-
-`make down` stops containers and leaves every volume intact. `make clean` runs
-`docker compose --profile "*" down -v --remove-orphans` -- the `-v` deletes all
-of them, which now includes the warehouse. It always removed volumes; what changed
-is that ClickHouse data is in one.
-
-### Retention
-
-Every time-series table DFE deploys, the OTel tables included, keeps rows for
-`DFE_CLICKHOUSE_DEFAULT_TTL_DAYS` days -- 90 unless set, and 0 disables the
-default TTL. `make init` asks for it once, on a TTY, when it creates `.env` and
-writes the answer as a live line; a non-interactive run keeps the template's
-commented 90, and the key already set in the environment pre-answers it. The
-value reaches dfe-engine, whose startup apply reconciles existing tables, so
-changing it later is a `.env` edit and a `make ci`. A source, or a
-dfe-schemas definition, that declares its own TTL keeps it. The same knob is
-`retention.default_ttl_days` in `deployment.yaml`.
-
-### External data location
-
-ClickHouse and Kafka grow, and `/var/lib/docker` is rarely the disk sized for
-them. Set `DFE_DATA_ROOT` (in `.env` or the environment) and every volume above
-becomes a bind onto `${DFE_DATA_ROOT}/<name>` via `docker-compose.storage.yml`
--- the make targets create the directories and chain the overlay on every path,
-`make ci` included. The k8s charts parameterise the same choice through
-`storageClass` and size.
-
-Two consequences to know: switching an existing deployment does not migrate
-data between locations, and `make clean` removes the volume objects while the
-bind directories keep their contents -- reclaiming the space is an explicit
-delete of `${DFE_DATA_ROOT}`.
-
-## Deploying and upgrading
-
-A deploy turns one file -- `deployment.yaml` -- and pins one stack version.
-`make dial && make stack && make ci` is the whole loop. Tracking a channel
-instead of a pin, and what an upgrade does to a running stack, are in
-[deploying.md](deploying.md).
-
-## The power-on self test, and what a PASS proves
-
-`make dev` and `make ci` finish by running `scripts/post.py`. It injects three
-uniquely marked events at the ingest edge of the resolved profile and traces them
-into ClickHouse.
-
-```bash
-make post                        # run against an already-running stack
-DFE_POST_ENABLED=false make ci   # opt out
-```
-
-It is opt-**out**. A self test you have to remember to run is not a self test.
-Tunables: `DFE_POST_HOST` (default `localhost`), `DFE_POST_DATABASE` (`dfe`),
-`DFE_POST_TABLE` (`default`).
-
-A PASS proves exactly this: the ingest edge accepted three events, and within 60
-seconds at least three rows carrying that run's unique marker were readable in
-`dfe.main`. Not "containers started", not "ports answer" -- data moved from
-one end to the other. It is transport-agnostic by construction, so it means the
-same thing on the Kafka and gRPC profiles.
-
-On a profile that runs the collector it makes a **second** claim, and both must
-hold: that the stack's own telemetry is landing fresh in the `dfe.otel_*` tables.
-That is the pair the Kubernetes bootstrap smoke asserts as CORE 1 and CORE 2 --
-the two pipelines a complete deployment has to move.
-
-What it does not prove: anything about tables other than the target, about
-profiles you are not running, or about throughput. Three rows is deliberate -- a
-self test that writes thousands of rows into a landing table on every boot is one
-nobody leaves enabled.
-
-The other outcomes are as informative as the PASS:
-
-- **FAIL on weak secrets** -- `DFE_UI_NEXTAUTH_SECRET`, `HYPERDX_POSTGRES_PASSWORD`,
-  `HYPERDX_EXPRESS_SESSION_SECRET` or `HYPERDX_TOKEN_ENCRYPTION_KEY` is still the
-  committed default. Run `make init`.
-- **FAIL, schema not converged** -- dfe-engine did not report its `schema` readiness check true within 300 seconds. `GET /api/v1/system/schema` on the engine names the object that failed.
-- **SKIP, schema convergence not checked** -- the engine names no `schema` check on `/readyz` and answers 404 on `/api/v1/system/schema`, which is every engine before v1.21.0. The rest of the run still asserts the rows land.
-- **FAIL, not ready** -- the profile declares an ingest component that never
-  became ready within 90 seconds. Not the same as a skip, deliberately.
-- **FAIL, marker unreadable** -- rows arrived but the marker could not be read
-  back, so the schema may not carry `_tags`. It refuses to claim a verification
-  it did not make.
-- **SKIP** -- the active profile has no ingest component at all (loader-only).
-  There is nothing to prove end to end.
-- **FAIL, no otel schema** -- the collector is in the profile but never wrote its
-  tables. It cannot reach ClickHouse; read its logs.
-- **FAIL, no fresh rows** -- the tables exist and nothing recent is in them, so
-  the services are not exporting. See below.
-
-## Self-monitoring
-
-The stack's own telemetry goes out over OTLP to a collector, which writes the `dfe.otel_*` tables that HyperDX reads. Every profile declares `otel: true`. `DFE_OTEL_ENABLED=false` turns it off.
-
-Every DFE app the profile runs pushes metrics and traces over OTLP, dfe-ui aside. Two things are pulled instead: the collector scrapes its own metrics on 127.0.0.1:8888 and `sql_query` reads ClickHouse. Container stdout reaches `dfe.otel_logs` through Docker's fluentd log driver and the collector's `fluent_forward` receiver, unless `DFE_CONTAINER_LOGS_ENABLED=false`. See [observability.md](observability.md), which also has the dials, what each component does and why `/metrics` still exists.
+`make dev`, `make ci` and `make up` finish with the power-on self test and fail when it does. What it claims and what each outcome means are in [self-test.md](self-test.md).
 
 ## Related
 
+- [secrets-and-storage.md](secrets-and-storage.md) - secrets, volumes, retention, the data location
+- [auth-profile.md](auth-profile.md) - the opt-in OIDC gate in front of the infra UIs
+- [broker.md](broker.md) - the two Kafka backends, Redpanda's developer mode and its licence
 - [deploying.md](deploying.md) -- the dial, pinning, upgrading a running stack
 - [observability.md](observability.md) -- health surface, self-telemetry, the self test
 - [configuration.md](configuration.md) -- every variable, port and image
-- [troubleshooting.md](troubleshooting.md) -- reading stack state, known issues, common failures
+- [troubleshooting.md](troubleshooting.md) - reading stack state
+- [known-issues.md](known-issues.md) - open problems with misleading symptoms
+- [common-failures.md](common-failures.md) - the failures seen most often, by symptom
 - [architecture.md](architecture.md) -- components, transports, and how data moves

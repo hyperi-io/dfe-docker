@@ -6,16 +6,23 @@
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 
-"""The checks on the seed set that need no stack: its files, their references to each other and the seeder's reading of the engine's answers."""
+"""The checks on the seed set that need no stack: its files, their references to each other, the seeder's reading of the engine's answers and the passwords it records for the accounts it creates."""
 
 import json
 import re
+import stat
+import string
 from pathlib import Path
 from typing import TypedDict
 
 import pytest
 
+import _common
+import init
 import seed
+
+# The key `make accounts` records the `ops` seed account's password under
+_OPS_KEY = "DFE_SEED_ACCOUNT_OPS_PASSWORD"
 
 # The credential rule dfe-engine applies to a fetcher config (source/models.py), so a seed file it would refuse fails here first.
 _CREDENTIAL_FRAGMENTS = ("password", "secret", "token")
@@ -85,10 +92,8 @@ class SkipReasonCase(TypedDict):
     per_source_apps: list[str]
 
 
-_ADMIN_401 = "refused; DFE_AUTH_LOCAL_ADMIN_PASSWORD in .env is not the bootstrap admin's current password, so set it to that and run this again"
-_ADMIN_UNSET = (
-    "refused; set DFE_AUTH_LOCAL_ADMIN_PASSWORD in .env, which `make init` generates"
-)
+_ADMIN_401 = "refused; DFE_ENGINE_AUTH_LOCAL_ADMIN_PASSWORD in env/engine.env is not the bootstrap admin's current password, so set it to that and run this again"
+_ADMIN_UNSET = "refused; set DFE_ENGINE_AUTH_LOCAL_ADMIN_PASSWORD in env/engine.env, which `make init` generates"
 _FETCHER = "dfe-fetcher"
 _FETCHER_BODY = {"fetcher": {"source_type": "aws"}, "source": "aws-guardduty"}
 _FETCHER_VRL_BODY = {
@@ -106,7 +111,7 @@ _VRL_BODY = {
     "source": "filebeat",
     "transform": {"engine": "vrl"},
 }
-_PROMPTED_401 = "refused; log in as an account that can write sources, rules and hunts, with its current password"
+_PROMPTED_401 = "refused; log in as an account that can write what this target seeds, with its current password"
 _RECEIVER_BODY = {"match": {"field": "_source"}, "source": "syslog"}
 
 ACTION_CASES = [
@@ -249,6 +254,202 @@ def _write(*, directory: Path, name: str, text: str) -> None:
     (directory / name).write_text(data=text, encoding="utf-8")
 
 
+_SESSION = seed.Session(password="pw", token="token")
+
+
+class _AccountsEngine:
+    """The engine's account routes, holding no account and answering a create with `status`, echoing the request when it refuses."""
+
+    def __init__(self, *, status: int = 201) -> None:
+        self.created = []
+        self.headers = []
+        self.status = status
+
+    def get_json(
+        self, *, token: str, url: str, timeout: int = 30
+    ) -> tuple[int, object]:
+        """Answer every account read as missing."""
+        return 404, {"detail": {"code": "not_found"}}
+
+    def post_json(
+        self,
+        *,
+        headers: dict[str, str] | None = None,
+        payload: dict,
+        token: str,
+        url: str,
+        timeout: int = 30,
+    ) -> tuple[int, object]:
+        """Record the create and its headers, and answer it with `status`."""
+        self.created.append(payload)
+        self.headers.append(headers)
+        if self.status == 201:
+            return 201, {"username": payload["username"]}
+        return self.status, {"detail": [{"input": payload, "type": "value_error"}]}
+
+
+class _HomeEngine:
+    """The engine's your-organisation route, naming `held` (None for none) or answering every read with `read_status`, and every write with `write_status`."""
+
+    def __init__(
+        self,
+        *,
+        held: str | None = None,
+        read_status: int = 200,
+        write_status: int = 200,
+    ) -> None:
+        self.held = held
+        self.read_status = read_status
+        self.writes = []
+        self.write_status = write_status
+
+    def get_json(
+        self, *, token: str, url: str, timeout: int = 30
+    ) -> tuple[int, object]:
+        """Answer the read with the org held, or the configured status."""
+        if self.read_status != 200:
+            return self.read_status, {"detail": "unavailable"}
+        return 200, {"display_name": None, "name": self.held}
+
+    def put_json(
+        self,
+        *,
+        headers: dict[str, str] | None = None,
+        payload: dict,
+        timeout: int = 30,
+        token: str = "",
+        url: str,
+    ) -> tuple[int, object]:
+        """Record the write with its headers and answer it with `write_status`."""
+        self.writes.append((headers, payload))
+        if self.write_status == 200:
+            return 200, {"display_name": "Default", "name": payload["name"]}
+        return self.write_status, {"code": "unknown_org"}
+
+
+@pytest.fixture
+def accounts_engine(monkeypatch: pytest.MonkeyPatch) -> _AccountsEngine:
+    """Answer the seeder's engine calls from a stand-in that holds no account."""
+    engine = _AccountsEngine()
+    monkeypatch.setattr(seed, "_api_get_json", engine.get_json)
+    monkeypatch.setattr(seed, "_api_post_json", engine.post_json)
+    monkeypatch.setattr(
+        seed._reauth,
+        "account_grant",
+        lambda *, account, base, session: {
+            "X-DFE-Reauth": f"grant-for-{account}-{session.password}"
+        },
+    )
+    return engine
+
+
+@pytest.fixture
+def home_engine(monkeypatch: pytest.MonkeyPatch) -> _HomeEngine:
+    """Answer the seeder's your-organisation calls from a stand-in that names none."""
+    engine = _HomeEngine()
+    monkeypatch.setattr(seed, "_api_get_json", engine.get_json)
+    monkeypatch.setattr(seed, "api_put_json", engine.put_json)
+    return engine
+
+
+class _SharedFetcherEngine:
+    """The engine's source create, refusing it the way a full shared fetcher does."""
+
+    REFUSAL = (
+        "source 'aws-guardduty' cannot share the one dfe-fetcher this deployment runs: "
+        "its config.sources.aws.topic is already set by another source"
+    )
+
+    def __init__(self, *, detail: str) -> None:
+        self.detail = detail
+
+    def post_json(
+        self,
+        *,
+        headers: dict[str, str] | None = None,
+        payload: dict,
+        token: str,
+        url: str,
+        timeout: int = 30,
+    ) -> tuple[int, object]:
+        """Refuse every create with the detail given."""
+        return 422, {"detail": self.detail}
+
+
+class TestASourceTheSharedFetcherCannotTake:
+    def test_is_skipped_with_the_engine_s_reason(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        engine = _SharedFetcherEngine(detail=_SharedFetcherEngine.REFUSAL)
+        monkeypatch.setattr(seed, "_api_post_json", engine.post_json)
+
+        seed._create(
+            base="http://engine.invalid",
+            body={"source": "aws-guardduty"},
+            kind="sources",
+            name="aws-guardduty",
+            session=_SESSION,
+        )
+
+        err = capsys.readouterr().err
+        assert "WARNING source 'aws-guardduty' is skipped" in err
+        assert "already set by another source" in err
+
+    def test_any_other_refusal_still_stops_the_run(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        engine = _SharedFetcherEngine(detail="source 'x' asks for the bus transport")
+        monkeypatch.setattr(seed, "_api_post_json", engine.post_json)
+
+        with pytest.raises(seed.SeedError, match="HTTP 422"):
+            seed._create(
+                base="http://engine.invalid",
+                body={"source": "x"},
+                kind="sources",
+                name="x",
+                session=_SESSION,
+            )
+
+
+class TestAccountPassword:
+    def test_mints_and_records_a_password_the_engine_env_lacks(
+        self, engine_env: Path
+    ) -> None:
+        engine_env.write_text("DFE_ENGINE_API_JWT_SECRET=kept\n", encoding="utf-8")
+        engine_env.chmod(0o640)
+
+        password = seed._account_password(username="ops")
+
+        assert len(password) == init._LEN_CREDENTIAL
+        assert set(password) <= set(string.ascii_letters + string.digits)
+        values = _common._env_file_values(component=_common.ENGINE_COMPONENT)
+        assert values == {"DFE_ENGINE_API_JWT_SECRET": "kept", _OPS_KEY: password}
+        assert stat.S_IMODE(engine_env.stat().st_mode) == 0o640
+
+    def test_reuses_the_password_the_engine_env_records(self, engine_env: Path) -> None:
+        recorded = f"{_OPS_KEY}=RecordedBeforeAVolumeWipe1\n"
+        engine_env.write_text(recorded, encoding="utf-8")
+
+        assert seed._account_password(username="ops") == "RecordedBeforeAVolumeWipe1"
+        assert engine_env.read_text(encoding="utf-8") == recorded
+
+    def test_refuses_when_the_password_cannot_be_recorded(self, dotenv: Path) -> None:
+        with pytest.raises(
+            seed.SeedError, match="cannot be recorded in env/engine.env"
+        ):
+            seed._account_password(username="ops")
+
+    @pytest.mark.parametrize(
+        ("username", "expected"),
+        [
+            ("ops", "DFE_SEED_ACCOUNT_OPS_PASSWORD"),
+            ("ops-team.2", "DFE_SEED_ACCOUNT_OPS_TEAM_2_PASSWORD"),
+        ],
+    )
+    def test_names_the_key_for_the_username(self, username: str, expected: str) -> None:
+        assert seed.seed_password_key(username=username) == expected
+
+
 class TestAction:
     @pytest.mark.parametrize("case", ACTION_CASES)
     def test_matches_expected(self, case: ActionCase) -> None:
@@ -267,6 +468,69 @@ class TestDeployed:
     @pytest.mark.parametrize("case", DEPLOYED_CASES)
     def test_matches_expected(self, case: DeployedCase) -> None:
         assert seed._deployed(body=case["body"]) is case["expected"]
+
+
+class TestEnsure:
+    def test_creates_an_absent_account_on_the_password_it_recorded(
+        self,
+        accounts_engine: _AccountsEngine,
+        capsys: pytest.CaptureFixture[str],
+        engine_env: Path,
+    ) -> None:
+        engine_env.write_text("DFE_ENGINE_API_JWT_SECRET=kept\n", encoding="utf-8")
+
+        seed._ensure(
+            base="http://engine.invalid",
+            body={"groups": ["dfe-admins"], "username": "ops"},
+            kind="accounts",
+            name="ops",
+            session=_SESSION,
+        )
+
+        recorded = _common._env_file_values(component=_common.ENGINE_COMPONENT)
+        assert accounts_engine.headers == [{"X-DFE-Reauth": "grant-for-ops-pw"}]
+        assert accounts_engine.created == [
+            {
+                "groups": ["dfe-admins"],
+                "password": recorded[_OPS_KEY],
+                "username": "ops",
+            }
+        ]
+        err = capsys.readouterr().err
+        assert f"its password is {_OPS_KEY} in env/engine.env" in err
+        assert recorded[_OPS_KEY] not in err
+
+    def test_a_refused_create_does_not_echo_the_password(
+        self, accounts_engine: _AccountsEngine, engine_env: Path
+    ) -> None:
+        engine_env.write_text(
+            f"{_OPS_KEY}=RecordedBeforeAVolumeWipe1\n", encoding="utf-8"
+        )
+        accounts_engine.status = 422
+
+        with pytest.raises(seed.SeedError) as refused:
+            seed._ensure(
+                base="http://engine.invalid",
+                body={"username": "ops"},
+                kind="accounts",
+                name="ops",
+                session=_SESSION,
+            )
+        assert "HTTP 422" in str(refused.value)
+        assert "RecordedBeforeAVolumeWipe1" not in str(refused.value)
+
+    def test_refuses_an_account_file_that_carries_a_password(
+        self, accounts_engine: _AccountsEngine, engine_env: Path
+    ) -> None:
+        with pytest.raises(seed.SeedError, match="sets a password"):
+            seed._ensure(
+                base="http://engine.invalid",
+                body={"password": "committed", "username": "ops"},
+                kind="accounts",
+                name="ops",
+                session=_SESSION,
+            )
+        assert accounts_engine.created == []
 
 
 class TestEvents:
@@ -327,6 +591,59 @@ class TestHuntTable:
             seed._hunt_table(body={})
 
 
+class TestNameYourOrg:
+    def test_names_the_seed_org_when_none_is_named(
+        self, capsys: pytest.CaptureFixture[str], home_engine: _HomeEngine
+    ) -> None:
+        seed._name_your_org(base="http://engine.invalid", token="token")
+
+        assert home_engine.writes == [({"If-None-Match": "*"}, {"name": "acme"})]
+        assert "named org 'acme' as your organisation" in capsys.readouterr().err
+
+    def test_names_the_org_it_is_given(self, home_engine: _HomeEngine) -> None:
+        seed._name_your_org(base="http://engine.invalid", token="token", name="demo")
+
+        assert home_engine.writes == [({"If-None-Match": "*"}, {"name": "demo"})]
+
+    def test_leaves_an_org_already_named(self, home_engine: _HomeEngine) -> None:
+        home_engine.held = "acme"
+
+        seed._name_your_org(base="http://engine.invalid", token="token")
+
+        assert home_engine.writes == []
+
+    def test_an_engine_without_the_route_is_skipped(
+        self, capsys: pytest.CaptureFixture[str], home_engine: _HomeEngine
+    ) -> None:
+        home_engine.read_status = 404
+
+        seed._name_your_org(base="http://engine.invalid", token="token")
+
+        assert home_engine.writes == []
+        assert "SKIP your organisation" in capsys.readouterr().err
+
+    @pytest.mark.parametrize(
+        ("read_status", "write_status", "message"),
+        [
+            (503, 200, "GET '/system/organisation' returned HTTP 503"),
+            (200, 422, "PUT '/system/organisation' returned HTTP 422"),
+        ],
+        ids=["read", "write"],
+    )
+    def test_rejects(
+        self,
+        home_engine: _HomeEngine,
+        read_status: int,
+        write_status: int,
+        message: str,
+    ) -> None:
+        home_engine.read_status = read_status
+        home_engine.write_status = write_status
+
+        with pytest.raises(seed.SeedError, match=re.escape(message)):
+            seed._name_your_org(base="http://engine.invalid", token="token")
+
+
 class TestObjects:
     def test_ignores_files_that_are_not_yaml(self, tmp_path: Path) -> None:
         _write(directory=tmp_path, name="a.json", text='{"name": "a"}')
@@ -381,15 +698,15 @@ class TestObjects:
             seed._objects(directory=tmp_path, key="name")
 
 
-class TestPromptedToken:
+class TestPromptedSession:
     def test_refuses_without_a_terminal(self) -> None:
         with pytest.raises(seed.SeedError, match="no terminal"):
-            seed._prompted_token(base="http://engine.invalid", terminal=False)
+            seed._prompted_session(base="http://engine.invalid", terminal=False)
 
 
 class TestRefusal:
     @pytest.mark.parametrize("case", REFUSAL_CASES)
-    def test_matches_expected(self, case: RefusalCase) -> None:
+    def test_matches_expected(self, dotenv: Path, case: RefusalCase) -> None:
         refusal = seed._refusal(
             fault="refused", prompted=case["prompted"], status=case["status"]
         )
@@ -402,9 +719,11 @@ class TestSendEvents:
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
         failed = seed._send_events(
+            base="http://engine.invalid",
             events=[("aws-guardduty", [{"Id": "a"}])],
             per_source_apps=[],
             sources={"aws-guardduty": _FETCHER_BODY},
+            token="token",
         )
 
         assert failed == 0
@@ -441,6 +760,34 @@ class TestSeedSet:
     @pytest.mark.parametrize("kind", sorted(seed.KINDS))
     def test_every_kind_has_files(self, kind: str) -> None:
         assert _seeded(kind=kind)
+
+    def test_every_account_leaves_its_password_to_the_seeder(self) -> None:
+        for name, body in _seeded(kind="accounts"):
+            assert not (_plaintext_credentials(path=name, value=body)), name
+
+    def test_every_org_an_account_or_hunt_names_is_seeded(self) -> None:
+        orgs = {name for name, _ in _seeded(kind="orgs")}
+        for name, body in _seeded(kind="accounts"):
+            assert body.get("org", "") in orgs | {""}, name
+        for name, body in _seeded(kind="hunts"):
+            assert set(body["customers"]) <= orgs, name
+
+    def test_your_org_is_a_seeded_org(self) -> None:
+        orgs = {name for name, _ in _seeded(kind="orgs")}
+        assert seed._read(path=seed.YOUR_ORG_FILE) == {"name": "acme"}
+        assert "acme" in orgs
+
+    @pytest.mark.parametrize(
+        ("target", "expected"),
+        [
+            ("accounts", ("orgs", "accounts")),
+            ("hunts", ("orgs", "rules", "hunts")),
+        ],
+    )
+    def test_a_target_naming_orgs_creates_them_first(
+        self, target: str, expected: tuple[str, ...]
+    ) -> None:
+        assert seed.TARGETS[target] == expected
 
     def test_every_events_file_names_a_seeded_source(self) -> None:
         sources = {name for name, _ in _seeded(kind="sources")}
@@ -498,3 +845,32 @@ class TestSeedSet:
 
         assert any(severity >= floor for severity in severities)
         assert any(severity < floor for severity in severities)
+
+
+class TestSeedYourOrg:
+    def test_creates_the_seed_orgs_then_names_the_seed_s_own(
+        self, home_engine: _HomeEngine, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ensured = []
+
+        def ensure(
+            *, base: str, body: dict, kind: str, name: str, session: seed.Session
+        ) -> None:
+            ensured.append((kind, name))
+
+        monkeypatch.setattr(seed, "_ensure", ensure)
+
+        seed.seed_your_org(base="http://engine.invalid", session=_SESSION)
+
+        assert ensured == [("orgs", "acme")]
+        assert home_engine.writes == [({"If-None-Match": "*"}, {"name": "acme"})]
+
+    def test_leaves_an_org_the_engine_already_names(
+        self, home_engine: _HomeEngine, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        home_engine.held = "something-else"
+        monkeypatch.setattr(seed, "_ensure", lambda **_: None)
+
+        seed.seed_your_org(base="http://engine.invalid", session=_SESSION)
+
+        assert home_engine.writes == []

@@ -50,25 +50,30 @@ from pathlib import Path
 # Bytecode for the repo modules imported below goes to .tmp/pycache, as it does under make
 sys.pycache_prefix = str(Path(__file__).resolve().parent.parent / ".tmp" / "pycache")
 
-from _common import _load_dotenv, _print, _published_url  # noqa: E402
+from _common import (  # noqa: E402
+    ENGINE_COMPONENT,
+    _load_dotenv,
+    _load_env_file,
+    _print,
+    _published_url,
+)
+import post  # noqa: E402
 from _pipeline import env_or  # noqa: E402
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
+_ADMIN_NAME_KEY = "DFE_ENGINE_AUTH_LOCAL_ADMIN_NAME"
+_ADMIN_PASSWORD_KEY = "DFE_ENGINE_AUTH_LOCAL_ADMIN_PASSWORD"
 # Container names are daemon-wide and DFE_CONTAINER_PREFIX moves them, so the
 # archiver is reached through compose.
 ARCHIVER_SERVICE = "dfe-archiver"
 # The runner appends the hinted service as $1; $0 is the checkout make runs in.
 APPLY_SCRIPT = 'exec make -C "$0" --no-print-directory apply SERVICES="$1"'
 RUNNER_PATH = Path("scripts") / "acceptance" / "source" / "run.py"
-# The cases that push a corpus, and the checkout the runner reads it out of.
-# One repo for all three: they feed the same corpus and the elastic case takes
-# its cisco_ios module out of it. A case absent here passes no --transform-repo,
-# which is the fetched cloudwatch one.
-CORPUS_CASES = ("filebeat", "elastic", "vector")
-CORPUS_REPO_ENV_VAR = "DFE_TRANSFORM_VRL_REPO"
-CORPUS_MARKER = Path("pipelines") / "filebeat" / "filebeat.vrl"
-# The vector case uploads its own app's pipeline. Unnamed, the runner looks for
-# a dfe-transform-vector checkout beside the engine repo.
+# Only filebeat uploads a pipeline from dfe-transform-vrl
+VRL_CASES = ("filebeat",)
+VRL_REPO_ENV_VAR = "DFE_TRANSFORM_VRL_REPO"
+VRL_MARKER = Path("pipelines") / "filebeat" / "filebeat.vrl"
+# The checkout the vector case uploads its own app's pipeline from, else the runner looks beside the engine repo
 PROGRAM_CASES = ("vector",)
 PROGRAM_REPO_ENV_VAR = "DFE_TRANSFORM_VECTOR_REPO"
 PROGRAM_MARKER = Path("pipelines") / "filebeat" / "filebeat.yaml"
@@ -93,7 +98,7 @@ def _infra_repo(flag: str | None) -> Path:
 
 
 def _engine_repo(flag: str | None) -> Path:
-    """Where the corpus wrapper lives, without hardcoding one developer's tree."""
+    """Where the corpus and its reader live, without hardcoding one developer's tree."""
     candidate = flag or os.environ.get("DFE_ENGINE_REPO")
     if not candidate:
         sibling = PROJECT_DIR.parent / "dfe-engine"
@@ -109,33 +114,18 @@ def _engine_repo(flag: str | None) -> Path:
     return repo
 
 
-def _transform_repo(flag: str | None, case: str) -> Path | None:
-    """The checkout this case's corpus is read out of.
-
-    Optional: a fetched case reads none, and the runner falls back to the
-    checkout beside the engine repo when this is not passed.
-    """
-    if case not in CORPUS_CASES:
+def _case_repo(
+    *, case: str, cases: tuple[str, ...], env_var: str, flag: str | None, marker: Path
+) -> Path | None:
+    """The checkout ``flag`` or ``env_var`` names for a case in ``cases``, else None to let the runner find it."""
+    if case not in cases:
         return None
-    candidate = flag or os.environ.get(CORPUS_REPO_ENV_VAR)
-    if not candidate:
+    candidate = (flag) or (os.environ.get(env_var))
+    if not (candidate):
         return None
     repo = Path(candidate).expanduser().resolve()
-    if not ((repo / CORPUS_MARKER).is_file()):
-        sys.exit(f"test_source: {repo} carries no {CORPUS_MARKER}")
-    return repo
-
-
-def _program_repo(flag: str | None, case: str) -> Path | None:
-    """The checkout this case's program is uploaded from, or None to let the runner find it."""
-    if case not in PROGRAM_CASES:
-        return None
-    candidate = flag or os.environ.get(PROGRAM_REPO_ENV_VAR)
-    if not candidate:
-        return None
-    repo = Path(candidate).expanduser().resolve()
-    if not ((repo / PROGRAM_MARKER).is_file()):
-        sys.exit(f"test_source: {repo} carries no {PROGRAM_MARKER}")
+    if not ((repo / marker).is_file()):
+        sys.exit(f"test_source: {repo} carries no {marker}")
     return repo
 
 
@@ -183,8 +173,8 @@ def walk(
 ) -> int:
     """Run the source walk, then remove the containers of the sources it deleted.
 
-    A source the walk creates gets a container of its own, its transform or its
-    fetcher, which the engine stops declaring when the walk deletes the source.
+    A transformed source the walk creates gets a container of its own, which the
+    engine stops declaring when the walk deletes the source.
     A delete names no command, so that container keeps running until an apply
     removes it, and the next run that reads the stack finds it.
 
@@ -279,31 +269,38 @@ def _ui_urls(*, bound: str, host: str) -> tuple[str, str]:
 
 
 def _suite_env(
-    *, found: Mapping[str, str], host: str, engine_url: str
+    *,
+    engine_url: str,
+    found: Mapping[str, str],
+    host: str,
+    receiver_token: str = "",
 ) -> dict[str, str]:
     """The DFE_E2E_* block, the same one dfe-ops exports for the Kubernetes lanes.
 
-    There it comes from the cluster's secrets and port-forwards; here from .env
-    and the published ports, which is where a compose deployment keeps them.
+    There it comes from the cluster's secrets and port-forwards. Here it comes from
+    .env, env/engine.env and the published ports, where a compose deployment keeps
+    them.
 
     The block is laid over ``found``, the environment the script was started
     with, never over .env: make re-reads .env and exports a key it finds in the
-    environment with the spaces before that line's comment, which turns every
-    annotated image pin into a reference Docker refuses.
+    environment with the spaces before that line's comment, which turns any
+    value written with an inline comment into one Docker refuses.
+
+    ``receiver_token`` is the ingest credential's token, which the runner sends as
+    a bearer on every receiver post. The receiver's HTTP listener refuses a post
+    without one once that credential exists, and the runner sets no header when
+    DFE_E2E_RECEIVER_TOKEN is absent.
     """
-    password = os.environ.get("DFE_AUTH_LOCAL_ADMIN_PASSWORD", "")
+    password = os.environ.get(_ADMIN_PASSWORD_KEY, "")
     if not (password):
         sys.exit(
             "test_source: the runner signs in as this deployment's admin, so it "
-            "needs DFE_AUTH_LOCAL_ADMIN_PASSWORD from this stack's .env"
+            f"needs {_ADMIN_PASSWORD_KEY} from this stack's env/engine.env"
         )
     env = dict(found)
     env.update(
         {
-            "DFE_E2E_RECEIVER_URL": env_or(
-                "DFE_RECEIVER_INGEST_URL",
-                f"http://{host}:{env_or('DFE_RECEIVER_HTTP_PORT', '8080')}/ingest",
-            ),
+            "DFE_E2E_RECEIVER_URL": _receiver_url(host=host),
             "DFE_E2E_CH_HOST": host,
             "DFE_E2E_CH_PORT": env_or("CLICKHOUSE_HTTP_PORT", "8123"),
             "DFE_E2E_CH_USER": env_or("CLICKHOUSE_USERNAME", "default"),
@@ -312,12 +309,33 @@ def _suite_env(
             # all pin `database: dfe`), never DFE_OTEL_DATABASE's.
             "DFE_E2E_CH_DB": env_or("DFE_E2E_CH_DB", "dfe"),
             "DFE_E2E_ENGINE_URL": engine_url,
-            "DFE_E2E_ENGINE_USER": env_or("DFE_AUTH_LOCAL_ADMIN_NAME", "admin"),
+            "DFE_E2E_ENGINE_USER": env_or(_ADMIN_NAME_KEY, "admin"),
             "DFE_E2E_ENGINE_PASSWORD": password,
             "DFE_E2E_ADMIN_PASSWORD": password,
         }
     )
+    if receiver_token:
+        env["DFE_E2E_RECEIVER_TOKEN"] = receiver_token
     return env
+
+
+def _receiver_url(*, host: str) -> str:
+    """The receiver's ingest URL the runner posts to."""
+    return env_or(
+        "DFE_RECEIVER_INGEST_URL",
+        f"http://{host}:{env_or('DFE_RECEIVER_HTTP_PORT', '8080')}/ingest",
+    )
+
+
+def _receiver_token(*, host: str) -> str | None:
+    """The ingest token the runner sends receiver posts with, None after a FAIL line when it cannot be had."""
+    try:
+        return post._ingest_bearer(
+            base=post._engine_base(), ingest_url=_receiver_url(host=host)
+        )
+    except (post.ApiUnreachable, post.IngestCredentialError) as reason:
+        _print(msg=f"FAIL  {reason}")
+        return None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -332,12 +350,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--engine-repo",
         default=None,
-        help="dfe-engine checkout the corpus wrapper lives in",
+        help="dfe-engine checkout holding the synthetic corpus and its reader",
     )
     parser.add_argument(
         "--transform-repo",
         default=None,
-        help="dfe-transform-vrl checkout holding the corpus the pushed cases feed",
+        help="dfe-transform-vrl checkout whose pipeline the filebeat case uploads",
     )
     parser.add_argument(
         "--program-repo",
@@ -372,11 +390,26 @@ def main(argv: list[str] | None = None) -> int:
     # set it by hand, because a raw `docker compose` gets the loopback default).
     ui_bind = os.environ.get("DFE_UI_BIND_HOST", "").strip()
     found = dict(os.environ)
+    _load_env_file(
+        component=ENGINE_COMPONENT, keys=(_ADMIN_NAME_KEY, _ADMIN_PASSWORD_KEY)
+    )
     _load_dotenv()
     infra = _infra_repo(args.infra_repo)
     engine = _engine_repo(args.engine_repo)
-    transform = _transform_repo(args.transform_repo, args.case)
-    program = _program_repo(args.program_repo, args.case)
+    transform = _case_repo(
+        case=args.case,
+        cases=VRL_CASES,
+        env_var=VRL_REPO_ENV_VAR,
+        flag=args.transform_repo,
+        marker=VRL_MARKER,
+    )
+    program = _case_repo(
+        case=args.case,
+        cases=PROGRAM_CASES,
+        env_var=PROGRAM_REPO_ENV_VAR,
+        flag=args.program_repo,
+        marker=PROGRAM_MARKER,
+    )
     python = _runner_python(args.python)
 
     # The address the stack publishes on, which is `localhost` for one stack on a
@@ -422,7 +455,18 @@ def main(argv: list[str] | None = None) -> int:
     runner += [arg for arg in runner_args if arg != "--"]
 
     _print(msg=f"case {args.case}, console {ui_url}, runner from {infra}")
-    return walk(runner, _suite_env(found=found, host=host, engine_url=engine_url))
+    receiver_token = _receiver_token(host=host)
+    if receiver_token is None:
+        return 1
+    return walk(
+        runner,
+        _suite_env(
+            engine_url=engine_url,
+            found=found,
+            host=host,
+            receiver_token=receiver_token,
+        ),
+    )
 
 
 if __name__ == "__main__":

@@ -15,23 +15,21 @@ Three steps, in order:
    It brings up one stack per test, so the standing stack is gone afterwards.
 2. ``make ci`` -- the standing stack back up, and POST with it. Runs even when
    step 1 failed, so the host is never left without a stack.
-3. ``make test-source`` -- the console source walk against that stack, once per
+3. ``make test-source`` - the console source walk against that stack, once per
    case in ``SOURCE_CASES``, from fresh dfe-infra, dfe-engine and transform
    checkouts and a throwaway Playwright environment built from dfe-infra's
    ``scripts/acceptance/requirements.txt``. It needs a profile that runs
-   dfe-transform-vrl and dfe-transform-vector per source (single-*), and
+   dfe-transform-vrl and dfe-transform-vector per source (single) and
    fails at once on one that does not.
 
-Everything it creates lives in one temporary directory that is deleted at the
-end, pass or fail: the checkouts, the virtualenv and every screenshot. Nothing
-accumulates between runs, so a host can run this on a timer indefinitely.
+Everything it creates lives in one temporary directory that is deleted at the end: the checkouts, the virtualenv and, after a pass, every screenshot. A failed run first moves its screenshots to .tmp/proof-shots/<UTC time>/ in the checkout and names that path in the RESULT line. Only the newest SHOTS_KEEP_RUNS runs are kept. Nothing else accumulates between runs, so a host can run this on a timer indefinitely.
 
 Each stack version is proven once. A full pass writes the version .env pins
 (DFE_STACK_VERSION, what `make stack` last wrote) to .dfe-proof-passed, and a
 later run on the same version exits 0 without touching the stack, so a timer
 that fires with nothing new does not take the standing stack away. A failed
 version runs again on the next fire. A checkout with no pinned version always
-runs.
+runs. Under `latest` or `rc` the word names no fixed images, so a pass also records a digest of the pins and a new image set is proven again.
 
 One run at a time. The proof holds the checkout's stack lock (.dfe-stack.lock,
 shared with the daemon updater) for its whole run, so an update tick that fires
@@ -50,20 +48,20 @@ Environment:
     DFE_PROOF_INFRA_REF    branch or tag; default is the pinned
                            DFE_STACK_VERSION when that tag exists, else the
                            default branch
-    DFE_PROOF_ENGINE_REPO  dfe-engine clone URL (default: the public repo)
+    DFE_PROOF_ENGINE_REPO  dfe-engine clone URL (default: the public repo), whose
+                           tests/e2e/filebeat_cases.yaml the source walk feeds
     DFE_PROOF_ENGINE_REF   branch or tag; default is the tag in DFE_ENGINE_VERSION
                            (the environment, else .env) when that tag exists, else
                            the default branch
     DFE_PROOF_TRANSFORM_VRL_REPO  dfe-transform-vrl clone URL (default: the
-                           public repo); the source walk reads its pipeline and
-                           corpus
+                           public repo), whose pipeline the filebeat case uploads
     DFE_PROOF_TRANSFORM_VRL_REF   branch or tag; default is the tag in
                            DFE_TRANSFORM_VRL_VERSION, resolved as for dfe-engine
     DFE_PROOF_TRANSFORM_VECTOR_REPO  dfe-transform-vector clone URL (default:
                            the public repo), whose pipeline the vector case uploads
     DFE_PROOF_TRANSFORM_VECTOR_REF   branch or tag, by default the tag in
                            DFE_TRANSFORM_VECTOR_VERSION, resolved as for dfe-engine
-    DFE_PROOF_SKIP        comma-separated steps to skip: e2e, source (a
+    DFE_PROOF_SKIP         comma-separated steps to skip: e2e, source (a
                            partial run never marks a version proven)
     DFE_PROOF_FORCE        1 to run a version that is already proven
 
@@ -86,6 +84,7 @@ from pathlib import Path
 sys.pycache_prefix = str(Path(__file__).resolve().parent.parent / ".tmp" / "pycache")
 
 import _common  # noqa: E402
+import _registry  # noqa: E402
 import _stack_lock  # noqa: E402
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
@@ -96,17 +95,62 @@ DEFAULT_INFRA_REPO = "https://github.com/hyperi-io/dfe-infra.git"
 DEFAULT_ENGINE_REPO = "https://github.com/hyperi-io/dfe-engine.git"
 DEFAULT_TRANSFORM_VRL_REPO = "https://github.com/hyperi-io/dfe-transform-vrl.git"
 DEFAULT_TRANSFORM_VECTOR_REPO = "https://github.com/hyperi-io/dfe-transform-vector.git"
-# Each pushed case proves one transform's data path, so a pin of either app is
-# proven by the proof that runs on its stack version.
-SOURCE_CASES = ("filebeat", "vector")
-# The app each case routes its source through. A profile starts it per source only with its `*_enabled` key set, so on one that does not (slim-grpc) the engine's instance is never declared and nothing runs it.
+# The app each case routes its source through, run per source only on a profile that sets its `*_enabled` key (slim does not)
 SOURCE_CASE_APPS = {"filebeat": "dfe-transform-vrl", "vector": "dfe-transform-vector"}
+# Each pushed case proves one transform's data path, so a pin of either app is proven on its stack version
+SOURCE_CASES = tuple(SOURCE_CASE_APPS)
+# A failed run's screenshots, newest SHOTS_KEEP_RUNS runs kept
+SHOTS_KEEP_DIR = Path(".tmp") / "proof-shots"
+SHOTS_KEEP_RUNS = 3
+SHOT_DIRS = ("e2e-shots", "source-shots")
 ACCEPTANCE_REQUIREMENTS = Path("scripts") / "acceptance" / "requirements.txt"
 CHROME_NAMES = ("google-chrome", "google-chrome-stable", "chrome")
 
 
+def _proven_key(*, version: str) -> str:
+    """Return what a pass is recorded against: the version, plus the pins' digest under a discovery word."""
+    if (version not in _registry.DISCOVERY_WORDS) or not (ENV_FILE.is_file()):
+        return version
+    values = _common._parse_dotenv(
+        text=ENV_FILE.read_text(encoding="utf-8", errors="replace")
+    )
+    pins = [
+        f"{key}={value}" for key, value in values.items() if key.endswith("_VERSION")
+    ]
+    return _registry.images_version(pins=pins, version=version)
+
+
+def _source_args(*, case: str, work: Path) -> str:
+    """The test-source flags for one case, its screenshots kept apart from the others."""
+    return f"--case {case} --shots-dir {work / 'source-shots' / case}"
+
+
 def log(message: str) -> None:
     print(f"proof: {message}", flush=True)
+
+
+def _keep_shots(*, keep: int = SHOTS_KEEP_RUNS, work: Path) -> Path | None:
+    """Move the run's screenshots out of `work` into a dated directory and prune the older ones. Returns the directory, None when the run took no screenshot or they could not be moved."""
+    taken = [
+        work / name
+        for name in SHOT_DIRS
+        if any(path.is_file() for path in (work / name).rglob("*"))
+    ]
+    if not (taken):
+        return None
+    root = PROJECT_DIR / SHOTS_KEEP_DIR
+    kept = root / time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    try:
+        kept.mkdir(parents=True)
+        for shots in taken:
+            shutil.move(str(shots), str(kept / shots.name))
+        # The names are UTC times, so name order is age order
+        for old in sorted(path for path in root.iterdir() if path.is_dir())[:-keep]:
+            shutil.rmtree(old, ignore_errors=True)
+    except OSError as exc:
+        log(message=f"WARN could not keep the screenshots under {str(root)!r}: {exc}")
+        return None
+    return kept
 
 
 def run_step(name: str, argv: list[str], env: dict[str, str]) -> bool:
@@ -186,7 +230,7 @@ def engine_ref(repo: str) -> str:
 
 
 def transform_vrl_ref(repo: str) -> str:
-    """The dfe-transform-vrl ref matching the running stack: the source walk reads its pipeline and corpus."""
+    """The dfe-transform-vrl ref matching the running stack: the filebeat case uploads its pipeline."""
     return pinned_ref(
         repo,
         name="dfe-transform-vrl",
@@ -195,13 +239,13 @@ def transform_vrl_ref(repo: str) -> str:
     )
 
 
-def transform_vector_ref(repo: str) -> str:
+def transform_vector_ref(*, repo: str) -> str:
     """The dfe-transform-vector ref matching the running stack: the vector case uploads its pipeline."""
     return pinned_ref(
-        repo,
         name="dfe-transform-vector",
-        version_var="DFE_TRANSFORM_VECTOR_VERSION",
         override_var="DFE_PROOF_TRANSFORM_VECTOR_REF",
+        repo=repo,
+        version_var="DFE_TRANSFORM_VECTOR_VERSION",
     )
 
 
@@ -254,25 +298,25 @@ def acceptance_python(infra: Path, venv: Path) -> str:
     return str(python)
 
 
-def source_profile_problem(env: dict[str, str]) -> str | None:
+def source_profile_problem(*, env: dict[str, str]) -> str | None:
     """Why the resolved profile cannot run the source cases, or None when it can."""
     resolved = subprocess.run(
         ["make", "--no-print-directory", "-s", ".tmp/profile.mk"],
+        check=False,
         cwd=PROJECT_DIR,
         env=env,
-        check=False,
     )
     if resolved.returncode != 0:
         return "the profile did not resolve"
     running = _common._profile_mk_value(key=_common.PER_SOURCE_APPS_VAR)
     missing = [app for app in SOURCE_CASE_APPS.values() if app not in running]
-    if not missing:
+    if not (missing):
         return None
     keys = ", ".join(_common.PER_SOURCE_APP_KEYS[app] for app in missing)
     return (
         f"the profile runs no per-source {', '.join(missing)}, so the engine's "
         f"instance of it is never declared and the cases would wait out their reporting timeouts. "
-        f"Run a profile that sets {keys}, such as DFE_PROFILE=single-grpc in .env"
+        f"Run a profile that sets {keys}, such as DFE_PROFILE=single in .env"
     )
 
 
@@ -280,7 +324,7 @@ def source_step(work: Path, env: dict[str, str]) -> bool:
     if not any(shutil.which(name) for name in CHROME_NAMES):
         log("FAIL source: no Chrome on PATH; the runner drives the installed browser")
         return False
-    problem = source_profile_problem(env)
+    problem = source_profile_problem(env=env)
     if problem is not None:
         log(f"FAIL source: {problem}")
         return False
@@ -297,9 +341,9 @@ def source_step(work: Path, env: dict[str, str]) -> bool:
         clone(engine_repo, engine_ref(engine_repo), work / "dfe-engine")
         clone(vrl_repo, transform_vrl_ref(vrl_repo), work / "dfe-transform-vrl")
         clone(
-            vector_repo,
-            transform_vector_ref(vector_repo),
-            work / "dfe-transform-vector",
+            dest=work / "dfe-transform-vector",
+            ref=transform_vector_ref(repo=vector_repo),
+            repo=vector_repo,
         )
         python = acceptance_python(work / "dfe-infra", work / "venv")
     except (subprocess.CalledProcessError, RuntimeError) as exc:
@@ -313,22 +357,16 @@ def source_step(work: Path, env: dict[str, str]) -> bool:
         "DFE_TRANSFORM_VECTOR_REPO": str(work / "dfe-transform-vector"),
         "DFE_ACCEPTANCE_PYTHON": python,
     }
-    # Every case runs even after one fails, so one red run names every broken
-    # data path rather than the first.
+    # Every case runs even after one fails, so one red run names every broken data path rather than the first
     passed = [
         run_step(
-            f"source {case}",
-            ["make", "--no-print-directory", "test-source"],
-            {**base_env, "SOURCE_ARGS": source_args(case, work)},
+            argv=["make", "--no-print-directory", "test-source"],
+            env={**base_env, "SOURCE_ARGS": _source_args(case=case, work=work)},
+            name=f"source {case}",
         )
         for case in SOURCE_CASES
     ]
     return all(passed)
-
-
-def source_args(case: str, work: Path) -> str:
-    """The test-source flags for one case, its screenshots kept apart from the others."""
-    return f"--case {case} --shots-dir {work / 'source-shots' / case}"
 
 
 def read_marker(path: Path) -> str:
@@ -355,9 +393,10 @@ def run_proof() -> int:
         s.strip() for s in os.environ.get("DFE_PROOF_SKIP", "").split(",") if s.strip()
     }
     version = stack_version()
+    proven = _proven_key(version=version)
     force = os.environ.get("DFE_PROOF_FORCE", "").strip().lower() in TRUTHY
-    if version and not skip and not force and read_marker(PROVEN_MARKER) == version:
-        log(f"SKIP {version} is already proven; DFE_PROOF_FORCE=1 runs it again")
+    if version and not skip and not force and read_marker(PROVEN_MARKER) == proven:
+        log(f"SKIP {proven} is already proven, DFE_PROOF_FORCE=1 runs it again")
         return 0
     results: dict[str, bool] = {}
     work = Path(tempfile.mkdtemp(prefix="dfe-proof-"))
@@ -377,14 +416,16 @@ def run_proof() -> int:
                 log("SKIP source: the standing stack did not come back")
                 results["source"] = False
     finally:
+        passed = bool(results) and all(results.values())
+        kept = None if passed else _keep_shots(work=work)
         shutil.rmtree(work, ignore_errors=True)
     summary = " ".join(
         f"{name}={'pass' if ok else 'FAIL'}" for name, ok in results.items()
     )
-    log(f"RESULT {summary or 'nothing ran'}")
-    passed = bool(results) and all(results.values())
+    where = f", screenshots kept in {kept}" if kept else ""
+    log(message=f"RESULT {(summary) or ('nothing ran')}{where}")
     if passed and version and not skip:
-        PROVEN_MARKER.write_text(f"{version}\n", encoding="utf-8", newline="\n")
+        PROVEN_MARKER.write_text(f"{proven}\n", encoding="utf-8", newline="\n")
     return 0 if passed else 1
 
 

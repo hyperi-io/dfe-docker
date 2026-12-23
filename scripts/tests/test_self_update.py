@@ -1,229 +1,1532 @@
 #  Project:      dfe-docker
 #  File:         tests/test_self_update.py
-#  Purpose:      Assert the VM updater's version floor and update command order
+#  Purpose:      Assert the VM updater's update order, version floor, upgrade walk, checkout refresh and lock
 #  Language:     Python
 #
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 
-"""The floor under the daemon updater.
+"""The checks on the daemon updater that need no stack and no registry."""
 
-The newest PUBLISHED manifest is not always the newest version a VM runs: a box
-installed from a cut branch sits ahead of the registry, and without a floor the
-next timer tick would install the older manifest over it.
-"""
-
-from __future__ import annotations
-
+import json
 import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
+from typing import NotRequired, TypedDict
 
 import pytest
+
+import _stack_lock
+import proof
+import stack
+from _registry import RegistryError, images_version
 
 UPDATER_DIR = Path(__file__).resolve().parents[2] / "ops" / "daemon-update"
 if str(UPDATER_DIR) not in sys.path:
     sys.path.insert(0, str(UPDATER_DIR))
 
-import _stack_lock  # noqa: E402
 import self_update  # noqa: E402
 
+_IMAGE_PINS = {"DFE_ENGINE_VERSION": "DFE_ENGINE_VERSION=v2@sha256:b"}
+_IMAGE_TARGET = images_version(pins=_IMAGE_PINS.values(), version="2.2.1")
+_OLD_IMAGE_TARGET = "2.2.1+images.000000000000"
 
-@pytest.mark.parametrize(
-    ("applied", "target", "downgrade"),
-    [
-        ("2.2.0-rc.13", "2.2.0-rc.12", True),
-        ("2.2.0-rc.13", "2.2.0-rc.14", False),
-        ("2.2.0-rc.13", "2.2.0-rc.13", False),
-        ("2.2.0", "2.2.0-rc.14", True),
-        ("2.2.0-rc.14", "2.2.0", False),
-        ("2.3.0", "2.2.9", True),
-        # A hand-written state file cannot be ranked, so there is nothing to refuse.
-        ("hand-edited", "2.2.0-rc.12", False),
-        ("2.2.0-rc.13", "not-a-version", False),
-    ],
+
+def _graph(*edges: tuple[str, str, bool], withdrawn: Sequence[str] = ()) -> str:
+    """Return an upgrade graph member, each edge (from, to, tested), a tested edge naming run 7."""
+    nodes = sorted({name for edge in edges for name in edge[:2]} | set(withdrawn))
+    rows = [
+        {"from": source, "run": "7", "tested": True, "to": target}
+        if tested
+        else {"from": source, "to": target}
+        for source, target, tested in edges
+    ]
+    graph = {"edges": rows, "nodes": nodes}
+    if withdrawn:
+        graph["withdrawn"] = list(withdrawn)
+    return json.dumps(graph)
+
+
+# The step every older case takes, from a graph published before edges carried `tested`
+_RC_STEP = json.dumps(
+    {
+        "edges": [{"from": "2.2.0-rc.13", "to": "2.2.0-rc.14"}],
+        "nodes": ["2.2.0-rc.13", "2.2.0-rc.14"],
+    }
 )
-def test_the_floor_ranks_the_target_against_the_applied_version(
-    applied: str, target: str, downgrade: bool
-) -> None:
-    assert self_update._is_downgrade(applied=applied, target=target) is downgrade
+_TWO_HOPS = _graph(("2.2.3", "2.2.4", True), ("2.2.4", "2.2.5", False))
+_RC_DETOUR = _graph(("2.2.3", "2.2.4-rc.1", False), ("2.2.4-rc.1", "2.2.4", False))
+_RELEASE_DETOUR = _graph(
+    ("2.2.3", "2.2.4-rc.1", True),
+    ("2.2.4-rc.1", "2.2.5", True),
+    ("2.2.3", "2.2.4", False),
+    ("2.2.4", "2.2.4-fix.1", False),
+    ("2.2.4-fix.1", "2.2.5", False),
+)
+_THROUGH_WITHDRAWN = _graph(
+    ("2.2.3", "2.2.4", True), ("2.2.4", "2.2.5", True), withdrawn=["2.2.4"]
+)
+_WITHDRAWN_NEWEST = _graph(
+    ("2.2.3", "2.2.4", True), ("2.2.4", "2.2.5", True), withdrawn=["2.2.5"]
+)
 
 
-def _checkout(*, applied: str, tmp_path: Path) -> Path:
+class ApplyCase(TypedDict):
+    """The wipe flag and the steps an update runs, in order."""
+
+    expected: list[str]
+    wipe: str
+
+
+class ImageReleasesCase(TypedDict):
+    """A state file and flag, and what one tick following image releases does."""
+
+    allow_prerelease: str
+    applied: str
+    dry_run: bool
+    expected_applied: list[str]
+    expected_log: str
+    expected_prereleases: list[str]
+    expected_refreshed: bool
+    expected_state: str
+
+
+class IsDowngradeCase(TypedDict):
+    """An applied version, a target and whether moving to it is refused."""
+
+    applied: str
+    expected: bool
+    target: str
+
+
+class MainCase(TypedDict):
+    """A state file, the newest tag and what one tick does about them."""
+
+    applied: str
+    dry_run: bool
+    expected_applied: list[str]
+    expected_log: str
+    expected_refreshed: bool
+    expected_state: str
+    latest: str
+
+
+class ParseGraphCase(TypedDict):
+    """A graph member that is not the graph's shape and the words its refusal uses."""
+
+    expected: str
+    text: str
+
+
+class PruneCase(TypedDict):
+    """The previous and new stacks' images, the images containers use and what is removed."""
+
+    expected_log: str
+    expected_removed: list[str]
+    failing: set[str]
+    in_use: set[str]
+    new_stack: set[str]
+    previous: set[str]
+
+
+class RefreshPlanCase(TypedDict):
+    """A checkout's state and the words --dry-run uses for it."""
+
+    dirty: bool
+    expected: str
+
+
+class WalkCase(TypedDict):
+    """A published upgrade graph, the applied and newest stacks, and what one tick does about them.
+
+    `applied` is the state file and `pinned` the .env DFE_STACK_VERSION, each absent when empty.
+    """
+
+    allow_prerelease: str
+    applied: str
+    dry_run: bool
+    expected_applied: list[str]
+    expected_code: int
+    expected_graphs: list[str]
+    expected_log: list[str]
+    expected_posts: int
+    expected_state: str
+    graph: str
+    latest: str
+    pinned: NotRequired[str]
+    post_fails: bool
+    proven: str
+    require_proof: str
+
+
+APPLY_CASES = [
+    ApplyCase(
+        expected=["refresh", "init", "stack VERSION=2.2.0", "ci"],
+        wipe="",
+    ),
+    ApplyCase(
+        expected=["refresh", "init", "stack VERSION=2.2.0", "clean", "ci"],
+        wipe="1",
+    ),
+]
+IMAGE_RELEASES_CASES = [
+    ImageReleasesCase(
+        allow_prerelease="",
+        applied="",
+        dry_run=False,
+        expected_applied=["latest"],
+        expected_log=f"updated to {_IMAGE_TARGET!r}",
+        expected_prereleases=["fallback", "fallback", "include"],
+        expected_refreshed=False,
+        expected_state=_IMAGE_TARGET,
+    ),
+    ImageReleasesCase(
+        allow_prerelease="",
+        applied="2.2.1",
+        dry_run=False,
+        expected_applied=["latest"],
+        expected_log=f"updated to {_IMAGE_TARGET!r}",
+        expected_prereleases=["fallback", "fallback", "include"],
+        expected_refreshed=False,
+        expected_state=_IMAGE_TARGET,
+    ),
+    ImageReleasesCase(
+        allow_prerelease="",
+        applied=_OLD_IMAGE_TARGET,
+        dry_run=False,
+        expected_applied=["latest"],
+        expected_log=f"updated to {_IMAGE_TARGET!r}",
+        expected_prereleases=["fallback", "fallback", "include"],
+        expected_refreshed=False,
+        expected_state=_IMAGE_TARGET,
+    ),
+    ImageReleasesCase(
+        allow_prerelease="1",
+        applied=_OLD_IMAGE_TARGET,
+        dry_run=False,
+        expected_applied=["rc"],
+        expected_log=f"updated to {_IMAGE_TARGET!r}",
+        expected_prereleases=["include", "include", "include"],
+        expected_refreshed=False,
+        expected_state=_IMAGE_TARGET,
+    ),
+    ImageReleasesCase(
+        allow_prerelease="",
+        applied=_IMAGE_TARGET,
+        dry_run=False,
+        expected_applied=[],
+        expected_log="checkout refreshed",
+        expected_prereleases=["fallback", "fallback"],
+        expected_refreshed=True,
+        expected_state=_IMAGE_TARGET,
+    ),
+    ImageReleasesCase(
+        allow_prerelease="",
+        applied=_OLD_IMAGE_TARGET,
+        dry_run=True,
+        expected_applied=[],
+        expected_log="dry-run: would update",
+        expected_prereleases=["fallback", "fallback", "include"],
+        expected_refreshed=False,
+        expected_state=_OLD_IMAGE_TARGET,
+    ),
+]
+IS_DOWNGRADE_CASES = [
+    IsDowngradeCase(applied="2.2.1", expected=False, target=_IMAGE_TARGET),
+    IsDowngradeCase(applied=_IMAGE_TARGET, expected=False, target="2.2.1"),
+    IsDowngradeCase(applied="2.2.0-rc.13", expected=True, target="2.2.0-rc.12"),
+    IsDowngradeCase(applied="2.2.0-rc.13", expected=False, target="2.2.0-rc.14"),
+    IsDowngradeCase(applied="2.2.0-rc.13", expected=False, target="2.2.0-rc.13"),
+    IsDowngradeCase(applied="2.2.0", expected=True, target="2.2.0-rc.14"),
+    IsDowngradeCase(applied="2.2.0-rc.14", expected=False, target="2.2.0"),
+    IsDowngradeCase(applied="2.3.0", expected=True, target="2.2.9"),
+    IsDowngradeCase(applied="2.2.2", expected=False, target="2.2.2-fix.1"),
+    IsDowngradeCase(applied="2.2.2-fix.1", expected=True, target="2.2.2"),
+    IsDowngradeCase(applied="2.2.2-fix.2", expected=True, target="2.2.2-fix.1"),
+    IsDowngradeCase(applied="2.2.2-fix.1", expected=False, target="2.2.3-rc.1"),
+    IsDowngradeCase(applied="hand-edited", expected=False, target="2.2.0-rc.12"),
+    IsDowngradeCase(applied="2.2.0-rc.13", expected=False, target="not-a-version"),
+]
+MAIN_CASES = [
+    MainCase(
+        applied="",
+        dry_run=False,
+        expected_applied=["2.2.0-rc.14"],
+        expected_log="updated to '2.2.0-rc.14'",
+        expected_refreshed=False,
+        expected_state="2.2.0-rc.14",
+        latest="2.2.0-rc.14",
+    ),
+    MainCase(
+        applied="2.2.0-rc.13",
+        dry_run=False,
+        expected_applied=["2.2.0-rc.14"],
+        expected_log="updated to '2.2.0-rc.14'",
+        expected_refreshed=False,
+        expected_state="2.2.0-rc.14",
+        latest="2.2.0-rc.14",
+    ),
+    MainCase(
+        applied="2.2.0-rc.13",
+        dry_run=False,
+        expected_applied=[],
+        expected_log="refusing '2.2.0-rc.13' -> '2.2.0-rc.12'",
+        expected_refreshed=False,
+        expected_state="2.2.0-rc.13",
+        latest="2.2.0-rc.12",
+    ),
+    MainCase(
+        applied="2.2.1-rc.6",
+        dry_run=False,
+        expected_applied=[],
+        expected_log="checkout refreshed",
+        expected_refreshed=True,
+        expected_state="2.2.1-rc.6",
+        latest="2.2.1-rc.6",
+    ),
+    MainCase(
+        applied="2.2.1-rc.6",
+        dry_run=True,
+        expected_applied=[],
+        expected_log="dry-run: already current",
+        expected_refreshed=False,
+        expected_state="2.2.1-rc.6",
+        latest="2.2.1-rc.6",
+    ),
+    MainCase(
+        applied="2.2.0-rc.13",
+        dry_run=True,
+        expected_applied=[],
+        expected_log="dry-run: would update '2.2.0-rc.13' -> '2.2.0-rc.14'",
+        expected_refreshed=False,
+        expected_state="2.2.0-rc.13",
+        latest="2.2.0-rc.14",
+    ),
+]
+PARSE_GRAPH_CASES = [
+    ParseGraphCase(expected="unreadable", text="{"),
+    ParseGraphCase(expected="not an object", text="[]"),
+    ParseGraphCase(expected="no node or edge list", text='{"edges": []}'),
+    ParseGraphCase(
+        expected="no node or edge list",
+        text='{"edges": [], "nodes": ["2.2.3", 4]}',
+    ),
+    ParseGraphCase(
+        expected="no from or to",
+        text='{"edges": [{"from": "2.2.3"}], "nodes": ["2.2.3"]}',
+    ),
+]
+PRUNE_CASES = [
+    PruneCase(
+        expected_log="removed 2 image(s)",
+        expected_removed=["a:1@sha256:a", "b:1@sha256:b"],
+        failing=set(),
+        in_use=set(),
+        new_stack={"a:2@sha256:c"},
+        previous={"a:1@sha256:a", "b:1@sha256:b"},
+    ),
+    PruneCase(
+        expected_log="removed 1 image(s)",
+        expected_removed=["a:1@sha256:a"],
+        failing=set(),
+        in_use=set(),
+        new_stack={"b:1@sha256:b"},
+        previous={"a:1@sha256:a", "b:1@sha256:b"},
+    ),
+    PruneCase(
+        expected_log="removed 1 image(s)",
+        expected_removed=["b:1@sha256:b"],
+        failing=set(),
+        in_use={"a:1@sha256:a"},
+        new_stack=set(),
+        previous={"a:1@sha256:a", "b:1@sha256:b"},
+    ),
+    PruneCase(
+        expected_log="warning: could not remove 'a:1@sha256:a': 'boom'",
+        expected_removed=["a:1@sha256:a", "b:1@sha256:b"],
+        failing={"a:1@sha256:a"},
+        in_use=set(),
+        new_stack=set(),
+        previous={"a:1@sha256:a", "b:1@sha256:b"},
+    ),
+    PruneCase(
+        expected_log="removed 0 image(s)",
+        expected_removed=[],
+        failing=set(),
+        in_use=set(),
+        new_stack={"x:1@sha256:abc"},
+        previous={"x:1"},
+    ),
+    PruneCase(
+        expected_log="removed 0 image(s)",
+        expected_removed=[],
+        failing=set(),
+        in_use=set(),
+        new_stack={"x:2@sha256:abc"},
+        previous={"x:1@sha256:abc"},
+    ),
+    PruneCase(
+        expected_log="removed 0 image(s)",
+        expected_removed=[],
+        failing=set(),
+        in_use=set(),
+        new_stack=set(),
+        previous=set(),
+    ),
+]
+REFRESH_PLAN_CASES = [
+    RefreshPlanCase(dirty=False, expected="run git pull --ff-only"),
+    RefreshPlanCase(dirty=True, expected="refuse"),
+]
+WALK_CASES = [
+    WalkCase(
+        allow_prerelease="",
+        applied="2.1.9",
+        dry_run=False,
+        expected_applied=[],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "refusing '2.1.9' -> '2.2.5': '2.1.9' is not a stack in the upgrade graph '2.2.5' publishes"
+        ],
+        expected_posts=0,
+        expected_state="2.1.9",
+        graph=_TWO_HOPS,
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.3",
+        dry_run=False,
+        expected_applied=["2.2.4"],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "route '2.2.3' -> '2.2.5': 2 edge(s), 1 untested, this run takes '2.2.3' -> '2.2.4'",
+            "  2.2.3 -> 2.2.4: TESTED (run 7)",
+            "  2.2.4 -> 2.2.5: DECLARED",
+            "updated to '2.2.4'",
+        ],
+        expected_posts=1,
+        expected_state="2.2.4",
+        graph=_TWO_HOPS,
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.4",
+        dry_run=False,
+        expected_applied=["2.2.5"],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "route '2.2.4' -> '2.2.5': 1 edge(s), 1 untested, this run takes '2.2.4' -> '2.2.5'",
+            "warning: '2.2.4' -> '2.2.5' is DECLARED, no upgrade gate has run it",
+            "updated to '2.2.5'",
+        ],
+        expected_posts=1,
+        expected_state="2.2.5",
+        graph=_TWO_HOPS,
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.3",
+        dry_run=True,
+        expected_applied=[],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "route '2.2.3' -> '2.2.5': 2 edge(s), 1 untested, this run takes '2.2.3' -> '2.2.4'",
+            "dry-run: would run make post on '2.2.3' before leaving it",
+            "dry-run: would update '2.2.3' -> '2.2.4'",
+        ],
+        expected_posts=0,
+        expected_state="2.2.3",
+        graph=_TWO_HOPS,
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="",
+        dry_run=False,
+        expected_applied=["2.2.5"],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=["updated to '2.2.5'"],
+        expected_posts=0,
+        expected_state="2.2.5",
+        graph=_TWO_HOPS,
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.3",
+        dry_run=False,
+        expected_applied=[],
+        expected_code=0,
+        expected_graphs=["2.2.4"],
+        expected_log=[
+            "refusing '2.2.3' -> '2.2.4': every route stops at a pre-release stack, the fewest being 2.2.3 -> 2.2.4-rc.1 -> 2.2.4, and this box takes release stacks only (DFE_UPDATE_ALLOW_PRERELEASE is off)"
+        ],
+        expected_posts=0,
+        expected_state="2.2.3",
+        graph=_RC_DETOUR,
+        latest="2.2.4",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="1",
+        applied="2.2.3",
+        dry_run=False,
+        expected_applied=["2.2.4-rc.1"],
+        expected_code=0,
+        expected_graphs=["2.2.4"],
+        expected_log=[
+            "route '2.2.3' -> '2.2.4': 2 edge(s), 2 untested, this run takes '2.2.3' -> '2.2.4-rc.1'"
+        ],
+        expected_posts=1,
+        expected_state="2.2.4-rc.1",
+        graph=_RC_DETOUR,
+        latest="2.2.4",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="1",
+        applied="2.2.3",
+        dry_run=False,
+        expected_applied=["2.2.4"],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "route '2.2.3' -> '2.2.5': 3 edge(s), 3 untested, this run takes '2.2.3' -> '2.2.4'"
+        ],
+        expected_posts=1,
+        expected_state="2.2.4",
+        graph=_RELEASE_DETOUR,
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.4",
+        dry_run=False,
+        expected_applied=["2.2.4-fix.1"],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "route '2.2.4' -> '2.2.5': 2 edge(s), 2 untested, this run takes '2.2.4' -> '2.2.4-fix.1'"
+        ],
+        expected_posts=1,
+        expected_state="2.2.4-fix.1",
+        graph=_RELEASE_DETOUR,
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.3",
+        dry_run=False,
+        expected_applied=["2.2.4"],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "route '2.2.3' -> '2.2.5': 3 edge(s), 3 untested, this run takes '2.2.3' -> '2.2.4'",
+            "  2.2.4 -> 2.2.4-fix.1: DECLARED",
+        ],
+        expected_posts=1,
+        expected_state="2.2.4",
+        graph=_RELEASE_DETOUR,
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.2",
+        dry_run=False,
+        expected_applied=["2.2.2-fix.1"],
+        expected_code=0,
+        expected_graphs=["2.2.2-fix.1"],
+        expected_log=[
+            "route '2.2.2' -> '2.2.2-fix.1': 1 edge(s), 0 untested, this run takes '2.2.2' -> '2.2.2-fix.1'",
+            "updated to '2.2.2-fix.1'",
+        ],
+        expected_posts=1,
+        expected_state="2.2.2-fix.1",
+        graph=_graph(("2.2.2", "2.2.2-fix.1", True)),
+        latest="2.2.2-fix.1",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.3",
+        dry_run=False,
+        expected_applied=[],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "refusing '2.2.3' -> '2.2.5': no chain of declared upgrade edges joins them"
+        ],
+        expected_posts=0,
+        expected_state="2.2.3",
+        graph=_THROUGH_WITHDRAWN,
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.4",
+        dry_run=False,
+        expected_applied=["2.2.5"],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "route '2.2.4' -> '2.2.5': 1 edge(s), 0 untested, this run takes '2.2.4' -> '2.2.5'",
+            "  2.2.4 -> 2.2.5: TESTED (run 7)",
+        ],
+        expected_posts=1,
+        expected_state="2.2.5",
+        graph=_THROUGH_WITHDRAWN,
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.4",
+        dry_run=False,
+        expected_applied=[],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "'2.2.5' is withdrawn, so the target is '2.2.4', the newest stack that is not",
+            "already current, checkout refreshed",
+        ],
+        expected_posts=0,
+        expected_state="2.2.4",
+        graph=_graph(("2.2.4", "2.2.5", True), withdrawn=["2.2.5"]),
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.3",
+        dry_run=False,
+        expected_applied=[],
+        expected_code=1,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "error: holding '2.2.3': its self test failed, so '2.2.3' -> '2.2.4' waits: 'make post' failed (exit 1)"
+        ],
+        expected_posts=1,
+        expected_state="2.2.3",
+        graph=_TWO_HOPS,
+        latest="2.2.5",
+        post_fails=True,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.4",
+        dry_run=False,
+        expected_applied=[],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "holding '2.2.4': .dfe-proof-passed names '2.2.3', so '2.2.4' -> '2.2.5' waits for the proof to pass on '2.2.4', the next tick retries"
+        ],
+        expected_posts=0,
+        expected_state="2.2.4",
+        graph=_TWO_HOPS,
+        latest="2.2.5",
+        post_fails=False,
+        proven="2.2.3",
+        require_proof="1",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.4",
+        dry_run=False,
+        expected_applied=[],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "holding '2.2.4': there is no .dfe-proof-passed, so '2.2.4' -> '2.2.5' waits for the proof to pass on '2.2.4', the next tick retries"
+        ],
+        expected_posts=0,
+        expected_state="2.2.4",
+        graph=_TWO_HOPS,
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="1",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.4",
+        dry_run=False,
+        expected_applied=["2.2.5"],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=["updated to '2.2.5'"],
+        expected_posts=1,
+        expected_state="2.2.5",
+        graph=_TWO_HOPS,
+        latest="2.2.5",
+        post_fails=False,
+        proven="2.2.4",
+        require_proof="1",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.4+images.1a2b3c4d5e6f",
+        dry_run=False,
+        expected_applied=["2.2.5"],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "route '2.2.4' -> '2.2.5': 1 edge(s), 1 untested, this run takes '2.2.4' -> '2.2.5'"
+        ],
+        expected_posts=1,
+        expected_state="2.2.5",
+        graph=_TWO_HOPS,
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.5+images.1a2b3c4d5e6f",
+        dry_run=False,
+        expected_applied=["2.2.5"],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "'2.2.5+images.1a2b3c4d5e6f' is an image mix over '2.2.5', so this run pins '2.2.5' itself"
+        ],
+        expected_posts=1,
+        expected_state="2.2.5",
+        graph=_TWO_HOPS,
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.3",
+        dry_run=False,
+        expected_applied=[],
+        expected_code=1,
+        expected_graphs=["2.2.5"],
+        expected_log=["error: 2.2.5 carries an unreadable dfe-upgrade-graph.json"],
+        expected_posts=0,
+        expected_state="2.2.3",
+        graph="{",
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="",
+        dry_run=False,
+        expected_applied=["2.2.4"],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "latest='2.2.5' applied='2.2.3'",
+            "route '2.2.3' -> '2.2.5': 2 edge(s), 1 untested, this run takes '2.2.3' -> '2.2.4'",
+        ],
+        expected_posts=1,
+        expected_state="2.2.4",
+        graph=_TWO_HOPS,
+        latest="2.2.5",
+        pinned="2.2.3",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="",
+        dry_run=False,
+        expected_applied=["2.2.5"],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=["updated to '2.2.5'"],
+        expected_posts=1,
+        expected_state="2.2.5",
+        graph=_TWO_HOPS,
+        latest="2.2.5",
+        pinned="2.2.4",
+        post_fails=False,
+        proven="2.2.4",
+        require_proof="1",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.3",
+        dry_run=False,
+        expected_applied=["2.2.5"],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "route '2.2.4' -> '2.2.5': 1 edge(s), 1 untested, this run takes '2.2.4' -> '2.2.5'"
+        ],
+        expected_posts=1,
+        expected_state="2.2.5",
+        graph=_TWO_HOPS,
+        latest="2.2.5",
+        pinned="2.2.4",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.3",
+        dry_run=False,
+        expected_applied=["2.2.4"],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "route '2.2.3' -> '2.2.5': 2 edge(s), 1 untested, this run takes '2.2.3' -> '2.2.4'"
+        ],
+        expected_posts=1,
+        expected_state="2.2.4",
+        graph=_TWO_HOPS,
+        latest="2.2.5",
+        pinned="latest",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="",
+        dry_run=False,
+        expected_applied=["2.2.4"],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "'2.2.5' is withdrawn, so the target is '2.2.4', the newest stack that is not",
+            "updated to '2.2.4'",
+        ],
+        expected_posts=0,
+        expected_state="2.2.4",
+        graph=_WITHDRAWN_NEWEST,
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="",
+        dry_run=False,
+        expected_applied=[],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "refusing '2.2.5': it is withdrawn, and so is every other stack this box may take"
+        ],
+        expected_posts=0,
+        expected_state="",
+        graph=_graph(("2.2.4", "2.2.5", True), withdrawn=["2.2.4", "2.2.5"]),
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.5+images.1a2b3c4d5e6f",
+        dry_run=False,
+        expected_applied=[],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "'2.2.5' is withdrawn, so the target is '2.2.4', the newest stack that is not",
+            "refusing '2.2.5+images.1a2b3c4d5e6f' -> '2.2.4': the newest stack this VM may take is older than the one it runs",
+        ],
+        expected_posts=0,
+        expected_state="2.2.5+images.1a2b3c4d5e6f",
+        graph=_WITHDRAWN_NEWEST,
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.4",
+        dry_run=False,
+        expected_applied=["2.2.5"],
+        expected_code=0,
+        expected_graphs=["2.2.5"],
+        expected_log=[
+            "route '2.2.4' -> '2.2.5': 1 edge(s), 0 untested, this run takes '2.2.4' -> '2.2.5'"
+        ],
+        expected_posts=1,
+        expected_state="2.2.5",
+        graph=_graph(("v2.2.4", "2.2.5", True), ("2.2.3", "2.2.4", True)),
+        latest="2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+    WalkCase(
+        allow_prerelease="",
+        applied="2.2.4",
+        dry_run=False,
+        expected_applied=["v2.2.5"],
+        expected_code=0,
+        expected_graphs=["v2.2.5"],
+        expected_log=["updated to 'v2.2.5'"],
+        expected_posts=1,
+        expected_state="v2.2.5",
+        graph=_graph(("2.2.4", "2.2.5", True)),
+        latest="v2.2.5",
+        post_fails=False,
+        proven="",
+        require_proof="",
+    ),
+]
+
+
+def _checkout(*, applied: str, pinned: str = "", tmp_path: Path) -> Path:
+    """Make a directory the updater accepts, with a state file when there is a version and an .env when there is a pin."""
     (tmp_path / "Makefile").write_text("", encoding="utf-8")
-    (tmp_path / self_update.STATE_FILENAME).write_text(applied + "\n", encoding="utf-8")
+    if applied:
+        state = tmp_path / self_update.STATE_FILENAME
+        state.write_text(f"{applied}\n", encoding="utf-8")
+    if pinned:
+        dotenv = tmp_path / ".env"
+        dotenv.write_text(f"{stack.STACK_VERSION_KEY}={pinned}\n", encoding="utf-8")
     return tmp_path
 
 
-def _discovery(*, monkeypatch: pytest.MonkeyPatch, latest: str) -> list[tuple]:
-    applied: list[tuple] = []
-    monkeypatch.setattr(self_update, "manifest_repo", lambda: "ghcr.io/test/manifest")
-    monkeypatch.setattr(self_update, "latest_tag", lambda **kwargs: latest)
-    monkeypatch.setattr(
-        self_update, "_apply", lambda *args: applied.append(args) or None
-    )
+def _discover(
+    *, graph: str = _RC_STEP, latest: str, monkeypatch: pytest.MonkeyPatch
+) -> list[str]:
+    """Stand in for the registry, the apply and the self test, returning the versions applied.
+
+    `graph` is the upgrade graph member the newest stack's manifest carries, and the registry publishes a tag for each stack it names.
+    """
+
+    def apply(*, repo_dir: Path, version: str) -> None:
+        applied.append(version)
+
+    def latest_tag(*, prereleases: str, repo: str) -> str:
+        return latest
+
+    def list_tags(*, repo: str) -> list[str]:
+        return json.loads(graph)["nodes"]
+
+    def manifest_repo() -> str:
+        return "ghcr.io/test/manifest"
+
+    def upgrade_graph(*, repo: str, version: str) -> self_update.Graph:
+        return self_update._parse_graph(text=graph, where=version)
+
+    applied = []
+    _fake_docker(monkeypatch=monkeypatch)
+    _fake_post(monkeypatch=monkeypatch)
+    monkeypatch.delenv(name=stack.REPIN_ENV, raising=False)
+    monkeypatch.delenv(name=self_update.REQUIRE_PROOF_ENV, raising=False)
+    # The older cases step between release candidates
+    monkeypatch.setenv(name="DFE_UPDATE_ALLOW_PRERELEASE", value="1")
+    monkeypatch.setattr(name="_apply", target=self_update, value=apply)
+    monkeypatch.setattr(name="_upgrade_graph", target=self_update, value=upgrade_graph)
+    monkeypatch.setattr(name="latest_tag", target=self_update, value=latest_tag)
+    monkeypatch.setattr(name="list_tags", target=self_update, value=list_tags)
+    monkeypatch.setattr(name="manifest_repo", target=self_update, value=manifest_repo)
     return applied
 
 
-def test_a_manifest_older_than_the_applied_version_is_refused(
-    capsys: pytest.CaptureFixture[str],
+def _fake_docker(
+    *,
+    configured: list[set[str]] | None = None,
+    failing: set[str] | None = None,
+    in_use: set[str] | None = None,
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    repo = _checkout(applied="2.2.0-rc.13", tmp_path=tmp_path)
-    applied = _discovery(monkeypatch=monkeypatch, latest="2.2.0-rc.12")
-    monkeypatch.setattr(sys, "argv", ["self_update.py", "--repo-dir", str(repo)])
+) -> list[str]:
+    """Stand in for the docker CLI, returning the images it was asked to remove.
 
-    assert self_update.main() == 0
-    assert applied == []
-    assert (repo / self_update.STATE_FILENAME).read_text().strip() == "2.2.0-rc.13"
-    assert "refusing 2.2.0-rc.13 -> 2.2.0-rc.12" in capsys.readouterr().out
+    `configured` is what `docker compose config --images` prints on each call, the last entry repeating. `failing` names the images whose removal exits non-zero.
+    """
 
+    def docker(*, args: Sequence[str], repo_dir: Path) -> subprocess.CompletedProcess:
+        code = 0
+        out = ""
+        if args[0] == "compose":
+            sets = (configured) or ([set()])
+            out = "\n".join(sorted(sets.pop(0) if len(sets) > 1 else sets[0]))
+        elif args[0] == "ps":
+            out = "\n".join(sorted((in_use) or (set())))
+        elif args[:2] == ("image", "rm"):
+            removed.append(args[2])
+            code = 1 if args[2] in ((failing) or (set())) else 0
+        return subprocess.CompletedProcess(
+            args=args, returncode=code, stderr="boom" if code else "", stdout=out
+        )
 
-def test_a_current_version_still_fast_forwards_the_checkout(
-    capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    repo = _checkout(applied="2.2.1-rc.6", tmp_path=tmp_path)
-    applied = _discovery(monkeypatch=monkeypatch, latest="2.2.1-rc.6")
-    refreshed: list[Path] = []
-    monkeypatch.setattr(self_update, "_refresh_checkout", refreshed.append)
-    monkeypatch.setattr(sys, "argv", ["self_update.py", "--repo-dir", str(repo)])
-
-    assert self_update.main() == 0
-    assert refreshed == [repo]
-    assert applied == []
-    assert "checkout refreshed" in capsys.readouterr().out
+    removed = []
+    monkeypatch.setattr(name="_docker", target=self_update, value=docker)
+    return removed
 
 
-def test_a_current_version_with_a_refused_refresh_fails_the_tick(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    repo = _checkout(applied="2.2.1-rc.6", tmp_path=tmp_path)
-    _discovery(monkeypatch=monkeypatch, latest="2.2.1-rc.6")
+def _fake_post(*, failing: bool = False, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Stand in for the make targets the tick runs itself, returning each target run."""
 
-    def refuse(repo_dir: Path) -> None:
-        raise self_update.UpdateError("the checkout has uncommitted changes")
+    def make(*, repo_dir: Path, target: Sequence[str]) -> None:
+        ran.append(" ".join(target))
+        if failing:
+            raise self_update.UpdateError(f"'make {' '.join(target)}' failed (exit 1)")
 
-    monkeypatch.setattr(self_update, "_refresh_checkout", refuse)
-    monkeypatch.setattr(sys, "argv", ["self_update.py", "--repo-dir", str(repo)])
-
-    assert self_update.main() == 1
+    ran = []
+    monkeypatch.setattr(name="_make", target=self_update, value=make)
+    return ran
 
 
-def test_a_current_version_dry_run_touches_nothing(
-    capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    repo = _checkout(applied="2.2.1-rc.6", tmp_path=tmp_path)
-    _discovery(monkeypatch=monkeypatch, latest="2.2.1-rc.6")
-    refreshed: list[Path] = []
-    monkeypatch.setattr(self_update, "_refresh_checkout", refreshed.append)
-    monkeypatch.setattr(
-        self_update, "_refresh_plan", lambda repo_dir: "run `git pull --ff-only`"
-    )
-    monkeypatch.setattr(
-        sys, "argv", ["self_update.py", "--repo-dir", str(repo), "--dry-run"]
-    )
-
-    assert self_update.main() == 0
-    assert refreshed == []
-    assert (
-        "dry-run: already current; checkout refresh would run"
-        in capsys.readouterr().out
+def _git(*args: str, cwd: Path) -> None:
+    """Run git with a throwaway identity."""
+    subprocess.run(
+        ["git", "-c", "user.email=t@t", "-c", "user.name=t", *args],
+        capture_output=True,
+        check=True,
+        cwd=cwd,
     )
 
 
-def test_a_newer_manifest_is_still_applied(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    repo = _checkout(applied="2.2.0-rc.13", tmp_path=tmp_path)
-    applied = _discovery(monkeypatch=monkeypatch, latest="2.2.0-rc.14")
-    monkeypatch.setattr(sys, "argv", ["self_update.py", "--repo-dir", str(repo)])
-
-    assert self_update.main() == 0
-    assert applied == [(repo, "2.2.0-rc.14")]
-    assert (repo / self_update.STATE_FILENAME).read_text().strip() == "2.2.0-rc.14"
+def _main(*, dry_run: bool, monkeypatch: pytest.MonkeyPatch, repo: Path) -> int:
+    """Run the updater's entry point against one directory."""
+    argv = ["self_update.py"]
+    if dry_run:
+        argv.append("--dry-run")
+    monkeypatch.setattr(name="argv", target=sys, value=argv)
+    monkeypatch.setattr(name="_REPO_ROOT", target=self_update, value=repo)
+    return self_update.main()
 
 
-@pytest.mark.parametrize(
-    ("wipe", "expected"),
-    [
-        ("", ["init", "stack VERSION=2.2.0", "ci"]),
-        ("1", ["init", "stack VERSION=2.2.0", "clean", "ci"]),
-    ],
-)
-def test_an_update_tops_up_env_before_the_bring_up(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, wipe: str, expected: list[str]
-) -> None:
-    """A version that adds a generated secret fails the self test on an old .env."""
-    ran: list[str] = []
-    monkeypatch.setenv("DFE_UPDATE_WIPE_STATE", wipe)
-    monkeypatch.setattr(self_update, "_refresh_checkout", lambda repo_dir: None)
-
-    def _run(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
-        ran.append(" ".join(cmd[1:]))
-        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
-
-    monkeypatch.setattr(self_update, "_run", _run)
-    self_update._apply(tmp_path, "2.2.0")
-    assert ran == expected
+def _state(*, repo: Path) -> str:
+    """Return the version the state file records, empty when there is none."""
+    state = repo / self_update.STATE_FILENAME
+    return state.read_text(encoding="utf-8").strip() if state.is_file() else ""
 
 
-def test_a_tick_skips_while_a_proof_holds_the_stack_lock(
-    capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    repo = _checkout(applied="2.2.0-rc.13", tmp_path=tmp_path)
-    applied = _discovery(monkeypatch=monkeypatch, latest="2.2.0-rc.14")
-    refreshed: list[Path] = []
-    monkeypatch.setattr(self_update, "_refresh_checkout", refreshed.append)
-    monkeypatch.setattr(sys, "argv", ["self_update.py", "--repo-dir", str(repo)])
-
-    with _stack_lock.stack_lock(directory=repo) as proof_holds_it:
-        assert proof_holds_it
-        assert self_update.main() == 0
-
-    assert applied == []
-    assert refreshed == []
-    assert (repo / self_update.STATE_FILENAME).read_text().strip() == "2.2.0-rc.13"
-    assert "skipping this tick" in capsys.readouterr().out
+@pytest.fixture
+def clone(tmp_path: Path) -> Path:
+    """A clean clone of a bare remote, the way a deployed box holds its checkout."""
+    remote = tmp_path / "remote.git"
+    seed = tmp_path / "seed"
+    target = tmp_path / "clone"
+    _git("init", "-q", "--bare", "-b", "main", str(remote), cwd=tmp_path)
+    _git("clone", "-q", str(remote), str(seed), cwd=tmp_path)
+    (seed / "tracked.txt").write_text("one\n", encoding="utf-8")
+    _git("add", "tracked.txt", cwd=seed)
+    _git("commit", "-qm", "seed", cwd=seed)
+    _git("push", "-q", "origin", "HEAD:main", cwd=seed)
+    _git("clone", "-q", "-b", "main", str(remote), str(target), cwd=tmp_path)
+    return target
 
 
-def test_the_stack_lock_is_held_while_an_update_applies(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    repo = _checkout(applied="2.2.0-rc.13", tmp_path=tmp_path)
-    free_during_apply: list[bool] = []
+class TestApply:
+    @pytest.mark.parametrize("case", APPLY_CASES)
+    def test_matches_expected(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: ApplyCase
+    ) -> None:
+        def make(*, repo_dir: Path, target: list[str]) -> None:
+            steps.append(" ".join(target))
 
-    def probing_apply(repo_dir: Path, version: str) -> None:
-        with _stack_lock.stack_lock(directory=repo_dir) as other:
-            free_during_apply.append(other)
+        def refresh(*, repo_dir: Path) -> None:
+            steps.append("refresh")
 
-    _discovery(monkeypatch=monkeypatch, latest="2.2.0-rc.14")
-    monkeypatch.setattr(self_update, "_apply", probing_apply)
-    monkeypatch.setattr(sys, "argv", ["self_update.py", "--repo-dir", str(repo)])
+        steps = []
+        monkeypatch.setenv(name="DFE_UPDATE_WIPE_STATE", value=case["wipe"])
+        monkeypatch.setattr(name="_make", target=self_update, value=make)
+        monkeypatch.setattr(name="_refresh_checkout", target=self_update, value=refresh)
 
-    assert self_update.main() == 0
-    assert free_during_apply == [False]
-    with _stack_lock.stack_lock(directory=repo) as after:
-        assert after
+        self_update._apply(repo_dir=tmp_path, version="2.2.0")
+
+        assert steps == case["expected"]
 
 
-def test_a_dry_run_ignores_the_stack_lock(
-    capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    repo = _checkout(applied="2.2.0-rc.13", tmp_path=tmp_path)
-    _discovery(monkeypatch=monkeypatch, latest="2.2.0-rc.14")
-    monkeypatch.setattr(self_update, "_refresh_plan", lambda repo_dir: "pull")
-    monkeypatch.setattr(
-        sys, "argv", ["self_update.py", "--repo-dir", str(repo), "--dry-run"]
-    )
-    with _stack_lock.stack_lock(directory=repo):
-        assert self_update.main() == 0
-    assert "dry-run: would update" in capsys.readouterr().out
+class TestImageReleases:
+    @pytest.mark.parametrize("case", IMAGE_RELEASES_CASES)
+    def test_matches_expected(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        clone: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        case: ImageReleasesCase,
+    ) -> None:
+        def latest_tag(*, prereleases: str, repo: str) -> str:
+            asked.append(prereleases)
+            return "2.2.1"
+
+        def pins(*, prereleases: str) -> dict[str, str]:
+            asked.append(prereleases)
+            return _IMAGE_PINS
+
+        def refresh(*, repo_dir: Path) -> None:
+            refreshed.append(repo_dir)
+
+        asked = []
+        refreshed = []
+        repo = _checkout(applied=case["applied"], tmp_path=clone)
+        applied = _discover(latest="unused", monkeypatch=monkeypatch)
+        monkeypatch.setenv(name=stack.REPIN_ENV, value="1")
+        monkeypatch.setenv(
+            name="DFE_UPDATE_ALLOW_PRERELEASE", value=case["allow_prerelease"]
+        )
+        monkeypatch.setattr(name="latest_tag", target=self_update, value=latest_tag)
+        monkeypatch.setattr(name="_latest_image_pins", target=stack, value=pins)
+        monkeypatch.setattr(name="_refresh_checkout", target=self_update, value=refresh)
+
+        code = _main(dry_run=case["dry_run"], monkeypatch=monkeypatch, repo=repo)
+
+        assert code == 0
+        assert applied == case["expected_applied"]
+        assert asked == case["expected_prereleases"]
+        assert bool(refreshed) is case["expected_refreshed"]
+        assert case["expected_log"] in capsys.readouterr().out
+        assert _state(repo=repo) == case["expected_state"]
+
+    def test_a_failed_apply_records_nothing(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        def fail(*, repo_dir: Path, version: str) -> None:
+            raise self_update.UpdateError("'make ci' failed (exit 2)")
+
+        def pins(*, prereleases: str) -> dict[str, str]:
+            return _IMAGE_PINS
+
+        repo = _checkout(applied=_OLD_IMAGE_TARGET, tmp_path=tmp_path)
+        _discover(latest="2.2.1", monkeypatch=monkeypatch)
+        monkeypatch.setenv(name=stack.REPIN_ENV, value="1")
+        monkeypatch.setattr(name="_apply", target=self_update, value=fail)
+        monkeypatch.setattr(name="_latest_image_pins", target=stack, value=pins)
+
+        assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 1
+
+        assert _state(repo=repo) == _OLD_IMAGE_TARGET
+
+    def test_a_failed_release_lookup_fails_the_tick(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        def pins(*, prereleases: str) -> dict[str, str]:
+            raise RegistryError("GitHub answered 403")
+
+        repo = _checkout(applied=_OLD_IMAGE_TARGET, tmp_path=tmp_path)
+        applied = _discover(latest="2.2.1", monkeypatch=monkeypatch)
+        monkeypatch.setenv(name=stack.REPIN_ENV, value="1")
+        monkeypatch.setattr(name="_latest_image_pins", target=stack, value=pins)
+
+        assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 1
+
+        assert applied == []
+        assert _state(repo=repo) == _OLD_IMAGE_TARGET
+
+
+class TestPruneImages:
+    @pytest.mark.parametrize("case", PRUNE_CASES)
+    def test_matches_expected(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        case: PruneCase,
+    ) -> None:
+        removed = _fake_docker(
+            configured=[case["new_stack"]],
+            failing=case["failing"],
+            in_use=case["in_use"],
+            monkeypatch=monkeypatch,
+        )
+
+        self_update._prune_images(previous=case["previous"], repo_dir=tmp_path)
+
+        assert removed == case["expected_removed"]
+        assert case["expected_log"] in capsys.readouterr().out
+
+    def test_an_unreadable_container_list_removes_nothing(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        def broken(*, args: Sequence[str], repo_dir: Path) -> None:
+            raise FileNotFoundError("docker")
+
+        monkeypatch.setattr(name="_docker", target=self_update, value=broken)
+
+        self_update._prune_images(previous={"a:1@sha256:a"}, repo_dir=tmp_path)
+
+        assert "image prune skipped" in capsys.readouterr().out
+
+    def test_a_successful_update_removes_the_previous_stacks_images(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        repo = _checkout(applied="2.2.0-rc.13", tmp_path=tmp_path)
+        _discover(latest="2.2.0-rc.14", monkeypatch=monkeypatch)
+        old, new = {"a:1@sha256:a", "b:1@sha256:b"}, {"b:1@sha256:b", "a:2@sha256:c"}
+        removed = _fake_docker(configured=[old, new], monkeypatch=monkeypatch)
+
+        assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 0
+
+        assert removed == ["a:1@sha256:a"]
+
+    def test_a_removal_error_does_not_fail_the_update(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        repo = _checkout(applied="2.2.0-rc.13", tmp_path=tmp_path)
+        _discover(latest="2.2.0-rc.14", monkeypatch=monkeypatch)
+        removed = _fake_docker(
+            configured=[{"a:1@sha256:a"}, {"a:2@sha256:c"}],
+            failing={"a:1@sha256:a"},
+            monkeypatch=monkeypatch,
+        )
+
+        assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 0
+
+        assert removed == ["a:1@sha256:a"]
+        assert _state(repo=repo) == "2.2.0-rc.14"
+
+    def test_a_failed_update_removes_nothing(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        def fail(*, repo_dir: Path, version: str) -> None:
+            raise self_update.UpdateError("'make ci' failed (exit 2)")
+
+        repo = _checkout(applied="2.2.0-rc.13", tmp_path=tmp_path)
+        _discover(latest="2.2.0-rc.14", monkeypatch=monkeypatch)
+        removed = _fake_docker(
+            configured=[{"a:1@sha256:a"}, {"a:2@sha256:c"}], monkeypatch=monkeypatch
+        )
+        monkeypatch.setattr(name="_apply", target=self_update, value=fail)
+
+        assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 1
+
+        assert removed == []
+
+    def test_a_dry_run_removes_nothing(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        repo = _checkout(applied="2.2.0-rc.13", tmp_path=tmp_path)
+        _discover(latest="2.2.0-rc.14", monkeypatch=monkeypatch)
+        removed = _fake_docker(configured=[{"a:1@sha256:a"}], monkeypatch=monkeypatch)
+
+        assert _main(dry_run=True, monkeypatch=monkeypatch, repo=repo) == 0
+
+        assert removed == []
+
+
+class TestIsDowngrade:
+    @pytest.mark.parametrize("case", IS_DOWNGRADE_CASES)
+    def test_matches_expected(self, case: IsDowngradeCase) -> None:
+        downgrade = self_update._is_downgrade(
+            applied=case["applied"], target=case["target"]
+        )
+
+        assert downgrade is case["expected"]
+
+
+class TestMake:
+    def test_output_reaches_the_journal_uncaptured(
+        self, capfd: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        (tmp_path / "Makefile").write_text("say:\n\t@echo live\n", encoding="utf-8")
+
+        self_update._make(repo_dir=tmp_path, target=["say"])
+
+        assert "live" in capfd.readouterr().out
+
+    def test_a_failed_target_raises(self, tmp_path: Path) -> None:
+        (tmp_path / "Makefile").write_text("fail:\n\t@exit 3\n", encoding="utf-8")
+
+        with pytest.raises(self_update.UpdateError, match="'make fail' failed"):
+            self_update._make(repo_dir=tmp_path, target=["fail"])
+
+
+class TestParseGraph:
+    @pytest.mark.parametrize("case", PARSE_GRAPH_CASES)
+    def test_a_malformed_member_is_refused(self, case: ParseGraphCase) -> None:
+        with pytest.raises(self_update.UpdateError, match=case["expected"]):
+            self_update._parse_graph(text=case["text"], where="2.2.5")
+
+    def test_an_edge_with_no_tested_field_is_declared(self) -> None:
+        graph = self_update._parse_graph(text=_RC_STEP, where="2.2.0-rc.14")
+
+        assert [edge.label for edge in graph.edges] == ["DECLARED"]
+        assert graph.withdrawn == frozenset()
+
+
+class TestRefreshCheckout:
+    def test_a_clean_checkout_fast_forwards(self, clone: Path, tmp_path: Path) -> None:
+        seed = tmp_path / "seed"
+        (seed / "new.txt").write_text("two\n", encoding="utf-8")
+        _git("add", "new.txt", cwd=seed)
+        _git("commit", "-qm", "next", cwd=seed)
+        _git("push", "-q", "origin", "HEAD:main", cwd=seed)
+
+        self_update._refresh_checkout(repo_dir=clone)
+
+        assert (clone / "new.txt").is_file()
+
+    def test_a_dirty_checkout_is_refused(self, clone: Path) -> None:
+        (clone / "tracked.txt").write_text("edited\n", encoding="utf-8")
+
+        with pytest.raises(self_update.UpdateError, match="uncommitted changes"):
+            self_update._refresh_checkout(repo_dir=clone)
+
+    def test_an_unreachable_remote_fails_the_tick(
+        self, clone: Path, tmp_path: Path
+    ) -> None:
+        (tmp_path / "remote.git").rename(tmp_path / "gone.git")
+
+        with pytest.raises(self_update.UpdateError, match="git pull --ff-only failed"):
+            self_update._refresh_checkout(repo_dir=clone)
+
+    def test_a_directory_with_no_git_is_left_alone(self, tmp_path: Path) -> None:
+        self_update._refresh_checkout(repo_dir=tmp_path)
+
+        assert list(tmp_path.iterdir()) == []
+
+
+class TestRefreshPlan:
+    @pytest.mark.parametrize("case", REFRESH_PLAN_CASES)
+    def test_matches_expected(self, clone: Path, case: RefreshPlanCase) -> None:
+        if case["dirty"]:
+            (clone / "tracked.txt").write_text("edited\n", encoding="utf-8")
+
+        plan = self_update._refresh_plan(repo_dir=clone)
+
+        assert plan.startswith(case["expected"])
+
+    def test_a_directory_with_no_git_is_skipped(self, tmp_path: Path) -> None:
+        plan = self_update._refresh_plan(repo_dir=tmp_path)
+
+        assert plan.startswith("be skipped")
+
+
+class TestMain:
+    @pytest.mark.parametrize("case", MAIN_CASES)
+    def test_matches_expected(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        clone: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        case: MainCase,
+    ) -> None:
+        def refresh(*, repo_dir: Path) -> None:
+            refreshed.append(repo_dir)
+
+        refreshed = []
+        repo = _checkout(applied=case["applied"], tmp_path=clone)
+        applied = _discover(latest=case["latest"], monkeypatch=monkeypatch)
+        monkeypatch.setattr(name="_refresh_checkout", target=self_update, value=refresh)
+
+        code = _main(dry_run=case["dry_run"], monkeypatch=monkeypatch, repo=repo)
+
+        assert code == 0
+        assert applied == case["expected_applied"]
+        assert bool(refreshed) is case["expected_refreshed"]
+        assert case["expected_log"] in capsys.readouterr().out
+        assert _state(repo=repo) == case["expected_state"]
+
+    def test_a_refused_refresh_fails_the_tick(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        def refuse(*, repo_dir: Path) -> None:
+            raise self_update.UpdateError("the checkout has uncommitted changes")
+
+        repo = _checkout(applied="2.2.1-rc.6", tmp_path=tmp_path)
+        _discover(latest="2.2.1-rc.6", monkeypatch=monkeypatch)
+        monkeypatch.setattr(name="_refresh_checkout", target=self_update, value=refuse)
+
+        assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 1
+
+    def test_a_tick_skips_while_a_proof_holds_the_stack_lock(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        repo = _checkout(applied="2.2.0-rc.13", tmp_path=tmp_path)
+        applied = _discover(latest="2.2.0-rc.14", monkeypatch=monkeypatch)
+
+        with _stack_lock.stack_lock(directory=repo) as proof_holds_it:
+            assert proof_holds_it
+            assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 0
+
+        assert applied == []
+        assert _state(repo=repo) == "2.2.0-rc.13"
+        assert "skipping this tick" in capsys.readouterr().out
+
+    def test_the_stack_lock_is_held_while_an_update_applies(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        def probing_apply(*, repo_dir: Path, version: str) -> None:
+            with _stack_lock.stack_lock(directory=repo_dir) as other:
+                free_during_apply.append(other)
+
+        free_during_apply = []
+        repo = _checkout(applied="2.2.0-rc.13", tmp_path=tmp_path)
+        _discover(latest="2.2.0-rc.14", monkeypatch=monkeypatch)
+        monkeypatch.setattr(name="_apply", target=self_update, value=probing_apply)
+
+        assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 0
+
+        assert free_during_apply == [False]
+        with _stack_lock.stack_lock(directory=repo) as after:
+            assert after
+
+    def test_a_dry_run_ignores_the_stack_lock(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        repo = _checkout(applied="2.2.0-rc.13", tmp_path=tmp_path)
+        _discover(latest="2.2.0-rc.14", monkeypatch=monkeypatch)
+
+        with _stack_lock.stack_lock(directory=repo):
+            assert _main(dry_run=True, monkeypatch=monkeypatch, repo=repo) == 0
+
+        assert "dry-run: would update" in capsys.readouterr().out
+
+
+class TestWalk:
+    @pytest.mark.parametrize("case", WALK_CASES)
+    def test_matches_expected(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        clone: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        case: WalkCase,
+    ) -> None:
+        def upgrade_graph(*, repo: str, version: str) -> self_update.Graph:
+            read.append(version)
+            return self_update._parse_graph(text=case["graph"], where=version)
+
+        read = []
+        repo = _checkout(
+            applied=case["applied"], pinned=case.get("pinned", ""), tmp_path=clone
+        )
+        if case["proven"]:
+            marker = repo / proof.PROVEN_MARKER.name
+            marker.write_text(f"{case['proven']}\n", encoding="utf-8")
+        applied = _discover(
+            graph=case["graph"], latest=case["latest"], monkeypatch=monkeypatch
+        )
+        posts = _fake_post(failing=case["post_fails"], monkeypatch=monkeypatch)
+        monkeypatch.setenv(
+            name="DFE_UPDATE_ALLOW_PRERELEASE", value=case["allow_prerelease"]
+        )
+        monkeypatch.setenv(
+            name=self_update.REQUIRE_PROOF_ENV, value=case["require_proof"]
+        )
+        monkeypatch.setattr(
+            name="_upgrade_graph", target=self_update, value=upgrade_graph
+        )
+
+        code = _main(dry_run=case["dry_run"], monkeypatch=monkeypatch, repo=repo)
+
+        out = capsys.readouterr().out
+        assert code == case["expected_code"]
+        assert applied == case["expected_applied"]
+        assert len(posts) == case["expected_posts"]
+        assert read == case["expected_graphs"]
+        for line in case["expected_log"]:
+            assert line in out
+        assert _state(repo=repo) == case["expected_state"]
+
+    def test_a_two_hop_gap_takes_two_runs(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        repo = _checkout(applied="2.2.3", tmp_path=tmp_path)
+        applied = _discover(graph=_TWO_HOPS, latest="2.2.5", monkeypatch=monkeypatch)
+        monkeypatch.delenv(name="DFE_UPDATE_ALLOW_PRERELEASE")
+
+        codes = [
+            _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) for _ in range(3)
+        ]
+
+        assert codes == [0, 0, 0]
+        assert applied == ["2.2.4", "2.2.5"]
+        assert _state(repo=repo) == "2.2.5"
+        assert "already current" in capsys.readouterr().out
+
+    def test_a_withdrawn_target_has_no_route_even_from_itself(self) -> None:
+        graph = self_update._parse_graph(text=_WITHDRAWN_NEWEST, where="2.2.5")
+
+        route = self_update._route(
+            allow_prerelease=False, graph=graph, source="2.2.5", target="v2.2.5"
+        )
+
+        assert route is None
+
+    def test_following_image_releases_refuses_a_withdrawn_newest_stack(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        def pins(*, prereleases: str) -> dict[str, str]:
+            return _IMAGE_PINS
+
+        repo = _checkout(applied=_OLD_IMAGE_TARGET, tmp_path=tmp_path)
+        withdrawn = _graph(("2.2.0", "2.2.1", True), withdrawn=["2.2.1"])
+        applied = _discover(graph=withdrawn, latest="2.2.1", monkeypatch=monkeypatch)
+        monkeypatch.setenv(name=stack.REPIN_ENV, value="1")
+        monkeypatch.setattr(name="_latest_image_pins", target=stack, value=pins)
+
+        assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 0
+
+        assert applied == []
+        assert _state(repo=repo) == _OLD_IMAGE_TARGET
+        assert (
+            f"refusing {_IMAGE_TARGET!r}: '2.2.1' is withdrawn, and following image releases always takes the newest stack"
+            in capsys.readouterr().out
+        )

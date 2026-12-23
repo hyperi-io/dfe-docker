@@ -8,257 +8,235 @@ License:   BUSL-1.1
 Copyright: (c) 2026 HYPERI PTY LIMITED
 -->
 
-# How the Compose stack fits together
+# dfe-docker architecture
 
-This repo is **packaging, not product**. It ships a `docker-compose.yml`, the
-config files the components mount, and Python helpers that resolve a profile and
-pin image versions. It builds no production image and publishes nothing.
-
-When something in the data path is wrong, the fix is almost always in a component
-repo, not here.
-
-## Events arrive two ways and leave one
-
-Pushed to `dfe-receiver` or pulled by `dfe-fetcher`, and out through `dfe-loader`
-into ClickHouse. Everything between is optional and profile-selected.
+dfe-docker runs a whole DFE stack on one host under Docker Compose, from the same images and pins as the Kubernetes path. It is packaging, not product: it builds no DFE component, so a fault in the data path is almost always fixed in a component repo.
 
 ```mermaid
-flowchart LR
-    classDef ext fill:#E69F00,stroke:#333333,color:#000000
-    classDef dfe fill:#56B4E9,stroke:#333333,color:#000000
-    classDef store fill:#009E73,stroke:#333333,color:#000000
-    classDef broker fill:#F0E442,stroke:#333333,color:#000000
-
-    push(["Push clients: Vector, Beats, OTLP, Loki, HEC"]):::ext
-    api(["Vendor APIs: AWS, Azure, M365, GCP"]):::ext
-
-    subgraph ingest [Ingest]
-        receiver["dfe-receiver"]:::dfe
-        fetcher["dfe-fetcher"]:::dfe
+---
+config:
+  theme: base
+  look: neo
+  fontFamily: Inter, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif
+  flowchart:
+    curve: linear
+    nodeSpacing: 40
+    rankSpacing: 64
+    padding: 18
+    wrappingWidth: 280
+    htmlLabels: true
+  elk:
+    preset: modelOrder
+  themeVariables:
+    fontSize: 15px
+    lineColor: "#64748B"
+    primaryTextColor: "#0F172A"
+    nodeBorder: "#334155"
+    clusterBorder: "#0072B2"
+    edgeLabelBackground: "#FFFFFF"
+  themeCSS: >-
+    p{margin:0}
+    .node[data-look] rect,.node[data-look] path,.node[data-look] polygon,.node[data-look] .outer-path{filter:drop-shadow(0 1px 2px rgba(15,23,42,.10)) drop-shadow(0 6px 14px rgba(15,23,42,.10))}
+    .node rect{rx:10px;ry:10px}
+    .cluster rect{rx:16px;ry:16px}
+    .node .label div{min-width:150px}
+    .node.decision .label div{min-width:0}
+    .cluster[data-look] rect{filter:none}
+    .nodeLabel{line-height:1.35}
+    .nodeLabel b{font-weight:600;font-size:15px;letter-spacing:-0.01em}
+    .nodeLabel span{font-size:12.5px;font-weight:400;color:#334155}
+    .cluster-label span.nodeLabel{display:inline-block;background:#FFFFFF;color:#0B2A3F;border:1.5px solid #0072B2;border-radius:999px;padding:2px 12px;font-size:11.5px;font-weight:700;letter-spacing:.09em;text-transform:uppercase}
+    .flowchart-link{stroke-width:1.75px}
+    .labelBkg{background:transparent!important}
+    span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
+    span.edgeLabel p{background:transparent!important}
+    .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
+    .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
+    .icon-shape p{background:transparent!important;color:#0F172A}
+    .ingest .label-icon{color:#0E8A7D}
+    .xform .label-icon{color:#7B4FB0}
+    .load .label-icon{color:#0072B2}
+    .bus .label-icon{color:#A8517F}
+    .store .label-icon{color:#00785A}
+    .ui .label-icon{color:#D9480F}
+    .ext .label-icon{color:#64748B}
+---
+flowchart TB
+    accTitle: L2 Services -- DFE Compose stack
+    accDescr: Push clients send events to dfe-receiver and dfe-fetcher pulls them from APIs, databases and files. On a Kafka profile both produce to a source topic, an optional transform per source reads it and writes a transformed topic the loader reads instead, dfe-loader writes ClickHouse and dfe-archiver writes each source's raw events to its archive. On a gRPC profile the receiver sends straight to the loader. The DFE console and dfe-engine run beside the data path.
+    push("<b>Push clients</b>")
+    pull("<b>APIs, databases, files</b>")
+    subgraph stack["DFE Compose stack"]
+        direction TB
+        subgraph ingestgrp["Ingest"]
+            direction LR
+            receiver("<b>dfe-receiver</b><br/><span>terminates every protocol</span>")
+            fetcher("<b>dfe-fetcher</b><br/><span>pulls on a schedule</span>")
+        end
+        subgraph busgrp["Kafka profiles"]
+            direction LR
+            topics[("<b>Source topic</b><br/><span>*_land</span>")]
+        end
+        subgraph xfgrp["Optional transform"]
+            direction LR
+            transforms("<b>Transforms</b><br/><span>one per source</span>")
+            loadtopic[("<b>Transformed topic</b><br/><span>*_load</span>")]
+            transforms --> loadtopic
+        end
+        subgraph storegrp["Store"]
+            direction LR
+            loader("<b>dfe-loader</b><br/><span>schema-free insert</span>")
+            ch[("<b>ClickHouse</b>")]
+            archiver("<b>dfe-archiver</b><br/><span>raw events, Kafka only</span>")
+            archive[("<b>Archive</b>")]
+            loader --> ch
+            archiver --> archive
+        end
+        subgraph ctlgrp["Console and control"]
+            direction LR
+            console("<b>DFE console</b><br/><span>dfe-ui and Search</span>")
+            engine("<b>dfe-engine</b><br/><span>config, schema, topics</span>")
+            console --> engine
+        end
+        ingestgrp --> busgrp
+        busgrp --> storegrp
+        busgrp -.-> xfgrp
+        xfgrp -.-> storegrp
+        ingestgrp -.->|gRPC profiles, no Kafka| storegrp
+        storegrp --> ctlgrp
     end
-
-    land[(Kafka land topics)]:::broker
-
-    subgraph xform [Transform - optional]
-        vrl["dfe-transform-vrl"]:::dfe
-        vector["dfe-transform-vector"]:::dfe
-        elastic["dfe-transform-elastic"]:::dfe
-    end
-
-    load[(Kafka main_load)]:::broker
-    archiver["dfe-archiver"]:::dfe
-    loader["dfe-loader"]:::dfe
-    ch[(ClickHouse)]:::store
-
-    push --> receiver
-    api --> fetcher
-    receiver -->|kafka transport| land
-    fetcher -->|kafka transport| land
-    receiver -->|grpc transport| loader
-    fetcher -->|grpc transport| loader
-    land --> archiver
-    land --> loader
-    land --> xform
-    xform --> load
-    load --> loader
-    loader --> ch
+    push -->|events| stack
+    pull -->|events| stack
+    class push,pull ext
+    class receiver,fetcher ingest
+    class topics,loadtopic bus
+    class loader,archiver load
+    class transforms xform
+    class ch,archive store
+    class console ui
+    class engine control
+  classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
+  classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
+  classDef xform fill:#FFFFFF,stroke:#7B4FB0,stroke-width:3px,color:#0F172A
+  classDef load fill:#FFFFFF,stroke:#0072B2,stroke-width:3px,color:#0F172A
+  classDef bus fill:#FFFFFF,stroke:#A8517F,stroke-width:3px,color:#0F172A
+  classDef store fill:#FFFFFF,stroke:#00785A,stroke-width:3px,color:#0F172A
+  classDef ui fill:#FFFFFF,stroke:#D9480F,stroke-width:3px,color:#0F172A
+  classDef decision fill:#FFFFFF,stroke:#9A6700,stroke-width:3px,color:#0F172A
+  classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
+  classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
+  classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
+  style stack fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+  style ingestgrp fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+  style busgrp fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+  style xfgrp fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+  style storegrp fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+  style ctlgrp fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
 ```
 
-Transport is a per-profile choice, not a global one. On a `*-kafka` profile the
-ingest components produce to a `*_land` topic derived from the event's `_source`,
-and the loader consumes `topic_regex: .*_land`. On a `*-grpc` profile there is no
-broker: the ingest components dial `dfe-loader:6000` directly.
+*Figure 1. L2 Services - DFE Compose stack. The transform stage and the gRPC profiles arrow are optional.* Up: top of dfe-docker. Down: [L4 Detail - Loader topic choice](known-issues.md#a-_load-topic-changes-what-the-loader-reads), [L4 Detail - Loader and schema checks](troubleshooting.md#events-are-accepted-but-nothing-lands), [L4 Detail - One console origin](operating.md#console-origin-and-the-port-6000-listeners), [L4 Detail - Two listeners on port 6000](operating.md#console-origin-and-the-port-6000-listeners).
 
-The three transforms are bus-only today: each reads a topic and writes a topic. `dfe-archiver` archives each source from its landing topic on Kafka. No gRPC profile runs it, so archiving needs a Kafka profile. Once a transform writes `<base>_load`, the loader reads it instead of `<base>_land`, through the same `config/loader/kafka.yaml`: scalo drops `<base>_land` from its subscription once `<base>_load` exists.
+<a id="events-arrive-two-ways-and-leave-one"></a>
 
-## What each profile runs
+## How data flows
 
-`slim-*` is the core data path alone: receiver, loader, engine, UI and HyperDX. `single-*` adds the per-source apps its keys enable ([profiles.md](profiles.md#which-profile-runs-what)). The `-kafka` profiles add the broker. `single-kafka` also adds one archiver. None starts a per-source app until a source created through the engine binds one.
+1. Push clients send to dfe-receiver over HTTP, Vector, Beats, OTLP, HEC, syslog or flow. dfe-fetcher pulls from REST APIs, databases and files. It idles until a fetcher source exists.
+2. On `single` both produce to a `*_land` topic named after the event's `_source`. The name carries through character for character, so `filebeat-vector` gives `filebeat-vector_land` and a table that needs backticks in SQL.
+3. A source with a transform gets its own instance. It reads `<source>_land` and writes `<source>_load`. From then on the loader reads `_load` instead. Transforms run on Kafka profiles alone.
+4. dfe-loader auto-discovers every topic ending in `_land` or `_load` and inserts into ClickHouse. dfe-archiver writes each source's landing topic to its archive, so archiving needs a Kafka profile.
+5. On `slim` there is no broker and the receiver dials `dfe-loader:6000` directly.
+6. The DFE console sends every change through dfe-engine. The engine creates each table and topic and renders each app's config.
 
-## The engine renders each app's config
+Create a source before you send it data. A loader that meets rows for a table it has no schema for buffers them, then dead-letters them.
 
-On Kubernetes an app's chart turns its values overlay into a ConfigMap the pod mounts. Compose runs no chart, so dfe-engine does that step: it merges each instance's overlay over the committed `config/<app>/<transport>.yaml` and writes the app's config file, its programs and its enrichment tables into the `dfe-app-config` volume, one directory per app. Every app mounts that volume read-only at `/etc/dfe/apps`.
+## Components
 
-The committed file stays the DEPLOYMENT's (brokers, warehouse credentials, the spool) and the overlay wins wherever the two name the same key, so nothing deployment-specific is written into the deploy repo. `resolve_profile.py` turns this on wherever the core footprint runs.
+| Part | Role | Its page |
+|---|---|---|
+| dfe-receiver | Push ingest, every protocol, HTTP on `:8080` | [dfe-receiver](https://github.com/hyperi-io/dfe-receiver/blob/main/docs/architecture.md) |
+| dfe-fetcher | Pull ingest from REST APIs, databases and files | [dfe-fetcher](https://github.com/hyperi-io/dfe-fetcher/blob/main/docs/architecture.md) |
+| Source topic | The `*_land` topic each source writes | [Broker](broker.md) |
+| Transforms | VRL, Vector or compiled Elastic pipelines, one instance per source | [vrl](https://github.com/hyperi-io/dfe-transform-vrl/blob/main/docs/architecture.md), [vector](https://github.com/hyperi-io/dfe-transform-vector/blob/main/docs/architecture.md), [elastic](https://github.com/hyperi-io/dfe-transform-elastic/blob/main/docs/architecture.md) |
+| Transformed topic | The `*_load` topic a transform writes | [Known issues](known-issues.md#a-_load-topic-changes-what-the-loader-reads) |
+| dfe-loader | Writes ClickHouse and hosts the gRPC Push listener | [dfe-loader](https://github.com/hyperi-io/dfe-loader/blob/main/docs/architecture.md) |
+| ClickHouse | Every table, plus the stack's self-telemetry | [Secrets and storage](secrets-and-storage.md) |
+| dfe-archiver | Writes raw events to a filesystem, S3, MinIO, GCS or Azure Blob | [dfe-archiver](https://github.com/hyperi-io/dfe-archiver/blob/main/docs/architecture.md) |
+| Archive | The archiver's files | [Secrets and storage](secrets-and-storage.md) |
+| DFE console | dfe-ui and its Search, dfe-hyperdx, behind dfe-proxy | [dfe-ui](https://github.com/hyperi-io/dfe-ui/blob/main/docs/architecture.md) |
+| dfe-engine | Config and schema API, the schema and topic authority | [dfe-engine](https://github.com/hyperi-io/dfe-engine/blob/main/docs/architecture.md) |
 
-dfe-fetcher and the three transforms have no committed file. The overlay is their whole config and their broker comes from `DFE_KAFKA_BOOTSTRAP_SERVERS` in their environment.
+`dfe-transform-splack` and `dfe-transform-wasm` have repos but no service here.
 
-Nothing restarts a container. A change the running app cannot take in place is reported by the API as `restart required: make apply SERVICES=<app>` and one to its env file as `recreate required:` with the same command. `make apply` creates a per-source container the engine has only just declared, recreates one that exists and removes the container of a source the engine has deleted, which it finds by the `dfe.instance-of` label only generated services carry. A delete names no command, so `make apply` with no `SERVICES` does that removal alone and starts nothing.
+## External dependencies
 
-## A source with its own transform gets its own instance
+| Dependency | Needed | Choices |
+|---|---|---|
+| Docker with Compose | always | one Linux host |
+| Registry | always | the registry the stack pins, at the digests the Kubernetes path runs |
+| Broker | on `single` | Redpanda or Apache Kafka with `KAFKA_BACKEND=apache` ([broker](broker.md)) |
+| Object storage | for an archive past local disk | S3, MinIO, GCS, Azure Blob |
+| OIDC provider | with the `auth` profile | any, through oauth2-proxy ([auth profile](auth-profile.md)) |
 
-A source with a transform stops sharing `main_land`: the receiver routes it to
-`<source>_land`, and only a transform reading THAT topic sees it. So a transform
-is deployed once per source, as the Kubernetes tier deploys one per Source
-definition -- input topic, program directory and output topic all carry the name.
+## Deployment variants
 
-The source and its transform are created through the engine, as the console does it. dfe-engine renders the instance's config into `dfe-app-config` and `make apply` starts a service that extends the committed `dfe-transform-vrl`, `dfe-transform-vector` or `dfe-transform-elastic`. Those committed services carry the broker env and nothing of a source's own. dfe-transform-vector also mounts `resources/enrichment/` at `/etc/dfe-transform-vector/data`, where its bundled filebeat pipeline reads `timezones.csv`. `make test-source` drives the filebeat, Vector and Elastic cases end to end.
+There are two profiles ([profiles](profiles.md)). `slim` is the core data path over gRPC: receiver, loader, engine, console and Search. `single` runs Kafka and adds the per-source apps and one archiver. There is no `scale`, because Compose can't scale out.
 
-dfe-transform-vector's one port carries everything. The wrapper scrapes Vector's `internal_metrics` off its `prometheus_exporter` on loopback and registers the samples on scalo's own recorder (dfe-transform-vector#70), so `vector_*` reads on the published port AND rides the OTLP push into the otel database. The exporter's 9598 is not published.
-
-dfe-engine creates a transform's table and nothing here provisions it. Create the source before sending it data: a loader that meets rows for a table it has no schema for buffers them, then dead-letters them.
-
-The source NAME propagates character for character: the engine requires a
-Kubernetes DNS-1123 label (hyphens, never underscores, because a source-bound
-app deploys one instance named for its source), the receiver substitutes it into
-`<_source>_land`, and the loader strips `_load` back off for the table. So
-`filebeat-vector` gives `filebeat-vector_land`, `filebeat-vector_load` and a
-table name that needs backticks in SQL.
-
-## The management plane rides alongside
-
-Independent of transport, toggled as a unit by the `core` footprint key.
-
-```mermaid
-flowchart LR
-    classDef ext fill:#E69F00,stroke:#333333,color:#000000
-    classDef dfe fill:#56B4E9,stroke:#333333,color:#000000
-    classDef store fill:#009E73,stroke:#333333,color:#000000
-
-    user(["Browser"]):::ext
-    proxy["dfe-proxy - envoy :3000"]:::dfe
-    ui["dfe-ui :3000"]:::dfe
-    engine["dfe-engine :8000"]:::dfe
-    ch[(ClickHouse)]:::store
-
-    user --> proxy
-    proxy -->|api v1 paths| engine
-    proxy -->|everything else| ui
-    engine --> ch
-```
-
-`dfe-proxy` exists to give the UI and the engine API one origin, because the UI
-client calls the engine with a relative `/api/v1/...` base URL.
-
-## Two gRPC listeners share port 6000 and they are not the same thing
-
-```mermaid
-flowchart LR
-    classDef ext fill:#E69F00,stroke:#333333,color:#000000
-    classDef dfe fill:#56B4E9,stroke:#333333,color:#000000
-
-    client(["External client - Vector"]):::ext
-    receiver["dfe-receiver"]:::dfe
-    loader["dfe-loader"]:::dfe
-
-    client -->|external - Vector protocol :6000, opt-in| receiver
-    receiver -->|internal - DfeTransport Push dfe-loader:6000| loader
-```
-
-| Container port | Host port | Owner | Protocol | Audience | Binds |
-|---|---|---|---|---|---|
-| 6000 | none, 6000 once its `docker-compose.yml` line is uncommented | dfe-receiver | Vector protocol, an ingest source that listens only with `DFE_RECEIVER_GRPC__ENABLED=true` | external clients | `DFE_INGRESS_BIND_HOST` (`0.0.0.0`) |
-| 6000 | 50051 | dfe-loader | `DfeTransport/Push`, internal transport | receiver, fetcher, transform-vrl | `DFE_BIND_HOST` (`127.0.0.1`) |
-
-Every Push listener in the suite answers on 6000, and dfe-engine compiles each sender's endpoint against that port. The loader publishes on host port 50051, which leaves 6000 for the receiver's listener. The binding split is the tell: the receiver's listener is meant to be reachable, the loader's is not.
-
-## Two independent selectors decide what runs
-
-Compose profiles select INFRASTRUCTURE. `service_profiles.yaml` selects DFE SERVICES. `scripts/resolve_profile.py` reads the second and derives the first, writing `.tmp/profile.mk` for the Makefile.
-
-```mermaid
-flowchart TD
-    classDef cfg fill:#CC79A7,stroke:#333333,color:#000000
-    classDef out fill:#56B4E9,stroke:#333333,color:#000000
-
-    sp["service_profiles.yaml - active_profile, DFE_PROFILE overrides"]:::cfg
-    resolve["scripts/resolve_profile.py"]:::cfg
-    mk[".tmp/profile.mk - PROFILE_FLAGS, DFE_SERVICES, config paths"]:::out
-    make["make dev / make ci"]:::out
-
-    sp --> resolve
-    resolve --> mk
-    mk --> make
-```
+A profile declares its footprint through the `clickhouse`, `core`, `kafbat`, `hyperdx`, `otel` and `auth` keys, each overridable by its `.env` flag. Each footprint is a Compose profile:
 
 | Compose profile | Services |
 |---|---|
 | `clickhouse` | `clickhouse` |
-| `kafka-redpanda` | `kafka-redpanda` |
 | `kafka-apache` | `kafka-apache` |
+| `kafka-redpanda` | `kafka-redpanda`, `kafka-redpanda-config` |
 | `kafka-ui` | `kafka-ui` (Kafbat) |
-| `dfe` | `dlq-init`, `bearer-tokens-init`, archiver, fetcher, loader, receiver, every transform instance |
-| `core` | `dfe-engine`, `dfe-ui`, `dfe-proxy` |
-| `hyperdx` | `hyperdx`, `hyperdx-documentdb`, `hyperdx-documentdb-tls` |
+| `dfe` | `dlq-init`, `bearer-tokens-init`, the `config-check-<app>` one-shots, archiver, fetcher, loader, receiver, every transform instance |
+| `core` | `dfe-engine`, `dfe-hunt-runner`, `dfe-ui`, `dfe-proxy`, the `contract-<app>` one-shots |
+| `hyperdx` | `dfe-hyperdx`, `dfe-hyperdx-proxy`, `hyperdx-documentdb`, `hyperdx-documentdb-tls`, `dfe-dashboards` |
 | `otel` | `otel-collector` |
+| `auth` | the three `oauth2-proxy-*` gates ([auth-profile.md](auth-profile.md)) |
 
-A profile declares its whole footprint through the optional `clickhouse`, `core`,
-`kafbat`, `hyperdx` and `otel` keys, each overridable by the matching `.env` flag.
-Each service entry also names the config file it mounts, which is how one service
-gets a Kafka config and another a gRPC one without a second compose file.
+ Four limit tiers set CPU and memory ceilings ([operating](operating.md#resource-limits-four-tiers-ceilings-not-reservations)).
 
-## dfe-engine owns the schema and the topics
+Kubernetes is the primary DFE path and Compose is for small environments. Three things differ on purpose:
 
-Nothing here provisions a ClickHouse table or a Kafka topic. `dfe-engine` ships
-`/app/schemas` inside its own image, applies every object and every bootstrap
-topic from that manifest at startup, and reports healthy only once that pass
-converged. Every service that reads one waits on
-`depends_on: dfe-engine: service_healthy` -- a loader started first holds messages
-pending-schema and dead-letters them, which reads as data loss and is really start
-ordering.
+- A new source's apps start when you run `make apply`. Argo does that on Kubernetes.
+- Envoy's OIDC filters stay unconfigured, because Docker mode can't assume an issuer exists. The engine API still needs a login per route.
+- Container logs reach the collector through Docker's `fluentd` log driver and the host's CPUs are the one host metric collected ([observability](observability.md)).
 
-`dfe-schemas` rides inside the engine image, so there is no separate schema pin here and a schema change is a `dfe-engine` release. The ClickHouse service mounts only server settings from `config/clickhouse/`. A DDL file or a topic-creating step appearing in this repo is wrong by construction and `scripts/tests/test_engine_only_schema_control.py` fails the build on one.
+## Design considerations
 
-## The Kafka backend is swappable
+**Security.** The console and its Search authenticate. The receiver's HTTP listener takes only bearer tokens once `make post` has made the ingest credential. The other ingest ports, Kafbat and the metrics ports ask for no login, so arm the `auth` profile or put the stack behind a VPN, a tunnel or a firewall ([operating](operating.md)).
 
-Two brokers, mutually exclusive, chosen by `KAFKA_BACKEND` (`redpanda` default,
-`apache` opt-in). Both expose the network alias `kafka` on the same ports, so
-every config addresses `kafka:9092` and nothing downstream knows which is running.
+**Reliability.** Every app waits for dfe-engine to report healthy, which means its tables and topics exist. Before an app starts, a one-shot runs its `config-check` against the exact config it will use, so a broken config stops `make up` with the app's own error and not a restart loop.
 
-Compose interpolates every service before profiles filter anything, so
-`REDPANDA_VERSION` must still be pinned for the file to resolve on the Apache
-path -- a pin is not a deployment, but it is a remaining reference.
+**Operations.** Nothing restarts a container on its own. A change an app can't take in place is reported as `restart required: make apply SERVICES=<app>` ([per-source apps](per-source-apps.md)).
 
-## Component source repos
+**Performance.** The Compose stack is sized for one host. `DFE_SERVICE_CPUS` has a floor of 2.0 ([operating](operating.md)).
 
-Dev builds fetch source into a managed git cache, or from your own checkouts when
-`DFE_SRC_ROOT` is set -- see
-[developing.md](developing.md#where-it-looks-for-your-source).
+## Why it's built this way
 
-| Repo | Language | Role | Profile |
-|---|---|---|---|
-| `dfe-receiver` | Rust | Push ingest. HTTP `:8080` published, Vector gRPC `:6000`, OTLP, Beats and HEC commented out | `dfe` |
-| `dfe-fetcher` | Rust | Pull ingest from vendor APIs | `dfe` |
-| `dfe-loader` | Rust | Writes ClickHouse; hosts `DfeTransport/Push` | `dfe` |
-| `dfe-archiver` | Rust | Archive sink (filesystem, S3, MinIO, GCS, Azure Blob) | `dfe` |
-| `dfe-transform-elastic` | Rust | Beats and Elastic Agent pipelines compiled to Rust, one transform selected per instance by `source.name` or, in agentless mode, detected per event | `dfe` |
-| `dfe-transform-vector` | Rust | Vector.dev subprocess wrapper, Kafka to Kafka | `dfe` |
-| `dfe-transform-vrl` | Rust | Embedded VRL transform engine; deployed once per source that has a transform | `dfe` |
-| `dfe-engine` | Python | Config and schema API; the schema authority | `core` |
-| `dfe-ui` | TypeScript | Web console | `core` |
-| `dfe-hyperdx` | TypeScript | HyperDX fork. Repo and published image are both `dfe-hyperdx` | `hyperdx` |
+**Same images, same registry, same pins.** Compose is safe to deploy because it runs the exact digests Kubernetes runs, pinned from the same stack definition.
 
-`dfe-transform-splack` and `dfe-transform-wasm` have repos but no service here,
-so this stack cannot run them.
+**dfe-engine renders each app's config.** Compose runs no chart, so the engine merges each instance's overlay over the committed `config/<app>/<transport>.yaml` and writes the result to the `dfe-app-config` volume. Deployment facts stay in the committed file and nothing deployment-specific goes into the deploy repo.
 
-## Where this differs from Kubernetes
+**dfe-engine alone owns the schema and topics.** The schemas ride inside the engine image, so a schema change is an engine release and there's no schema pin here. `scripts/tests/test_engine_only_schema_control.py` fails the build on any DDL or topic step in this repo.
 
-Kubernetes is the primary DFE path. Compose is supported for small environments
-and is not co-equal -- if both would work, choose Kubernetes. What makes Compose
-safe to deploy is that it consumes the SAME image from the SAME registry, pinned
-from the same stack SSoT, so both run identical digests.
+**One transform per source.** A source with a transform stops sharing `main_land`, so only a transform reading that source's topic sees it. That matches Kubernetes, which deploys one per source definition.
 
-Three deliberate asymmetries:
+## Diagram map
 
-- **An operator applies a new source.** Both tiers run a fetcher and a transform
-  per source. On Kubernetes Argo creates the new Deployment; here the engine
-  declares the instance and reports `make apply`, which starts it.
-  After deleting a source, run `make apply` with no `SERVICES` to stop its
-  transform: the delete names no command, and the container runs until an
-  apply or a restart removes it. `make ps` warns about any it finds.
-- **No edge authentication.** Envoy fronts both tiers, but its OIDC filters stay
-  unconfigured here, because Docker mode can never assume an issuer exists. The
-  engine API still requires a login per route, which the proxy neither adds nor
-  removes. An OIDC issuer (the engine as provider, or an external IdP) would
-  front the proxy origin only, leaving ingest, machine paths, metrics and
-  datastores untouched.
-- **Self-monitoring has fewer producers.** Same chain, fewer things pushing into
-  it, and no container logs or node metrics -- those come from a daemonset on the
-  cluster. See [observability.md](observability.md).
+- Figure 1. L2 Services - DFE Compose stack, at the top of this page
+  - [L4 Detail - Loader topic choice](known-issues.md#a-_load-topic-changes-what-the-loader-reads)
+  - [L4 Detail - Loader and schema checks](troubleshooting.md#events-are-accepted-but-nothing-lands)
+  - [L4 Detail - Topic and dead-letter checks](troubleshooting.md#events-are-accepted-but-nothing-lands)
+  - [L4 Detail - One console origin](operating.md#console-origin-and-the-port-6000-listeners)
+  - [L4 Detail - Two listeners on port 6000](operating.md#console-origin-and-the-port-6000-listeners)
+  - [L4 Detail - Self-telemetry](observability.md)
+  - [L4 Detail - Profile resolution](../CONTRIBUTING.md#profile-resolution), for contributors
 
-## Related
+## What's next
 
-- [operating.md](operating.md) -- exposure, limits, secrets, persistence
-- [deploying.md](deploying.md) -- the dial, pinning, upgrades
-- [observability.md](observability.md) -- health, self-telemetry, the self test
-- [developing.md](developing.md) -- dev mode, profiles, proving the pipeline
+- Try it: [evaluating](evaluating.md).
+- Run it: [operating](operating.md), [deploying](deploying.md) and [secrets and storage](secrets-and-storage.md).
+- Every setting: [configuration](configuration.md).
+- Change dfe-docker: [developing](developing.md) and the Context section of [CONTRIBUTING.md](../CONTRIBUTING.md#context).

@@ -24,7 +24,7 @@ them as unpinned.
 
 ``DFE_STACK_REPIN_IMAGES=1`` adds the DEV CURRENCY step on top: every image we
 publish to ``ghcr.io/hyperi-io`` is repinned at its component's newest GitHub
-release, read through a logged-in ``gh`` that can see the component repos. That
+release, read through ``gh``, or anonymously where it is not installed. That
 combination is newer than any stack anyone certified. ``latest`` takes the
 release GitHub marks Latest and falls back to the newest pre-release on a repo
 that has published none; ``rc`` takes the newest release of either kind. The
@@ -38,9 +38,7 @@ Transport is EXPLICIT-LOCAL-FIRST, OCI-DEFAULT:
 1. A local dfe-infra checkout, ONLY when ``DFE_INFRA_DIR`` names one (no
    implicit sibling probe): run ``scripts/dfe-stack render --target docker
    --stack VERSION`` and read its stdout fragment.
-2. Else pull the signed OCI stack-manifest artifact
-   (``ghcr.io/hyperi-io/dfe-stack-manifest:VERSION`` via ``oras pull``) and read
-   its ``dfe-env-VERSION.txt`` member. This is the air-gap / CI path.
+2. Else resolve the OCI stack-manifest tag (``ghcr.io/hyperi-io/dfe-stack-manifest:VERSION``) to its digest, check with ``cosign verify`` that dfe-infra's release workflow signed that digest, then ``oras pull`` it by digest and read its ``dfe-env-VERSION.txt`` member. This is the air-gap / CI path. cosign and oras run from PATH, else as digest-pinned containers through docker. ``DFE_STACK_VERIFY=false`` skips the signature check and still pulls by digest.
 3. Neither available -> fail loudly. We never silently fall back to ``latest``.
 
 The rendered fragment is the source of truth for the pins. This tool only
@@ -74,10 +72,13 @@ from _common import (  # noqa: E402
 )
 from _registry import (  # noqa: E402
     DISCOVERY_WORDS,
+    OUT_DIR,
     RegistryError,
+    _is_stable,
     latest_release,
     latest_tag,
     manifest_repo,
+    oras_command,
     resolve_digest,
 )
 
@@ -90,16 +91,32 @@ from init import _create_dotenv  # noqa: E402
 # A rendered pin line: KEY=value[  # annotation]. Keys are UPPER_SNAKE ending in
 # _VERSION; only such active (non-comment) lines from the fragment are merged.
 _PIN_LINE = re.compile(r"^(?P<key>[A-Z][A-Z0-9_]*)=(?P<rest>.+)$")
+# make keeps the whitespace before an inline comment as part of the value, so no pin written to .env carries one
+_PIN_COMMENT = re.compile(r"\s+#")
+# Culvert is a VPN service dfe-infra deploys, compose runs none
+_SKIPPED_PINS = {"DFE_CULVERT_VERSION"}
 
 # Which stack the pins came from. `make modes` reports it and `VERSION ?=
 # $(DFE_STACK_VERSION)` defaults from it, so it rides in `.env` beside the pins
 # while naming a stack rather than an image.
 STACK_VERSION_KEY = "DFE_STACK_VERSION"
 
-# Opt-in for the GitHub-release repin, which needs `gh` read access to every
-# component repo and so is never part of the default `latest` / `rc` path.
+# Opt-in for the GitHub-release repin, never part of the default `latest` / `rc` path
 REPIN_ENV = "DFE_STACK_REPIN_IMAGES"
 _TRUTHY = {"1", "true", "yes", "on"}
+
+# A development branch that pins an rc sets this to 1
+PRERELEASE_PIN_VAR = "DFE_DOCKER_PRERELEASE_PIN"
+
+# dfe-infra's release workflow signs each stack manifest keyless through GitHub OIDC, so its certificate names that workflow on main. A manifest repo moved by DFE_STACK_MANIFEST_REPO names its own signer through the two overrides.
+DEFAULT_SIGNER_IDENTITY = "https://github.com/hyperi-io/dfe-infra/.github/workflows/release.yml@refs/heads/main"
+DEFAULT_SIGNER_ISSUER = "https://token.actions.githubusercontent.com"
+SIGNER_IDENTITY_ENV = "DFE_STACK_SIGNER_IDENTITY"
+SIGNER_ISSUER_ENV = "DFE_STACK_SIGNER_ISSUER"
+# cosign for a host with docker and no cosign, pinned by digest. A verifier need not match the signer's cosign version.
+COSIGN_IMAGE = "gcr.io/projectsigstore/cosign:v3.1.6@sha256:7d08ec40d6f6fd9ced81a498c367ee6d4dd90d73218f58a791f78661bdbef769"
+# `false` pulls an unverified manifest, still by digest, for a host that cannot run cosign.
+VERIFY_ENV = "DFE_STACK_VERIFY"
 
 # A compose image line for an image WE publish: the registry default is captured
 # so `.env` need not set IMAGE_REGISTRY for the repo to be known.
@@ -164,27 +181,71 @@ def _render_local(infra_dir: Path, version: str) -> str:
     return out.stdout
 
 
-def _render_oci(version: str) -> str:
-    """Pull the signed OCI stack manifest and read its .env member (air-gap path)."""
-    if shutil.which("oras") is None:
-        raise StackError(
-            "no local dfe-infra checkout found and `oras` is not installed -- "
-            "cannot pull the OCI stack manifest (set DFE_INFRA_DIR to a "
-            "dfe-infra checkout, or install oras)"
+def _setting(key: str) -> str:
+    """One stack.py setting: the environment, else .env, which `make` reads without exporting."""
+    return os.environ.get(key, "").strip() or _dotenv_values().get(key, "").strip()
+
+
+def _cosign() -> list[str]:
+    """The command that runs cosign: the one on PATH, else the pinned image through docker."""
+    if shutil.which("cosign") is not None:
+        return ["cosign"]
+    if shutil.which("docker") is not None:
+        return ["docker", "run", "--rm", COSIGN_IMAGE]
+    raise StackError(
+        "neither `cosign` nor `docker` is installed, so the stack manifest's "
+        f"signature cannot be checked -- set {VERIFY_ENV}=false to pull it unverified"
+    )
+
+
+def _verify_signature(pinned: str) -> None:
+    """Refuse a manifest the release workflow did not sign, unless verification is off."""
+    if _setting(VERIFY_ENV).lower() == "false":
+        _print(
+            msg=f"WARNING {VERIFY_ENV}=false: {pinned} is pulled without a signature check"
         )
+        return
+    cosign = _cosign()
+    identity = _setting(SIGNER_IDENTITY_ENV) or DEFAULT_SIGNER_IDENTITY
+    issuer = _setting(SIGNER_ISSUER_ENV) or DEFAULT_SIGNER_ISSUER
+    out = _run(
+        [
+            *cosign,
+            "verify",
+            "--certificate-identity",
+            identity,
+            "--certificate-oidc-issuer",
+            issuer,
+            pinned,
+        ]
+    )
+    if out.returncode != 0:
+        detail = out.stderr.strip() or out.stdout.strip()
+        raise StackError(
+            f"could not verify {pinned} against {identity}: {detail} -- set "
+            f"{VERIFY_ENV}=false to pull it unverified"
+        )
+
+
+def _render_oci(version: str) -> str:
+    """Pull the stack manifest by digest, once its signature checks, and read its .env member (air-gap path)."""
     repo = manifest_repo()
-    ref = f"{repo}:{version}"
+    pinned = f"{repo}@{resolve_digest(reference=f'{repo}:{version}')}"
+    _verify_signature(pinned)
     member = (
         os.environ.get("DFE_STACK_ENV_MEMBER", "").strip() or f"dfe-env-{version}.txt"
     )
     with tempfile.TemporaryDirectory(prefix="dfe-stack-") as tmp:
-        out = _run(["oras", "pull", "--output", tmp, ref])
+        oras = oras_command(mount=Path(tmp))
+        # Under docker the image writes to its own mount point, not the host path
+        target = OUT_DIR if oras[0] == "docker" else tmp
+        out = _run(cmd=[*oras, "pull", "--output", target, pinned])
         if out.returncode != 0:
             detail = out.stderr.strip() or out.stdout.strip()
-            raise StackError(f"oras pull {ref} failed: {detail}")
+            raise StackError(f"oras pull {pinned} failed: {detail}")
         member_path = Path(tmp) / member
         if not member_path.is_file():
-            raise StackError(f"OCI manifest {ref} has no member {member!r}")
+            raise StackError(f"OCI manifest {pinned} has no member {member!r}")
         return member_path.read_text(encoding="utf-8", errors="replace")
 
 
@@ -197,7 +258,7 @@ def _resolve_fragment(version: str) -> tuple[str, str]:
 
 
 def _parse_pins(fragment: str) -> dict[str, str]:
-    """Extract KEY -> full rendered line for every active ``*_VERSION`` pin line."""
+    """Extract KEY -> rendered line, its inline comment dropped, for every active ``*_VERSION`` pin line outside _SKIPPED_PINS."""
     pins: dict[str, str] = {}
     for raw in fragment.splitlines():
         stripped = raw.strip()
@@ -207,9 +268,10 @@ def _parse_pins(fragment: str) -> dict[str, str]:
         if not match:
             continue
         key = match.group("key")
-        if not key.endswith("_VERSION"):
+        if not (key.endswith("_VERSION")) or (key in _SKIPPED_PINS):
             continue
-        pins[key] = f"{key}={match.group('rest').strip()}"
+        value = _PIN_COMMENT.split(match.group("rest"), maxsplit=1)[0].strip()
+        pins[key] = f"{key}={value}"
     return pins
 
 
@@ -225,8 +287,7 @@ def _refuse_undigested(pins: dict[str, str]) -> None:
         key
         for key, line in pins.items()
         # The stack marker is a version string, not an image reference.
-        if key != STACK_VERSION_KEY
-        and "@sha256:" not in line.split("=", 1)[1].split("  #", 1)[0]
+        if key != STACK_VERSION_KEY and "@sha256:" not in line.split("=", 1)[1]
     )
     if bare:
         raise StackError(
@@ -280,8 +341,17 @@ def _latest_image_pins(*, prereleases: str) -> dict[str, str]:
     for key, repo in sorted(_our_image_repos().items()):
         tag = latest_release(prereleases=prereleases, repo=sources[key])
         digest = resolve_digest(reference=f"{repo}:{tag}")
-        pins[key] = f"{key}={tag}@{digest}  # {repo}, newest release of {sources[key]}"
+        pins[key] = f"{key}={tag}@{digest}"
     return pins
+
+
+def _repin_notes() -> dict[str, str]:
+    """Return, per DFE image, the repo and release source `make stack` prints beside a repinned pin."""
+    sources = _our_release_repos()
+    return {
+        key: f"  # {repo}, newest release of {sources[key]}"
+        for key, repo in _our_image_repos().items()
+    }
 
 
 def _merge_into_env(env_text: str, pins: dict[str, str]) -> str:
@@ -342,11 +412,11 @@ def _dial_pin() -> str:
 
 
 def _pin_value(*, key: str, pins: dict[str, str]) -> str:
-    """Return the value one pin line sets without its annotation, refusing a missing or undigested pin."""
+    """Return the value one pin line sets, refusing a missing or undigested pin."""
     if key not in pins:
         raise StackError(f"the stack pins no {key!r}")
     _refuse_undigested(pins={key: pins[key]})
-    return pins[key].partition("=")[2].split("  #", maxsplit=1)[0].strip()
+    return pins[key].partition("=")[2].strip()
 
 
 def _stack_version(*, requested: str) -> str:
@@ -354,6 +424,21 @@ def _stack_version(*, requested: str) -> str:
     if requested in DISCOVERY_WORDS:
         return latest_tag(prereleases=DISCOVERY_WORDS[requested], repo=manifest_repo())
     return requested
+
+
+def release_pin() -> str:
+    """Return the pinned stack, refusing anything but a release or its -fix.N re-cut unless the branch opts in.
+
+    A release builds its image and compose artefacts from this pin, so an rc here puts a candidate stack in front of everyone who runs the hero install.
+    """
+    pin = _dial_pin()
+    if not (_is_stable(version=pin)) and os.environ.get(PRERELEASE_PIN_VAR) != "1":
+        raise StackError(
+            f"{_rel_path(path=DEPLOYMENT_DIAL_TEMPLATE)!r} pins {pin}, which is no release or -fix.N re-cut of one. "
+            f"A release ships a GA stack only, and CI refuses a prerelease pin on any branch. "
+            f"A development branch sets {PRERELEASE_PIN_VAR}=1 to run the checks locally."
+        )
+    return pin
 
 
 def main() -> int:
@@ -407,10 +492,7 @@ def main() -> int:
         # A discovered set records the WORD, so a re-run refreshes rather than
         # freezing on the stack that happened to be newest at the time.
         resolved = f"  # resolved {version}" + (" + newest DFE images" if repin else "")
-        marker = {
-            STACK_VERSION_KEY: f"{STACK_VERSION_KEY}={requested}"
-            + (resolved if discover else "")
-        }
+        marker = {STACK_VERSION_KEY: f"{STACK_VERSION_KEY}={requested}"}
         merged = _merge_into_env(
             DOTENV_FILE.read_text(encoding="utf-8", errors="replace"), pins | marker
         )
@@ -421,11 +503,12 @@ def main() -> int:
                 f"{_rel_path(path=DOTENV_FILE)} (source: {source})"
             )
         )
+        notes = _repin_notes() if repin else {}
         for key in pins:
-            _print(msg=f"  {pins[key]}")
+            _print(msg=f"  {pins[key]}{notes.get(key, '')}")
         stamped = marker[STACK_VERSION_KEY]
         _print(
-            msg=f"  {stamped}"
+            msg=f"  {stamped}{resolved}"
             if discover
             else f"  {stamped}  # the stack these came from"
         )
