@@ -179,35 +179,17 @@ def _demo_container(*, repo_dir: Path) -> str:
     return name
 
 
-def _demo_free(*, applied: str | None, dry_run: bool, hop: str, repo_dir: Path) -> bool:
-    """Return whether this box's demo pack lets the update go on, either absent or old enough to stop.
-
-    `make ci` refuses a streaming pack only after `make stack` has pinned `hop`, so this runs before anything changes. A dry run only reports.
-
-    Raises:
-        UpdateError: When a streaming pack holds the update, which fails the unit so its alert fires.
-    """
-    stream = _demo_stream(repo_dir=repo_dir)
-    if stream is None:
-        return True
+def _demo_hold(*, applied: str | None, hop: str, stream: tuple[str, datetime]) -> str:
+    """Return why a streaming demo pack holds the update, empty when it is old enough to stop."""
     name, created = stream
     age = (datetime.now(UTC) - created).total_seconds() / 3600
     limit = _stop_demo_after_hours()
+    if limit is not None and age >= limit:
+        return ""
+    held = f"holding {applied!r}: the `make demo` pack is streaming ({name}, started {age:.1f} h ago), so {applied!r} -> {hop!r} waits"
     if limit is None:
-        ending = (
-            f". Run `make demo-stop`, or set {STOP_DEMO_AFTER_ENV} to stop it by age"
-        )
-    elif age < limit:
-        ending = f" until it is {limit:g} h old ({STOP_DEMO_AFTER_ENV})"
-    else:
-        if dry_run:
-            _log(message=f"dry-run: would run make demo-stop on {name}")
-        return True
-    reason = f"holding {applied!r}: the `make demo` pack is streaming ({name}, started {age:.1f} h ago), so {applied!r} -> {hop!r} waits{ending}"
-    if dry_run:
-        _log(message=f"dry-run: would be {reason}")
-        return False
-    raise UpdateError(reason)
+        return f"{held}. Run `make demo-stop`, or set {STOP_DEMO_AFTER_ENV} to stop it by age"
+    return f"{held} until it is {limit:g} h old ({STOP_DEMO_AFTER_ENV})"
 
 
 def _demo_stream(*, repo_dir: Path) -> tuple[str, datetime] | None:
@@ -708,15 +690,18 @@ def _stay(*, dry_run: bool, repo_dir: Path) -> None:
 
 
 def _stop_demo(*, applied: str | None, hop: str, repo_dir: Path) -> None:
-    """Stop the demo pack an update may stop, if one is streaming.
+    """Stop the demo pack, if one is streaming and old enough.
 
     Raises:
-        UpdateError: When a pack started since the first check holds the update, or `make demo-stop` leaves it running.
+        UpdateError: When the pack holds the update, or `make demo-stop` leaves it running.
     """
-    _demo_free(applied=applied, dry_run=False, hop=hop, repo_dir=repo_dir)
+    # One read decides, so a pack that starts after it is never the one stopped
     stream = _demo_stream(repo_dir=repo_dir)
     if stream is None:
         return
+    reason = _demo_hold(applied=applied, hop=hop, stream=stream)
+    if reason:
+        raise UpdateError(reason)
     _log(
         message=f"stopping the `make demo` pack ({stream[0]}, {STOP_DEMO_AFTER_ENV}), which the update does not restart"
     )
@@ -820,9 +805,21 @@ def _tick(*, dry_run: bool, repo_dir: Path) -> None:
                 _log(message=f"dry-run: {wait}")
                 return
             raise UpdateError(wait)
-    if not (_demo_free(applied=applied, dry_run=dry_run, hop=hop, repo_dir=repo_dir)):
-        return
+    # `make ci` refuses a streaming pack only after `make stack` has pinned `hop`, so look before anything changes
+    stream = _demo_stream(repo_dir=repo_dir)
+    reason = (
+        _demo_hold(applied=applied, hop=hop, stream=stream)
+        if stream is not None
+        else ""
+    )
+    if reason and not (dry_run):
+        raise UpdateError(reason)
     if dry_run:
+        if reason:
+            _log(message=f"dry-run: would be {reason}")
+            return
+        if stream is not None:
+            _log(message=f"dry-run: would run make demo-stop on {stream[0]}")
         _log(message=f"dry-run: would update {applied!r} -> {hop!r}")
         _log(
             message=f"dry-run: checkout refresh would {_refresh_plan(repo_dir=repo_dir)}"

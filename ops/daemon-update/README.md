@@ -33,7 +33,7 @@ Before leaving a stack the tick runs `make post`, and a failure exits non-zero w
 
 Just before `make stack`, the first step that changes what the box runs, the tick writes `.dfe-update-pending` naming the version it left, the one it moves to and the attempt. It removes the file when the update finishes. A failed `git pull` or `make init` comes before the file, changes no pin and is retried every tick. While the file is there the box counts as still on the old version, whatever `.env` says, and every tick exits non-zero. The journal line names the step that failed.
 
-The next tick tries again at once. After a second failure it waits 2 hours, then 4, 8 and 16, then tries daily. A tick inside the wait changes nothing and says when the next try is due. A retry skips the health check, which the box passed before the first try and can't pass half updated. A newer target starts the count again. The tick still reaches a newer stack through the failed one, unless an edge skips it. A box stuck on a withdrawn or broken rc is released by running `make stack` by hand, or by withdrawing that rc once a newer stack is out. An update never goes back, so with no newer stack every tick exits non-zero and names the stack the box left.
+The next tick tries again at once. After a second failure it waits 2 hours, then 4, 8 and 16, then tries daily. A tick inside the wait changes nothing and says when the next try is due. A retry skips the health check, which the box passed before the first try and can't pass half updated. A different next stack starts the count again. The tick still reaches a newer stack through the failed one, unless an edge skips it. A box stuck on a withdrawn or broken rc is released by running `make stack` by hand, or by withdrawing that rc once a newer stack is out. An update never goes back, so with no newer stack every tick exits non-zero and names the stack the box left.
 
 `make stack VERSION=X.Y.Z` by hand removes the file, so the version you pin counts as applied. Follow it with `make ci`. To try at once without pinning, delete the file.
 
@@ -55,7 +55,7 @@ Set these in a drop-in on `dfe-docker-update.service`:
 | `DFE_UPDATE_ALLOW_PRERELEASE=1`      | Also takes `-rc` stacks, as a target and as a stop on the route   |
 | `DFE_UPDATE_REQUIRE_PROOF=1`         | Waits for `make proof` to pass on a stack before leaving it       |
 | `DFE_UPDATE_STOP_DEMO_AFTER_HOURS=N` | Stops a demo pack at least N hours old before a restack           |
-| `DFE_UPDATE_WIPE_STATE=1`            | Runs `make clean` before `make ci`, once per new stack. See below |
+| `DFE_UPDATE_WIPE_STATE=1`            | Runs `make clean` before `make ci` on every try, retries included. See below |
 
 ## Following image releases
 

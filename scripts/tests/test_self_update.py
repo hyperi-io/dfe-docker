@@ -1339,6 +1339,26 @@ class TestDemoHold:
         assert "demo-stop" not in ran
         assert applied == []
 
+    def test_a_demo_that_starts_mid_update_is_never_stopped_without_the_setting(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        def stream(*, repo_dir: Path) -> tuple[str, datetime] | None:
+            reads.append(1)
+            if len(reads) < starts_on:
+                return None
+            return _DEMO_NAME, datetime.now(UTC)
+
+        repo = _checkout(applied="2.2.0-rc.13", tmp_path=tmp_path)
+        for starts_on in (2, 3):
+            reads = []
+            _discover(latest="2.2.0-rc.14", monkeypatch=monkeypatch)
+            ran = _fake_post(monkeypatch=monkeypatch)
+            monkeypatch.setattr(name="_demo_stream", target=self_update, value=stream)
+
+            _main(dry_run=False, monkeypatch=monkeypatch, repo=repo)
+
+            assert "demo-stop" not in ran
+
 
 class TestDemoStream:
     @pytest.mark.parametrize(
