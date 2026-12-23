@@ -12,12 +12,14 @@
 import argparse
 import heapq
 import json
+import math
 import os
 import subprocess
 import sys
 import tempfile
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -54,6 +56,9 @@ STATE_FILENAME = ".dfe-stack-applied"
 # The stack-manifest member naming every stack and the upgrade edges between them
 GRAPH_MEMBER = "dfe-upgrade-graph.json"
 REQUIRE_PROOF_ENV = "DFE_UPDATE_REQUIRE_PROOF"
+STOP_DEMO_AFTER_ENV = "DFE_UPDATE_STOP_DEMO_AFTER_HOURS"
+# The longest a repeatedly failing update waits before the next try
+_RETRY_CAP_HOURS = 24
 _STATUS_ARGS = ("status", "--porcelain", "--untracked-files=no")
 _TRUE_VALUES = {"1", "true", "yes"}
 
@@ -101,11 +106,35 @@ class Graph:
     withdrawn: frozenset[str]
 
 
+@dataclass(frozen=True, slots=True)
+class Pending:
+    """An update this updater started and has not finished.
+
+    Attributes:
+        source: The stack the box last finished on, None on a first install.
+        target: The stack the update moves to.
+        attempts: How many times it has been started.
+        last_try: When the last attempt started.
+        images: The images to remove once it finishes.
+    """
+
+    source: str | None
+    target: str
+    attempts: int
+    last_try: datetime
+    images: tuple[str, ...]
+
+
 def _applied_version(*, repo_dir: Path) -> str | None:
     """Return the stack this box runs, None on a first install.
 
     That is the DFE_STACK_VERSION `make stack` last wrote to .env, by this updater or by hand, the value the proof records its pass against. A discovery word names no stack, so a box with one, or with no .env, falls back to the state file.
+
+    An unfinished update outranks both, because `make stack` writes .env before the update is done. `make stack` by hand removes its record.
     """
+    pending = _read_pending(repo_dir=repo_dir)
+    if pending is not None:
+        return pending.source
     dotenv = repo_dir / DOTENV_FILE.name
     if dotenv.is_file():
         values = _parse_dotenv(
@@ -117,19 +146,76 @@ def _applied_version(*, repo_dir: Path) -> str | None:
     return _recorded_version(path=repo_dir / STATE_FILENAME)
 
 
-def _apply(*, repo_dir: Path, version: str) -> None:
-    """Refresh the checkout, then init, pin and start the version.
+def _apply(*, pending: "Pending", repo_dir: Path, version: str) -> None:
+    """Pin and start the version on a checkout already refreshed.
 
-    `make clean` follows the pin because compose cannot run `down -v` on an unpinned tree, and follows the refresh so the compose file naming the volumes is the new version's own.
+    `make clean` follows the pin because compose cannot run `down -v` on an unpinned tree. `pending` goes on record just before the pin, the first change to what the box runs, so a killed run is on record too.
     """
-    _refresh_checkout(repo_dir=repo_dir)
-    targets = [["init"], ["stack", f"VERSION={version}"]]
+    _write_pending(pending=pending, repo_dir=repo_dir)
+    targets = [["stack", f"VERSION={version}"]]
     if _flag_set(name="DFE_UPDATE_WIPE_STATE"):
         _log(message="DFE_UPDATE_WIPE_STATE is set, deleting every volume first")
         targets.append(["clean"])
     targets.append(["ci"])
     for target in targets:
         _make(repo_dir=repo_dir, target=target)
+
+
+def _demo_container(*, repo_dir: Path) -> str:
+    """Return the name `make demo` gives its stream container in this checkout."""
+    target = "print-demo-container"
+    result = subprocess.run(
+        ["make", "--silent", "--no-print-directory", target],
+        capture_output=True,
+        check=False,
+        cwd=repo_dir,
+        encoding="utf-8",
+        errors="replace",
+        text=True,
+    )
+    name = result.stdout.strip()
+    if result.returncode != 0 or not (name):
+        raise UpdateError(f"'make {target}' failed: {result.stderr.strip()!r}")
+    return name
+
+
+def _demo_hold(*, applied: str | None, hop: str, stream: tuple[str, datetime]) -> str:
+    """Return why a streaming demo pack holds the update, empty when it is old enough to stop."""
+    name, created = stream
+    age = (datetime.now(UTC) - created).total_seconds() / 3600
+    limit = _stop_demo_after_hours()
+    if limit is not None and age >= limit:
+        return ""
+    held = f"holding {applied!r}: the `make demo` pack is streaming ({name}, started {age:.1f} h ago), so {applied!r} -> {hop!r} waits"
+    if limit is None:
+        return f"{held}. Run `make demo-stop`, or set {STOP_DEMO_AFTER_ENV} to stop it by age"
+    return f"{held} until it is {limit:g} h old ({STOP_DEMO_AFTER_ENV})"
+
+
+def _demo_stream(*, repo_dir: Path) -> tuple[str, datetime] | None:
+    """Return the running `make demo` stream container and when it was created, None when none runs."""
+    name = _demo_container(repo_dir=repo_dir)
+    listed = _docker(
+        args=(
+            "ps",
+            "--quiet",
+            "--filter",
+            "status=running",
+            "--filter",
+            f"name=^{name}$",
+        ),
+        repo_dir=repo_dir,
+    )
+    if listed.returncode != 0:
+        raise UpdateError(f"docker ps failed: {listed.stderr.strip()!r}")
+    if not (listed.stdout.split()):
+        return None
+    created = _docker(
+        args=("inspect", "--format", "{{.Created}}", name), repo_dir=repo_dir
+    )
+    if created.returncode != 0:
+        raise UpdateError(f"docker inspect {name} failed: {created.stderr.strip()!r}")
+    return name, datetime.fromisoformat(created.stdout.strip())
 
 
 def _docker(*, args: Sequence[str], repo_dir: Path) -> subprocess.CompletedProcess:
@@ -276,7 +362,8 @@ def _make(*, repo_dir: Path, target: Sequence[str]) -> None:
     """Run one make target with its output going straight to the journal."""
     command = " ".join(("make", *target))
     _log(message=f"running: {command}")
-    result = subprocess.run(["make", *target], check=False, cwd=repo_dir)
+    env = {**os.environ, stack.UPDATE_RUNNING_ENV: "1"}
+    result = subprocess.run(["make", *target], check=False, cwd=repo_dir, env=env)
     if result.returncode != 0:
         raise UpdateError(f"{command!r} failed (exit {result.returncode})")
 
@@ -432,6 +519,30 @@ def _prune_images(*, previous: set[str], repo_dir: Path) -> None:
     _log(message=f"removed {removed} image(s) the previous pin used")
 
 
+def _read_pending(*, repo_dir: Path) -> Pending | None:
+    """Return the unfinished update on record, None when there is none.
+
+    Raises:
+        UpdateError: When the record cannot be read, since guessing would take a half updated box as current.
+    """
+    path = repo_dir / stack.UPDATE_PENDING_NAME
+    if not (path.is_file()):
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        return Pending(
+            attempts=int(raw["attempts"]),
+            images=tuple(raw["images"]),
+            last_try=datetime.fromisoformat(raw["last_try"]),
+            source=raw["source"],
+            target=raw["target"],
+        )
+    except (KeyError, TypeError, ValueError) as error:
+        raise UpdateError(
+            f"{path} is unreadable ({error!r}). Run `make stack VERSION=<stack>` and `make ci` by hand, which removes it"
+        ) from error
+
+
 def _recorded_version(*, path: Path) -> str | None:
     """Return the version a one-line record file names, None when there is none."""
     if not (path.is_file()):
@@ -471,6 +582,14 @@ def _refresh_plan(*, repo_dir: Path) -> str:
     if dirty.stdout.strip():
         return "refuse, the checkout has uncommitted changes to tracked files"
     return "run git pull --ff-only"
+
+
+def _retry_after(*, pending: Pending) -> datetime:
+    """Return when an unfinished update may be tried again: at once after one failure, then 2, 4, 8 and 16 hours, then daily."""
+    hours = 0
+    if pending.attempts > 1:
+        hours = min(2 ** min(pending.attempts - 1, 5), _RETRY_CAP_HOURS)
+    return pending.last_try + timedelta(hours=hours)
 
 
 def _route(
@@ -548,13 +667,63 @@ def _stack_images(*, repo_dir: Path) -> set[str]:
 
 
 def _stay(*, dry_run: bool, repo_dir: Path) -> None:
-    """Keep the stack this box runs, fast-forwarding the checkout unless it is a dry run."""
+    """Keep the stack this box runs, fast-forwarding the checkout unless it is a dry run.
+
+    Raises:
+        UpdateError: When an update off that stack is unfinished, since the box no longer runs it whole.
+    """
+    pending = _read_pending(repo_dir=repo_dir)
+    if pending is not None:
+        reason = f"the newest stack this VM may take is {pending.source!r}, the one it left for {pending.target!r}, and an update never goes back"
+        if dry_run:
+            _log(message=f"dry-run: {reason}")
+            return
+        raise UpdateError(
+            f"{reason}. Run `make stack VERSION=<stack>` and `make ci` by hand"
+        )
     if dry_run:
         plan = _refresh_plan(repo_dir=repo_dir)
         _log(message=f"dry-run: already current, checkout refresh would {plan}")
         return
     _refresh_checkout(repo_dir=repo_dir)
     _log(message="already current, checkout refreshed")
+
+
+def _stop_demo(*, applied: str | None, hop: str, repo_dir: Path) -> None:
+    """Stop the demo pack, if one is streaming and old enough.
+
+    Raises:
+        UpdateError: When the pack holds the update, or `make demo-stop` leaves it running.
+    """
+    # One read decides, so a pack that starts after it is never the one stopped
+    stream = _demo_stream(repo_dir=repo_dir)
+    if stream is None:
+        return
+    reason = _demo_hold(applied=applied, hop=hop, stream=stream)
+    if reason:
+        raise UpdateError(reason)
+    _log(
+        message=f"stopping the `make demo` pack ({stream[0]}, {STOP_DEMO_AFTER_ENV}), which the update does not restart"
+    )
+    _make(repo_dir=repo_dir, target=["demo-stop"])
+    if _demo_stream(repo_dir=repo_dir) is not None:
+        raise UpdateError(f"`make demo-stop` left {stream[0]} running")
+
+
+def _stop_demo_after_hours() -> float | None:
+    """Return the age a demo pack must reach before an update stops it, None when it never does."""
+    raw = os.environ.get(STOP_DEMO_AFTER_ENV, "").strip()
+    if not (raw):
+        return None
+    try:
+        hours = float(raw)
+    except ValueError:
+        hours = math.nan
+    if not (math.isfinite(hours) and hours >= 0):
+        raise UpdateError(
+            f"{STOP_DEMO_AFTER_ENV} is {raw!r}, not a number of hours from 0 up"
+        )
+    return hours
 
 
 def _target(*, allow_prerelease: bool, repo: str) -> tuple[str, str]:
@@ -600,6 +769,10 @@ def _tick(*, dry_run: bool, repo_dir: Path) -> None:
         if applied == latest:
             _stay(dry_run=dry_run, repo_dir=repo_dir)
             return
+    pending = _read_pending(repo_dir=repo_dir)
+    # A withdrawn stack is never a stop, so an update that failed onto one moves on from it
+    if pending is not None and _norm(version=pending.target) in graph.withdrawn:
+        applied = pending.target
     if applied and _is_downgrade(applied=applied, target=latest):
         _log(
             message=f"refusing {applied!r} -> {latest!r}: the newest stack this VM may take is older than the one it runs"
@@ -616,12 +789,37 @@ def _tick(*, dry_run: bool, repo_dir: Path) -> None:
         )
         if hop is None:
             return
-        if not (
+        # A half updated stack cannot pass its self test, and it passed before the first try
+        if pending is None and not (
             _health_check(applied=applied, dry_run=dry_run, hop=hop, repo_dir=repo_dir)
         ):
             return
         pin = hop
+    attempts = 1
+    if pending is not None and pending.target == hop:
+        attempts = pending.attempts + 1
+        due = _retry_after(pending=pending)
+        if datetime.now(UTC) < due:
+            wait = f"update {applied!r} -> {hop!r} has failed {pending.attempts} times, next try after {due:%Y-%m-%dT%H:%MZ}"
+            if dry_run:
+                _log(message=f"dry-run: {wait}")
+                return
+            raise UpdateError(wait)
+    # `make ci` refuses a streaming pack only after `make stack` has pinned `hop`, so look before anything changes
+    stream = _demo_stream(repo_dir=repo_dir)
+    reason = (
+        _demo_hold(applied=applied, hop=hop, stream=stream)
+        if stream is not None
+        else ""
+    )
+    if reason and not (dry_run):
+        raise UpdateError(reason)
     if dry_run:
+        if reason:
+            _log(message=f"dry-run: would be {reason}")
+            return
+        if stream is not None:
+            _log(message=f"dry-run: would run make demo-stop on {stream[0]}")
         _log(message=f"dry-run: would update {applied!r} -> {hop!r}")
         _log(
             message=f"dry-run: checkout refresh would {_refresh_plan(repo_dir=repo_dir)}"
@@ -632,10 +830,29 @@ def _tick(*, dry_run: bool, repo_dir: Path) -> None:
             )
         return
 
-    _log(message=f"updating {applied!r} -> {hop!r}")
+    _log(message=f"updating {applied!r} -> {hop!r}, attempt {attempts}")
     previous = _previous_images(repo_dir=repo_dir)
-    _apply(repo_dir=repo_dir, version=pin)
+    if pending is not None:
+        previous |= set(pending.images)
+    record = Pending(
+        attempts=attempts,
+        images=tuple(sorted(previous)),
+        last_try=datetime.now(UTC),
+        source=applied,
+        target=hop,
+    )
+    try:
+        # A checkout that cannot move must not cost the box its demo
+        _refresh_checkout(repo_dir=repo_dir)
+        _make(repo_dir=repo_dir, target=["init"])
+        _stop_demo(applied=applied, hop=hop, repo_dir=repo_dir)
+        _apply(pending=record, repo_dir=repo_dir, version=pin)
+    except UpdateError as error:
+        raise UpdateError(
+            f"update {applied!r} -> {hop!r} failed on attempt {attempts}: {error}"
+        ) from error
     state_path.write_text(f"{hop}\n", encoding="utf-8", newline="\n")
+    (repo_dir / stack.UPDATE_PENDING_NAME).unlink(missing_ok=True)
     _log(message=f"updated to {hop!r}")
     _prune_images(previous=previous, repo_dir=repo_dir)
 
@@ -668,6 +885,15 @@ def _upgrade_graph(*, repo: str, version: str) -> Graph:
     return _parse_graph(text=text, where=pinned)
 
 
+def _write_pending(*, pending: Pending, repo_dir: Path) -> None:
+    """Replace the unfinished update record in one step."""
+    path = repo_dir / stack.UPDATE_PENDING_NAME
+    scratch = path.with_name(f"{path.name}.tmp")
+    record = asdict(pending) | {"last_try": pending.last_try.isoformat()}
+    scratch.write_text(f"{json.dumps(record)}\n", encoding="utf-8", newline="\n")
+    scratch.replace(path)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -689,6 +915,12 @@ def main() -> int:
                 )
                 return 0
             _tick(dry_run=False, repo_dir=_REPO_ROOT)
+            # A tick that moved nowhere must not report a half updated box as healthy
+            pending = _read_pending(repo_dir=_REPO_ROOT)
+            if pending is not None:
+                raise UpdateError(
+                    f"the update {pending.source!r} -> {pending.target!r} is still unfinished. `make stack VERSION=<stack>` and `make ci` by hand settle it"
+                )
     except (RegistryError, UpdateError) as error:
         _log(message=f"error: {error}")
         return 1

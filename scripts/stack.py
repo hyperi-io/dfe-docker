@@ -100,6 +100,10 @@ _SKIPPED_PINS = {"DFE_CULVERT_VERSION"}
 # $(DFE_STACK_VERSION)` defaults from it, so it rides in `.env` beside the pins
 # while naming a stack rather than an image.
 STACK_VERSION_KEY = "DFE_STACK_VERSION"
+# The daemon updater's record of an update it has started and not finished, beside .env
+UPDATE_PENDING_NAME = ".dfe-update-pending"
+# Set on the updater's own make runs, which keep that record
+UPDATE_RUNNING_ENV = "DFE_UPDATE_RUNNING"
 
 # Opt-in for the GitHub-release repin, never part of the default `latest` / `rc` path
 REPIN_ENV = "DFE_STACK_REPIN_IMAGES"
@@ -184,6 +188,21 @@ def _render_local(infra_dir: Path, version: str) -> str:
 def _setting(key: str) -> str:
     """One stack.py setting: the environment, else .env, which `make` reads without exporting."""
     return os.environ.get(key, "").strip() or _dotenv_values().get(key, "").strip()
+
+
+def _clear_pending_update() -> None:
+    """Drop the updater's unfinished update record, because a pin made by hand is what the box now runs."""
+    if os.environ.get(UPDATE_RUNNING_ENV):
+        return
+    record = DOTENV_FILE.parent / UPDATE_PENDING_NAME
+    try:
+        record.unlink()
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        _print(msg=f"warning: could not remove {_rel_path(path=record)}: {error}")
+        return
+    _print(msg="cleared the daemon updater's unfinished update record")
 
 
 def _cosign() -> list[str]:
@@ -497,6 +516,7 @@ def main() -> int:
             DOTENV_FILE.read_text(encoding="utf-8", errors="replace"), pins | marker
         )
         write_dotenv(path=DOTENV_FILE, text=merged)
+        _clear_pending_update()
         _print(
             msg=(
                 f"Pinned {len(pins)} image version(s) for stack {version} into "
