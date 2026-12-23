@@ -530,7 +530,7 @@ The DFE images are published from the component repos and `make stack` pins each
 - `ghcr.io/hyperi-io/dfe-transform-vrl`
 - `ghcr.io/hyperi-io/dfe-ui`
 
-This repo publishes `ghcr.io/hyperi-io/dfe-docker`, the image that sets up a folder and the compose files under its `compose`, `demo` and `demo-<pack>` tags. The third-party images are `clickhouse/clickhouse-server`, `apache/kafka`, `docker.redpanda.com/redpandadata/redpanda`, `ghcr.io/kafbat/kafka-ui`, `envoyproxy/envoy`, `otel/opentelemetry-collector-contrib`, `ghcr.io/documentdb/documentdb/documentdb-local` and `quay.io/oauth2-proxy/oauth2-proxy`. `docker-compose.yml` names each with the variable that pins it.
+This repo publishes `ghcr.io/hyperi-io/dfe-docker`, the image that sets up a folder and the compose files under its `compose`, `demo` and `demo-<pack>` tags. The third-party images are `clickhouse/clickhouse-server`, `apache/kafka`, `redpandadata/redpanda`, `ghcr.io/kafbat/kafka-ui`, `envoyproxy/envoy`, `otel/opentelemetry-collector-contrib`, `ghcr.io/documentdb/documentdb/documentdb-local` and `quay.io/oauth2-proxy/oauth2-proxy`. `docker-compose.yml` names each with the variable that pins it.
 
 
 ## Related
