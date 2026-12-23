@@ -242,7 +242,7 @@ define newline
 
 endef
 
-# The console's dfe-hyperdx embed goes with dfe-hyperdx, auth or not, keeping the console's line. dfe-proxy's own reset drops both and a second key would be duplicate YAML
+# The console's dfe-hyperdx embed goes with dfe-hyperdx, auth or not, keeping the console's line. dfe-proxy's own reset drops both and a second key would be duplicate YAML. dfe-ui is told of no embed it can't load
 EMBED_UNPUBLISHED := $(if $(filter dfe-proxy,$(UNPUBLISHED)),,$(HYPERDX_GATED))
 
 ifneq ($(strip $(UNPUBLISHED))$(EMBED_UNPUBLISHED),)
@@ -250,6 +250,9 @@ ifneq ($(strip $(UNPUBLISHED))$(EMBED_UNPUBLISHED),)
     $(foreach service,$(UNPUBLISHED),$(file >> .tmp/docker-compose.unpublish.yml,  $(service):$(newline)    ports: !reset []))
     ifneq ($(EMBED_UNPUBLISHED),)
         $(file >> .tmp/docker-compose.unpublish.yml,  dfe-proxy:$(newline)    ports: !override$(newline)      - $${DFE_UI_BIND_HOST:-127.0.0.1}:$${DFE_UI_PORT:-3000}:8080)
+    endif
+    ifneq ($(HYPERDX_GATED),)
+        $(file >> .tmp/docker-compose.unpublish.yml,  dfe-ui:$(newline)    environment:$(newline)      HYPERDX_PORT: "")
     endif
     $(eval $(call chain_fragment,.tmp/docker-compose.unpublish.yml))
 endif

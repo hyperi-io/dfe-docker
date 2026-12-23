@@ -6,7 +6,7 @@
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 
-"""The two halves of the dfe-hyperdx control surface, as a profile resolves them.
+"""The two halves of the dfe-hyperdx control surface, and the console's embed, as a profile resolves them.
 
 The engine drives dfe-hyperdx's team, connections and sources over a token it signs
 itself, so it has to know dfe-hyperdx is there; dfe-hyperdx has to verify that token
@@ -15,7 +15,7 @@ console never gets its dfe-hyperdx view, and the engine answers 503 `hyperdx_abs
 Its session signing key comes from `make init`, or the fork signs with a key
 published upstream; so does its token encryption key, in a format it parses.
 
-Read the way compose reads it: the `.tmp/profile.mk` values resolve_profile writes for a profile, expanded over the `${NAME:-default}` forms docker-compose.yml uses.
+Read the way compose reads it: the `.tmp/profile.mk` values resolve_profile writes for a profile, expanded over the `${NAME:-default}` and `${NAME:+value}` forms docker-compose.yml uses.
 """
 
 import re
@@ -28,6 +28,7 @@ import post
 import resolve_profile
 from _common import COMPOSE_FILE, RENDERED_PROFILES, REPO_ROOT
 
+_CONSOLE_SERVICE = "dfe-ui"
 _ENGINE_SERVICE = "dfe-engine"
 _HYPERDX_SERVICE = "dfe-hyperdx"
 _SESSION_KEY = "EXPRESS_SESSION_SECRET"
@@ -39,7 +40,7 @@ _HEX_AES256 = re.compile(r"[0-9a-f]{64}")
 _IN_STACK_HYPERDX = "http://dfe-hyperdx:8000"
 _JWKS_URL = "http://dfe-engine:8000/.well-known/jwks.json"
 
-_INTERPOLATION = re.compile(r"\$\{([A-Z0-9_]+):-([^{}]*)\}")
+_INTERPOLATION = re.compile(r"\$\{([A-Z0-9_]+):([-+])([^{}]*)\}")
 
 # Every key a profile resolution must decide for itself, whatever the developer's
 # own environment says.
@@ -94,9 +95,14 @@ def _service_environment(*, service: str) -> dict[str, str]:
 
 
 def _expand(*, template: str, values: dict[str, str]) -> str:
-    """Resolve `${NAME:-default}` innermost first, as compose interpolates it."""
+    """Resolve `${NAME:-default}` and `${NAME:+value}` innermost first, as compose interpolates them."""
     while (match := _INTERPOLATION.search(template)) is not None:
-        replacement = values.get(match.group(1), "").strip() or match.group(2)
+        name, operator, word = match.groups()
+        value = values.get(name, "").strip()
+        if operator == "-":
+            replacement = value or word
+        else:
+            replacement = word if value else ""
         template = template[: match.start()] + replacement + template[match.end() :]
     return template
 
@@ -137,6 +143,12 @@ def _engine_hyperdx(*, exports: dict[str, str]) -> tuple[str, str]:
     )
 
 
+def _console_hyperdx_port(*, exports: dict[str, str]) -> str:
+    """Return the embed port dfe-ui receives, which it reads as dfe-hyperdx being there."""
+    environment = _service_environment(service=_CONSOLE_SERVICE)
+    return _expand(template=environment["HYPERDX_PORT"], values=exports)
+
+
 @pytest.mark.parametrize("profile", RENDERED_PROFILES)
 def test_every_profile_points_the_engine_at_its_hyperdx(
     dotenv: Path, monkeypatch: pytest.MonkeyPatch, profile: str, tmp_path: Path
@@ -144,6 +156,9 @@ def test_every_profile_points_the_engine_at_its_hyperdx(
     exports = _exports(monkeypatch=monkeypatch, profile=profile, tmp_path=tmp_path)
 
     assert _engine_hyperdx(exports=exports) == ("true", _IN_STACK_HYPERDX)
+    assert _console_hyperdx_port(exports=exports) == "8091"
+    moved = {**exports, "DFE_HYPERDX_EMBED_PORT": "18091"}
+    assert _console_hyperdx_port(exports=moved) == "18091"
 
 
 def test_the_operator_toggle_moves_the_engine_with_the_containers(
@@ -162,6 +177,10 @@ def test_the_operator_toggle_moves_the_engine_with_the_containers(
 
     assert _HYPERDX_SERVICE not in exports["DFE_SERVICES"].split()
     assert _engine_hyperdx(exports=exports) == ("false", "")
+    assert _console_hyperdx_port(exports=exports) == ""
+    # A port left in .env must not bring the console's HyperDX views back
+    moved = {**exports, "DFE_HYPERDX_EMBED_PORT": "18091"}
+    assert _console_hyperdx_port(exports=moved) == ""
 
 
 def test_hyperdx_does_not_start_without_core(
@@ -177,6 +196,7 @@ def test_hyperdx_does_not_start_without_core(
 
     assert _HYPERDX_SERVICE not in exports["DFE_SERVICES"].split()
     assert _engine_hyperdx(exports=exports) == ("false", "")
+    assert _console_hyperdx_port(exports=exports) == ""
 
 
 def test_an_external_hyperdx_is_the_one_the_engine_is_given(

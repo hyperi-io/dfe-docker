@@ -542,7 +542,8 @@ services:
       - path: env/ui.env
         required: false
     environment:
-      HYPERDX_PORT: ${DFE_HYPERDX_EMBED_PORT:-8091}
+      # Empty unless dfe-hyperdx runs, because dfe-ui offers its views on any value
+      HYPERDX_PORT: ${DFE_HYPERDX_RESOLVED_BASE_URL:+${DFE_HYPERDX_EMBED_PORT:-8091}}
       INTERNAL_API_URL: http://dfe-engine:8000
       NEXTAUTH_URL: ${DFE_EXTERNAL_ORIGIN:-http://localhost}:${DFE_UI_PORT:-3000}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${DFE_OTEL_EXPORTER_HTTP_ENDPOINT:-}
