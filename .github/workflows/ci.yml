@@ -134,6 +134,9 @@ jobs:
           # .git/config where any later step could read it.
           persist-credentials: false
 
+      - name: Pull Docker Hub images through Google's public mirror
+        uses: ./.github/actions/hub-mirror
+
       # hadolint gates on error severity and lints the shell inside RUN through
       # ShellCheck. Warnings such as DL3008 print without failing, and the reason
       # sits in the Dockerfile.
