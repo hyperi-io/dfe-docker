@@ -32,7 +32,7 @@ dfe apps config-put dfe-receiver default \
 make apply SERVICES=dfe-receiver
 ```
 
-Plain syslog has no handshake to authenticate at, so the receiver refuses to start the UDP and TCP listeners without `accept_unauthenticated`. Port 514 is not published, so only containers on the stack's network can reach it. Take syslog from other machines by adding `514:514/tcp` and `514:514/udp` to dfe-receiver's `ports` in `docker-compose.yml`, and hold the senders to your own networks with `config.server.ip_filter`.
+Plain syslog has no handshake to authenticate at, so the receiver refuses to start the UDP and TCP listeners without `accept_unauthenticated`. Port 514 is not published, so only containers on the stack's network can reach it. Take syslog from other machines by setting `DFE_RECEIVER_SYSLOG_TCP_PORT` and `DFE_RECEIVER_SYSLOG_UDP_PORT` to `514` in `.env` and running `make apply SERVICES=dfe-receiver`. Hold the senders to your own networks with `config.server.ip_filter`.
 
 Now send four lines. Each sender runs in a throwaway container on the receiver's network, so `127.0.0.1:514` is the receiver.
 

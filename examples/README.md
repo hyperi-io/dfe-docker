@@ -24,12 +24,12 @@ Each directory here gets one common source into a local DFE and shows you the ro
 
 ## Before any of them
 
-The Beats and AWS examples and `make demo` parse with dfe-transform-elastic, so run the `single-kafka` profile. The rest work on any profile. [evaluating.md](../docs/evaluating.md) covers what each of these does, and `make up` ends with the self test, where `PASS` means data moves.
+The Beats and AWS examples and `make demo` parse with dfe-transform-elastic, so run the `single` profile. The rest work on any profile. [evaluating.md](../docs/evaluating.md) covers what each of these does, and `make up` ends with the self test, where `PASS` means data moves.
 
 ```bash
 make init
 make stack VERSION=X.Y.Z
-echo 'DFE_PROFILE=single-kafka' >> .env
+echo 'DFE_PROFILE=single' >> .env
 make up
 ```
 
@@ -37,7 +37,7 @@ Every example defines its source with the `dfe` CLI inside the engine container.
 
 ```bash
 dfe() { docker exec dfe-engine dfe "$@"; }
-dfe login --url http://localhost:8000 --username admin --password "$(sed -n 's/^DFE_AUTH_LOCAL_ADMIN_PASSWORD=//p' .env)"
+dfe login --url http://localhost:8000 --username admin --password "$(sed -n 's/^DFE_ENGINE_AUTH_LOCAL_ADMIN_PASSWORD=//p' env/engine.env)"
 ```
 
 Rows are read straight out of ClickHouse:

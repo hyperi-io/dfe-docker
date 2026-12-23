@@ -10,7 +10,7 @@ Copyright: (c) 2026 HYPERI PTY LIMITED
 
 # Elastic Beats
 
-A real Filebeat ships eight lines of nginx access log to dfe-receiver's Lumberjack listener, the protocol Beats already speak. The source matches on `data_stream.dataset`, the field every Elastic integration stamps, so dfe-transform-elastic runs Elastic's own nginx pipeline and the rows land in `dfe.nginx-access` with ECS columns. Start the stack on `single-kafka` and log the CLI in first, as [the examples README](../README.md) shows.
+A real Filebeat ships eight lines of nginx access log to dfe-receiver's Lumberjack listener, the protocol Beats already speak. The source matches on `data_stream.dataset`, the field every Elastic integration stamps, so dfe-transform-elastic runs Elastic's own nginx pipeline and the rows land in `dfe.nginx-access` with ECS columns. Start the stack on `single` and log the CLI in first, as [the examples README](../README.md) shows.
 
 The source is the catalogue's `nginx-access` entry, on the Beats intake. Any other entry works the same way, and `dfe sources catalogue list` shows each one with the dataset it matches.
 
@@ -125,7 +125,7 @@ Filebeat sends to one output at a time, so the choice is where that output point
 
 An Elastic Agent integration stamps `data_stream.dataset` itself. A plain Filebeat input or module does not, which is what the `add_fields` processor in [filebeat.yml](filebeat.yml) is for.
 
-Shipping from other machines needs the `5044` line under dfe-receiver's `ports` in `docker-compose.yml` uncommented, and the name they dial added to the receiver certificate's `subjectAltName`.
+Shipping from other machines needs `DFE_RECEIVER_BEATS_PORT=5044` in `.env`, `make apply SERVICES=dfe-receiver`, and the name they dial added to the receiver certificate's `subjectAltName`.
 
 To tear it down, remove Filebeat and the source, and put the listener back to its defaults. The table and its rows stay until `make clean`. Then delete the three `DFE_BEATS_TLS_` lines from `env/receiver.env`, and `certs/beats/` once you are done with it.
 

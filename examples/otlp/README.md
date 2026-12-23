@@ -19,7 +19,7 @@ dfe apps config-put dfe-receiver default --changes '{"config.otlp.enabled": true
 make apply SERVICES=dfe-receiver
 ```
 
-It listens for gRPC on 4317 and HTTP on 4318. Neither port is published, so only containers on the stack's network reach them. Take OTLP from other machines by uncommenting the 4317 and 4318 lines under dfe-receiver's `ports` in `docker-compose.yml`.
+It listens for gRPC on 4317 and HTTP on 4318. Neither port is published, so only containers on the stack's network reach them. Take OTLP from other machines by setting `DFE_RECEIVER_OTLP_GRPC_PORT=4317` and `DFE_RECEIVER_OTLP_HTTP_PORT=4318` in `.env` and running `make apply SERVICES=dfe-receiver`.
 
 Then the table. The receiver turns each log record into the fields HyperDX reads, such as `ServiceName`, `SeverityText` and `Body`. This schema picks four of them, and the source claims every record from the `checkout` service.
 

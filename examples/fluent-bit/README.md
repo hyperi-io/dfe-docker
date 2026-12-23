@@ -20,7 +20,7 @@ dfe apps config-put dfe-receiver default \
 make apply SERVICES=dfe-receiver
 ```
 
-A Forward frame carries no credential, so the receiver refuses to start the listener unless it either demands client certificates or is told to accept any client. Port 24224 is not published, so only containers on the stack's network reach it, and that is the only place `accept_unauthenticated` belongs. Before you add `24224:24224` to dfe-receiver's `ports` in `docker-compose.yml`, switch to client certificates the way [the Beats example](../beats/README.md) does, with the `config.fluent.tls` keys in place of `config.lumberjack.tls`.
+A Forward frame carries no credential, so the receiver refuses to start the listener unless it either demands client certificates or is told to accept any client. The receiver's Forward port has no key that publishes it, so only containers on the stack's network reach it. That is the only place `accept_unauthenticated` belongs.
 
 Then the table. The schema names the fields each log line carries, and the source claims every record Fluent Bit tagged `inventory`.
 
@@ -67,7 +67,7 @@ docker exec dfe-clickhouse clickhouse-client --query "
 
 `_timestamp` is the `timestamp` field from each line. The parser in [fluent-bit.yaml](fluent-bit.yaml) leaves it in the record on purpose, and DFE reads the event time from there. Lines without one take the time they were loaded.
 
-Already running Fluent Bit? Add the `forward` output from [fluent-bit.yaml](fluent-bit.yaml) beside the outputs you have, naming your receiver's address and matching the tags you want in DFE. Every output whose `match` fits a record gets a copy of it.
+Already running Fluent Bit in a container on this host? Join it to the stack's network and add the `forward` output from [fluent-bit.yaml](fluent-bit.yaml) beside the outputs you have, naming `dfe-receiver` and matching the tags you want in DFE. Every output whose `match` fits a record gets a copy of it.
 
 ## Tear it down
 

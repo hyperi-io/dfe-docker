@@ -10,7 +10,7 @@ Copyright: (c) 2026 HYPERI PTY LIMITED
 
 # AWS logs through the fetcher
 
-Nothing pushes here. dfe-fetcher calls the AWS APIs on a schedule with a read-only key, and each source gets its own fetcher and transform container. CloudTrail comes from `LookupEvents`, which covers the last 90 days of management events in any account with no trail to set up. CloudWatch Logs comes from `FilterLogEvents` on a log group you name. Start the stack on `single-kafka` and log the CLI in first, as [the examples README](../README.md) shows.
+Nothing pushes here. dfe-fetcher calls the AWS APIs on a schedule with a read-only key, and each source gets its own fetcher and transform container. CloudTrail comes from `LookupEvents`, which covers the last 90 days of management events in any account with no trail to set up. CloudWatch Logs comes from `FilterLogEvents` on a log group you name. Start the stack on `single` and log the CLI in first, as [the examples README](../README.md) shows.
 
 You need an IAM user with an access key and nothing more than read. For these two sources that is `cloudtrail:LookupEvents` and `logs:FilterLogEvents`. [dfe-fetcher's AWS guide](https://github.com/hyperi-io/dfe-fetcher/blob/main/docs/cloud-setup/aws.md) has the full policy and the other services it reads.
 
