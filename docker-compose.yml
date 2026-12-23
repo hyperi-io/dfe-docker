@@ -44,6 +44,7 @@ services:
       - ./config/clickhouse/system-logs.xml:/etc/clickhouse-server/config.d/dfe-system-logs.xml:ro
       - ./config/clickhouse/merge-memory.xml:/etc/clickhouse-server/config.d/dfe-merge-memory.xml:ro
       - ./config/clickhouse/disk-reserve.xml:/etc/clickhouse-server/config.d/dfe-disk-reserve.xml:ro
+      - ./config/clickhouse/default-profile.xml:/etc/clickhouse-server/users.d/dfe-default-profile.xml:ro
     healthcheck:
       test: ["CMD-SHELL", "clickhouse-client --password \"$$CLICKHOUSE_PASSWORD\" --query \"SELECT 1 FROM system.databases WHERE name = '\"$$CLICKHOUSE_DB\"'\""]
       interval: 5s
