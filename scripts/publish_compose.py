@@ -18,7 +18,7 @@ Each is generated, never edited. The tree the dfe-docker image carries is copied
 - every bind mount of a file in the tree becomes a compose config with the file inline, `$` escaped, at the same target. The engine's env/ directory, which nothing outside a checkout reads, is dropped with the setting that names it. The collector's host /proc goes and it reads its own, which shows the host's CPUs.
 - no secret ships. Every environment value holding one the scratch install minted leaves the file and a secrets-init one-shot (scripts/secrets_init.py) mints it on the host at first start into the stack's own volume. Each service that read one gets a directory of that volume holding only its own, read-only and either a shell that sources its env file before it execs the image's own command or, for the collector, which has no shell, its config's file provider.
 - every published port binds to 127.0.0.1 and no profile, env_file or other interpolation is left. `-f oci://` asks only about the chosen-login and feed variables below. Its default answer carries on.
-- the admin's issued password is minted like the rest and `docker compose -f oci://... run --rm secrets-init login` prints it. A person may choose the admin's name and password with DFE_ADMIN_NAME and DFE_ADMIN_PASSWORD in the shell that runs `up`. They and DFE_SRC_REMOTE on demo-feed (a mirror or authenticated remote for its transform fetch) are the only interpolations the file keeps, and nothing else in it reads the shell. The broker's memory limit is the size the scratch install resolved, because `docker compose publish` rejects a variable in a limit. A host that must raise it passes a second compose file (docs/evaluating.md).
+- the admin's issued password is minted like the rest and `docker compose -f oci://... run --rm secrets-init login` prints it. A person may choose the admin's name and password with DFE_ADMIN_NAME and DFE_ADMIN_PASSWORD in the shell that runs `up`. They and DFE_SRC_REMOTE on demo-feed (a mirror or authenticated remote for its transform fetch) are the only interpolations the file keeps, and nothing else in it reads the shell. A memory limit is a fixed number, because `docker compose publish` rejects a variable in one. The Redpanda broker's is 8G, a ceiling over the host's kernel reserve, and every other limit is the size the scratch install resolved. A host that must raise one passes a second compose file (docs/evaluating.md).
 
 The stack file is project `dfe`. The demo file is that model with the intake's transform instance declared, its own project `dfe-demo` and containers prefixed `demo-`, plus the demo overlay: one-shots that seed its sources and console through scripts/demo_seed.py, the syslog stream `make demo` runs and the archive pruner. dfe-receiver, dfe-fetcher and the instance start once the sources exist. Each file tells the engine which per-source instances it runs (DFE_ENGINE_DEPLOYMENT_HOSTED_INSTANCES), none for the stack file, so a source needing any other is refused at save. secrets-init and the demo's helpers run the dfe-docker image --image names.
 
@@ -74,6 +74,9 @@ from _common import (  # noqa: E402
 STACK_PROJECT = "dfe"
 STACK_FILE = "dfe.yaml"
 DEFAULT_IMAGE = installer.DEFAULT_IMAGE
+BROKER_SERVICE = "kafka-redpanda"
+# A published file takes no limit from the shell, so its broker ceiling has to cover the host's kernel reserve (vm.min_free_kbytes).
+PUBLISHED_BROKER_MEMORY = str(8 * 1024**3)
 LOOPBACK = "127.0.0.1"
 BREAKGLASS_PASSWORD_KEY = "DFE_ENGINE_AUTH_BREAKGLASS_PASSWORD"
 ENGINE_SERVICE = "dfe-engine"
@@ -995,6 +998,13 @@ def minted_secrets(*, tree: Path) -> dict[str, str]:
     return found
 
 
+def _with_memory_limit(*, deploy: Mapping, memory: str) -> dict:
+    """A copy of one service's deploy block with its memory limit set to `memory`."""
+    resources = deploy.get("resources", {})
+    limits = {**resources.get("limits", {}), "memory": memory}
+    return {**deploy, "resources": {**resources, "limits": limits}}
+
+
 def published(*, container_prefix: str, model: Mapping, name: str, tree: Path) -> dict:
     """The model as a file a host with only Docker can run: no bind mount, no profile, loopback ports, project `name`."""
     tree = tree.resolve()
@@ -1015,6 +1025,10 @@ def published(*, container_prefix: str, model: Mapping, name: str, tree: Path) -
                 for key, value in service["deploy"].items()
                 if key != "placement"
             }
+        if service_name == BROKER_SERVICE and "deploy" in service:
+            service["deploy"] = _with_memory_limit(
+                deploy=service["deploy"], memory=PUBLISHED_BROKER_MEMORY
+            )
         if "container_name" in service:
             service["container_name"] = f"{container_prefix}{service['container_name']}"
         volumes, mounted, env_dir = _service_mounts(

@@ -167,10 +167,16 @@ class TestPublished:
         }
 
     @pytest.mark.parametrize(
-        "service", ["kafka-redpanda", "kafka-apache", "clickhouse"]
+        ("service", "expected"),
+        [
+            # Above any kernel reserve up to 7 GiB, so redpanda/start.sh keeps --memory
+            pytest.param("kafka-redpanda", "8589934592", id="kafka-redpanda"),
+            pytest.param("kafka-apache", BROKER_BYTES, id="kafka-apache"),
+            pytest.param("clickhouse", BROKER_BYTES, id="clickhouse"),
+        ],
     )
-    def test_a_memory_limit_stays_the_size_compose_resolved(
-        self, tmp_path: Path, service: str
+    def test_a_memory_limit_is_fixed_in_the_file(
+        self, tmp_path: Path, service: str, expected: str
     ) -> None:
         tree = _tree(root=tmp_path)
         model = _model(tree=tree)
@@ -183,7 +189,9 @@ class TestPublished:
         )
 
         limits = published["services"][service]["deploy"]["resources"]["limits"]
-        assert limits["memory"] == BROKER_BYTES
+        assert limits["memory"] == expected
+        resolved = model["services"][service]["deploy"]["resources"]["limits"]
+        assert resolved["memory"] == BROKER_BYTES
 
     def test_a_bound_directory_becomes_one_config_per_file(
         self, tmp_path: Path

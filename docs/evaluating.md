@@ -87,7 +87,7 @@ The volume keeps the login, so a later `up` with neither variable set leaves it 
 
 ## Raising the broker's memory
 
-A published file fixes the broker's memory limit at `2560M` because `docker compose publish` rejects a variable in a limit. The broker gets that limit less the host's `vm.min_free_kbytes` reserve, so a host with a large reserve can leave it under the 512M floor and the broker refuses to start. Its log names the figure as `DFE_BROKER_MEMORY`. Put that figure in `memory` in a file called `broker-memory.yaml` and add the file after the published one on every `up`, or the broker is recreated at `2560M`:
+A published file fixes the broker's memory limit at `8G`. It is a ceiling and not a reservation: the broker's own allocation stays at `1G`. The broker gets the limit less the host's `vm.min_free_kbytes` reserve, so it starts with its full `1G` on a host that reserves up to 7G. A host reserving more leaves it less, and under 512M the broker refuses to start. Its log names the figure as `DFE_BROKER_MEMORY`. Put that figure in `memory` in a file called `broker-memory.yaml` and add the file after the published one on every `up`, or the broker is recreated at `8G`:
 
 ```yaml
 services:
@@ -95,7 +95,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 5G
+          memory: 12G
 ```
 
 ```bash
