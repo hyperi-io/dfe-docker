@@ -179,17 +179,6 @@ jobs:
       - name: Pull Docker Hub images through Google's public mirror
         uses: ./.github/actions/hub-mirror
 
-      # The demo clones dfe-transform-elastic, which is private, so the demo container gets a read token through DFE_SRC_REMOTE.
-      - name: Mint a read token for the demo's transform fetch
-        id: demo-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ vars.CI_TOOLS_APP_CLIENT_ID }}
-          private-key: ${{ secrets.CI_TOOLS_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: dfe-transform-elastic
-          permission-contents: read
-
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -295,7 +284,8 @@ jobs:
       - name: Run the demo and take it out again
         timeout-minutes: 15
         env:
-          DFE_SRC_REMOTE: https://x-access-token:${{ steps.demo-token.outputs.token }}@github.com/hyperi-io
+          # Resolves nowhere, so a demo that fetches the replay script fails
+          DFE_SRC_REMOTE: https://fetch.invalid
         run: |
           export PATH="$DOCKER_ONLY"
           cd "$WORK/default"
@@ -370,17 +360,6 @@ jobs:
       - name: Pull Docker Hub images through Google's public mirror
         uses: ./.github/actions/hub-mirror
 
-      # The demo-feed service clones dfe-transform-elastic, which is private, through DFE_SRC_REMOTE.
-      - name: Mint a read token for the demo's transform fetch
-        id: demo-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ vars.CI_TOOLS_APP_CLIENT_ID }}
-          private-key: ${{ secrets.CI_TOOLS_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: dfe-transform-elastic
-          permission-contents: read
-
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -391,7 +370,7 @@ jobs:
         uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
 
       - name: Build the image
-        run: docker build --file docker/dfe-docker.Dockerfile --build-arg "IMAGE=$IMAGE" --tag "$IMAGE" .
+        run: docker build --file docker/dfe-docker.Dockerfile --build-arg "IMAGE=$IMAGE" --build-arg "STACK=$(python3 scripts/quickstart_json.py --print-stack)" --tag "$IMAGE" .
 
       # The image is local, so its digest is the one finding allowed. --dry-run runs the release's `docker compose publish` over each file and pushes nothing. A field it can't decode fails this step.
       - name: Generate, check and dry-run publish the files
@@ -411,7 +390,8 @@ jobs:
         timeout-minutes: 25
         working-directory: ${{ env.COMPOSE_DIR }}
         env:
-          DFE_SRC_REMOTE: https://x-access-token:${{ steps.demo-token.outputs.token }}@github.com/hyperi-io
+          # Resolves nowhere, so a demo that fetches the replay script fails
+          DFE_SRC_REMOTE: https://fetch.invalid
         run: |
           docker compose -f "$FILE" pull --quiet --ignore-pull-failures
           # The hunt floors are checked against the captured polls, never against what a live feed carries at the time
