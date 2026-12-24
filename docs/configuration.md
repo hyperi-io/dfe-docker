@@ -355,12 +355,12 @@ Compose sets these on the engine itself:
 | `DFE_ENGINE_APP_CONTRACT_DIR` | Where the contracts land, empty where no config renders |
 | `DFE_ENGINE_DEPLOYMENT_APP_CONFIG_BASE_DIR`, `DFE_ENGINE_DEPLOYMENT_APP_CONFIG_DIR` | The ConfigMap stand-in. Empty turns the writer off |
 | `DFE_ENGINE_DEPLOYMENT_APP_ENV_DIR` | Where the `custom.env` files land, on the read-write `./env` mount |
+| `DFE_ENGINE_DEPLOYMENT_PROFILE`, `DFE_ENGINE_PROFILE` | The tier name, which seeds its default app instances. The second is for an older dfe-engine |
 | `DFE_ENGINE_DEPLOYMENT_TARGET` | `docker`, which names `make creds` on the login page |
 | `DFE_ENGINE_ENV` | Under `production` the engine will not start without real auth. `.env` can set it |
 | `DFE_ENGINE_GITOPS_LOCAL_PATH` | The deploy repo, on the config volume |
 | `DFE_ENGINE_HUNTS_DIR`, `DFE_ENGINE_HUNTS_RULES_DIR` | Hunts and rules, in the deploy repo's tree with or without a repo, because that is the part dfe-hunt-runner mounts |
 | `DFE_ENGINE_HYPERDX_BASE_URL`, `DFE_ENGINE_HYPERDX_ENABLED` | Follow the footprint, like the dfe-hyperdx containers |
-| `DFE_ENGINE_PROFILE` | The tier name, which seeds its default app instances |
 | `DFE_ENGINE_SECRETS_PATH` | On the config volume, so the JWT key survives a recreate |
 | `DFE_ENGINE_STACK_IMAGES` | Every DFE app image the stack runs, by digest. The stack the console shows is the published one these match, with `DFE_STACK_VERSION` as the offline fallback |
 | `DFE_ENGINE_STACK_VERSION`, `DFE_ENGINE_UI_VERSION` | The certified stack and the console version, for the console footer. The second is the UI pin without its digest |
