@@ -184,7 +184,7 @@ A profile declares its footprint through the `clickhouse`, `core`, `kafbat`, `hy
 | Compose profile | Services |
 |---|---|
 | `clickhouse` | `clickhouse` |
-| `kafka-apache` | `kafka-apache` |
+| `kafka-apache` | `kafka-apache`, `kafka-apache-init` |
 | `kafka-redpanda` | `kafka-redpanda`, `kafka-redpanda-config` |
 | `kafka-ui` | `kafka-ui` (Kafbat) |
 | `dfe` | `dlq-init`, `bearer-tokens-init`, the `config-check-<app>` one-shots, archiver, fetcher, loader, receiver, every transform instance |

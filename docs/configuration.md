@@ -215,8 +215,8 @@ Compose maps them onto scalo's `version_check.enabled` and `version_check.send_i
 | `KAFKA_ADVERTISED_HOST`                          | Name the host listener advertises to clients off this box. Set it with `DFE_BIND_HOST=0.0.0.0` | `localhost`                                                         |
 | `KAFKA_BACKEND`                                  | Kafka backend for `kafka` transport profiles                                         | `redpanda`                                                          |
 | `KAFKA_PLAINTEXT_HOST_PORT`                      | Kafka plaintext host port (host-facing)                                              | `19092`                                                             |
-| `APACHE_KAFKA_VERSION`                           | Version of Apache Kafka to use                                                       | none - `make stack` pins it from the DFE stack SSoT and unset is a hard-fail                |
 | `REDPANDA_VERSION`                               | Version of Redpanda to use                                                           | none - `make stack` pins it from the DFE stack SSoT and unset is a hard-fail                |
+| `STRIMZI_KAFKA_VERSION`                          | Apache Kafka image version, which `make stack` sets from the DFE stack SSoT once it has one | pinned in `docker-compose.yml`                                                              |
 | `REDPANDA_LICENSE`                               | Beta, untested against a paid licence. A Redpanda Enterprise licence string: set, the broker keeps Redpanda's default Enterprise features under it ([broker](broker.md)) | -                                                                   |
 | `REDPANDA_MEMORY`                                | Memory for the Redpanda broker (Seastar reserves this up front), `redpanda/start.sh` lowers it to what the container limit leaves after the host's `vm.min_free_kbytes` | `1G`                                                                |
 | `REDPANDA_MIN_FREE_BYTES`                        | Free disk the broker keeps. Below it the broker refuses writes, so ClickHouse on the same disk keeps room | `5368709120` |
@@ -532,7 +532,7 @@ The DFE images are published from the component repos and `make stack` pins each
 - `ghcr.io/hyperi-io/dfe-transform-vrl`
 - `ghcr.io/hyperi-io/dfe-ui`
 
-This repo publishes `ghcr.io/hyperi-io/dfe-docker`, the image that sets up a folder and the compose files under its `compose`, `demo` and `demo-<pack>` tags. The third-party images are `clickhouse/clickhouse-server`, `apache/kafka`, `redpandadata/redpanda`, `ghcr.io/kafbat/kafka-ui`, `envoyproxy/envoy`, `otel/opentelemetry-collector-contrib`, `ghcr.io/documentdb/documentdb/documentdb-local` and `quay.io/oauth2-proxy/oauth2-proxy`. The compose files name each with the variable that pins it.
+This repo publishes `ghcr.io/hyperi-io/dfe-docker`, the image that sets up a folder and the compose files under its `compose`, `demo` and `demo-<pack>` tags. The third-party images are `clickhouse/clickhouse-server`, `quay.io/strimzi/kafka`, `redpandadata/redpanda`, `ghcr.io/kafbat/kafka-ui`, `envoyproxy/envoy`, `otel/opentelemetry-collector-contrib`, `ghcr.io/documentdb/documentdb/documentdb-local` and `quay.io/oauth2-proxy/oauth2-proxy`. The compose files name each with the variable that pins it.
 
 
 ## Related

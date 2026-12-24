@@ -47,7 +47,7 @@ Every path an image declares a VOLUME gets a named volume, so a down and up neve
 |---|---|
 | `clickhouse-data` | The ClickHouse warehouse (`/var/lib/clickhouse`) |
 | `kafka-apache-data` / `kafka-redpanda-data` | Broker log and offsets, per backend |
-| `kafka-apache-secrets` / `kafka-apache-config` | Apache Kafka's TLS and property-file inputs, empty unless a deployment supplies them |
+| `kafka-apache-secrets` / `kafka-apache-config` | Apache Kafka's keystores (`/etc/kafka/secrets`, named by full path in `KAFKA_SSL_KEYSTORE_LOCATION`) and property files (`/mnt/shared/config`), empty unless a deployment supplies them |
 | `archiver-data` | dfe-archiver output (`/var/lib/dfe-archiver/archive`) |
 | `dlq-spool` | Shared dead-letter spool (`/var/spool/dfe`) |
 | `fetcher-cursors` | dfe-fetcher cursors (`/var/lib/dfe-fetcher`), one directory for the one fetcher |

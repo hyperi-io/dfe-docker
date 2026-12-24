@@ -202,11 +202,11 @@ def test_named_volumes_and_binds_both_count_as_mounted():
 
 def test_a_listed_service_missing_from_the_stack_fails_rather_than_passing():
     config = _every_image_volume_mounted()
-    del config["services"]["kafka-apache"]
+    del config["services"]["kafka-redpanda"]
 
     failures = check_compose._unmounted_image_volume_failures(config=config)
 
-    assert failures == ["kafka-apache: in _IMAGE_VOLUMES but not in the stack"]
+    assert failures == ["kafka-redpanda: in _IMAGE_VOLUMES but not in the stack"]
 
 
 def _table_images() -> tuple[dict[str, str], dict[str, frozenset[str]]]:
@@ -261,16 +261,15 @@ def test_a_service_missing_from_the_table_whose_image_declares_a_volume_fails():
 
 def test_a_path_the_table_lists_and_the_image_does_not_declare_fails():
     images, declared = _table_images()
-    declared["kafka-apache:pinned"] = frozenset({"/var/lib/kafka/data"})
+    declared["kafka-redpanda:pinned"] = frozenset()
 
     failures, _, _ = check_compose._image_volume_drift(
         images=images, inspect=declared.get
     )
 
     assert failures == [
-        f"kafka-apache: _IMAGE_VOLUMES lists {path}, which kafka-apache:pinned does "
-        "not declare -- drop the stale entry"
-        for path in ("/etc/kafka/secrets", "/mnt/shared/config")
+        "kafka-redpanda: _IMAGE_VOLUMES lists /var/lib/redpanda/data, which "
+        "kafka-redpanda:pinned does not declare -- drop the stale entry"
     ]
 
 
