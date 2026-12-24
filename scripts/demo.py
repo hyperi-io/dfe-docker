@@ -36,6 +36,7 @@ import subprocess
 import sys
 import time
 import typing
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import quote
@@ -461,6 +462,18 @@ def _delete_source(*, base: str, name: str, token: str) -> None:
         )
     if status != 404:
         _print(msg=f"deleted source {name!r}")
+
+
+def _delete_sources(*, base: str, names: Sequence[str], token: str) -> None:
+    """Delete each source, newest first, and raise once every one was tried if the engine refused any."""
+    refused = []
+    for name in reversed(names):
+        try:
+            _delete_source(base=base, name=name, token=token)
+        except DemoError as error:
+            refused.append(str(error))
+    if refused:
+        raise DemoError(" and ".join(refused))
 
 
 def _await_ready(*, instance: str) -> None:
@@ -1404,11 +1417,16 @@ def _remove_pack(*, args: argparse.Namespace, manifest: dict) -> None:
                     msg=f"WARNING the demo's hunts and rules were not removed: {error}"
                 )
             if _container(service=HYPERDX_SERVICE):
-                _print(
-                    msg=f"removed {_remove_console(token=token)} console dashboard(s) and saved search(es)"
-                )
-            for name in reversed(manifest["sources"]):
-                _delete_source(base=base, name=name, token=token)
+                try:
+                    _print(
+                        msg=f"removed {_remove_console(token=token)} console dashboard(s) and saved search(es)"
+                    )
+                except (*ENGINE_FAULTS, DemoError) as error:
+                    _print(
+                        msg=f"WARNING the demo's console objects were not all removed, because {error}. "
+                        f"Run `make demo-stop` again"
+                    )
+            _delete_sources(base=base, names=manifest["sources"], token=token)
             deleted = True
         except (*ENGINE_FAULTS, DemoError, SeedError) as error:
             _print(

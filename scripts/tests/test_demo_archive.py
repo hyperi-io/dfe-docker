@@ -20,7 +20,13 @@ import pytest
 
 import demo
 import demo_seed
-from _common import DEMO_PACK_NAME, REPO_ROOT, demo_pack_dir, demo_pack_names
+from _common import (
+    DEMO_PACK_NAME,
+    IN_STACK_KEY,
+    REPO_ROOT,
+    demo_pack_dir,
+    demo_pack_names,
+)
 
 pytestmark = pytest.mark.usefixtures("engine_python_here")
 
@@ -491,7 +497,7 @@ class TestInstalledSources:
 
 
 class _Engine:
-    """A loopback dfe-engine that answers DELETE: 409 for `refused`, 204 for a path it holds and 404 for any other."""
+    """A loopback dfe-engine that answers DELETE as the real one does: 409 for `refused`, 200 for a source it holds, 204 for a hunt or rule it holds and 404 for any other."""
 
     def __init__(self) -> None:
         self.asked: list[str] = []
@@ -511,7 +517,7 @@ def engine() -> Iterator[_Engine]:
                 status = 409
             elif self.path in state.held:
                 state.held.remove(self.path)
-                status = 204
+                status = 200 if self.path.startswith("/sources/") else 204
             else:
                 status = 404
             self.send_response(status)
@@ -569,3 +575,18 @@ class TestRemoveHunts:
         assert lines[0].startswith(f"WARNING hunt '{refused}' not removed")
         assert lines[1:] == [f"deleted rule '{p.rsplit('/', 1)[-1]}'" for p in rules]
         assert engine.asked == [*hunts, *rules]
+
+
+def test_a_refused_source_delete_does_not_keep_the_sources_after_it(
+    engine: _Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(IN_STACK_KEY, "true")
+    engine.held = {"/sources/first", "/sources/second", "/sources/third"}
+    engine.refused = "/sources/second"
+
+    with pytest.raises(demo.DemoError, match="'second' returned HTTP 409"):
+        demo._delete_sources(
+            base=engine.url, names=["first", "second", "third"], token="t"
+        )
+
+    assert engine.held == {"/sources/second"}

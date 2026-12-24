@@ -182,7 +182,7 @@ It needs a profile that runs dfe-transform-elastic per source, which is `single`
 git clone https://github.com/hyperi-io/dfe-docker && cd dfe-docker
 make demo                      # 20 lines a second over TCP, until you stop it or the receiver restarts
 make demo DEMO_RATE=100        # replaces a running stream with a faster one
-make demo-stop                 # removes the whole demo, as do `make down`, `up`, `ci` and `dev`
+make demo-stop                 # removes the demo, as do `make down`, `up`, `ci` and `dev`
 ```
 
 The demo is one set of pieces, listed in [`resources/demo/demo.json`](../resources/demo/demo.json). `make demo` installs all of it and `make demo-stop` removes all of it but the last two rows. A re-run replaces the pieces and never duplicates them, and a piece that fails to install takes the rest out again. `make up` installs none of it.
