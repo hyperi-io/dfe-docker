@@ -22,6 +22,7 @@ come out the other. Everything else can wait.
 - make, git and Python 3 (standard library only), for a clone. Nothing under "With only Docker" needs them
 - Network access to `ghcr.io/hyperi-io`, where the images are public and pull with no login
 - About 2.5 GB of RAM free: that is the default stack at idle. Its memory limits are sized for a 16 GB box, see [configuration](configuration.md)
+- 8 GiB of memory for Docker to run the demo, which CI holds the published demo to. Docker Desktop's default is half the host's memory, so a 16 GB laptop has it. On Windows with WSL 2, WSL sets the limit
 
 ## With only Docker
 
