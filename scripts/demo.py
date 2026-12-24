@@ -36,6 +36,7 @@ import subprocess
 import sys
 import time
 import typing
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import quote
@@ -75,6 +76,7 @@ from post import (  # noqa: E402
     ENGINE_SERVICE,
     TARGET_DB,
     TARGET_TABLE,
+    _api_delete_json,
     _api_get_json,
     _api_post_json,
     _decoded,
@@ -181,7 +183,7 @@ CURSOR_STORAGE = (
 ARCHIVE_TOOL = DEMO_DIR / "archive.py"
 ARCHIVE_ROOT = "/a"
 MANIFEST_FILE = DEMO_DIR / "demo.json"
-# The sources this checkout's demo created, which is all `make demo-stop` deletes, so a source of the same name that someone else made is never taken out by `make down`
+# The sources this checkout's demo created, which are all the sources `make demo-stop` deletes. It deletes the pack's hunts, rules and console objects only while this record lists one, so `make down` never takes out someone else's object of the same name where no demo ran
 INSTALLED_FILE = FETCH_ROOT / "installed.json"
 CONSOLE_DIR = DEMO_DIR / "console"
 # dfe-hyperdx's API as dfe-engine reaches it, which accepts the engine's own token. Everything the pack puts in the console is a plain, deletable object whose name starts with CONSOLE_PREFIX
@@ -460,6 +462,20 @@ def _delete_source(*, base: str, name: str, token: str) -> None:
         )
     if status != 404:
         _print(msg=f"deleted source {name!r}")
+
+
+def _delete_sources(*, base: str, names: Sequence[str], token: str) -> None:
+    """Delete each source, newest first, and raise once every one was tried if any was not deleted."""
+    failed = []
+    for name in reversed(names):
+        try:
+            _delete_source(base=base, name=name, token=token)
+        except DemoError as error:
+            failed.append(str(error))
+        except ENGINE_FAULTS as error:
+            failed.append(f"deleting source {name!r} failed: {error}")
+    if failed:
+        raise DemoError(" and ".join(failed))
 
 
 def _await_ready(*, instance: str) -> None:
@@ -1369,8 +1385,14 @@ def _keep_failure_files() -> None:
 
 
 def _remove_pack(*, args: argparse.Namespace, manifest: dict) -> None:
-    """Take everything the demo put in out again: the stream, the pruner, the sources, the console objects, the cursors and the archived objects. A step that cannot be done warns, and the rest still run."""
+    """Take what the demo put in out again: the stream, the pruner, the hunts and rules, the sources, the console objects, the cursors and the archived objects. A step that cannot be done warns, and the rest still run.
+
+    The setup org and its account stay, because without them the console opens on its setup wizard.
+    """
     manifest = {**manifest, "sources": _installed_sources(manifest=manifest)}
+    # `_run` writes the record before it creates anything, so it also covers an install that failed part way
+    installed = bool(manifest["sources"])
+    stayed = False
     _stop_stream(container=args.container)
     _stop_stream(container=args.pruner)
     cursors = _cursor_storage()
@@ -1392,24 +1414,45 @@ def _remove_pack(*, args: argparse.Namespace, manifest: dict) -> None:
             _load_dotenv()
             base = _engine_base()
             token = _session(base=base).token
-            if _container(service=HYPERDX_SERVICE):
-                _print(
-                    msg=f"removed {_remove_console(token=token)} console dashboard(s) and saved search(es)"
-                )
-            for name in reversed(manifest["sources"]):
-                _delete_source(base=base, name=name, token=token)
+            if installed:
+                try:
+                    lines = remove_hunts(base=base, root=DEMO_DIR, token=token)
+                except DemoError as error:
+                    lines = [
+                        f"WARNING the demo's hunts and rules were not removed: {error}"
+                    ]
+                for line in lines:
+                    _print(msg=line)
+                stayed = any(line.startswith("WARNING") for line in lines)
+            if installed and _container(service=HYPERDX_SERVICE):
+                try:
+                    _print(
+                        msg=f"removed {_remove_console(token=token)} console dashboard(s) and saved search(es)"
+                    )
+                except (*ENGINE_FAULTS, DemoError) as error:
+                    stayed = True
+                    _print(
+                        msg=f"WARNING the demo's console objects were not all removed, because {error}. "
+                        f"Run `make demo-stop` again"
+                    )
+            _delete_sources(base=base, names=manifest["sources"], token=token)
             deleted = True
         except (*ENGINE_FAULTS, DemoError, SeedError) as error:
             _print(
                 msg=f"WARNING the demo's sources were not all removed, because {error}. "
-                f"Run `make demo-stop` again once the stack is up"
+                f"Fix what that names, then run `make demo-stop` again"
             )
     if deleted:
         try:
             _apply(dev=args.dev, environ=dict(os.environ), services=[])
         except DemoError as error:
             _print(msg=f"WARNING {error}")
-        INSTALLED_FILE.unlink(missing_ok=True)
+        if stayed:
+            _print(
+                msg="WARNING run `make demo-stop` again to remove what the warnings above name"
+            )
+        else:
+            INSTALLED_FILE.unlink(missing_ok=True)
         if cursors is not None:
             # Files are `<instance_id>.<source>...`, the id is the app name
             _docker(
@@ -2027,6 +2070,30 @@ def refusal(*, per_source_apps: list[str], renders: bool) -> str:
             f"(DFE_PROFILE in .env), which runs it per source"
         )
     return ""
+
+
+def remove_hunts(*, base: str, root: Path, token: str) -> list[str]:
+    """Delete a pack's hunts and then its rules, returning one line per object deleted and a WARNING line per one that stayed.
+
+    Hunts go first because the engine may refuse to delete a rule a hunt names. One the engine lacks is already gone.
+    """
+    loaded = pack_hunts(root=root)
+    lines = []
+    for kind, objects in (("hunts", loaded.hunts), ("rules", loaded.rules)):
+        route = KINDS[kind].route
+        noun = KINDS[kind].noun
+        for name, _ in objects:
+            url = f"{base}{route}/{quote(safe='', string=name)}"
+            status, answer = _engine_call(
+                call=functools.partial(_api_delete_json, token=token, url=url)
+            )
+            if status in (200, 202, 204):
+                lines.append(f"deleted {noun} {name!r}")
+            elif status != 404:
+                lines.append(
+                    f"WARNING {noun} {name!r} not removed: deleting it got HTTP {status}: {answer}"
+                )
+    return lines
 
 
 def row_gains(
