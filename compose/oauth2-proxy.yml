@@ -9,6 +9,7 @@
 
 services:
   oauth2-proxy:
+    image: quay.io/oauth2-proxy/oauth2-proxy:${DFE_OAUTH2_PROXY_VERSION:-v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048}
     extends: {file: limits.yml, service: limits-sidecar}
     profiles: ["auth"]
     restart: unless-stopped

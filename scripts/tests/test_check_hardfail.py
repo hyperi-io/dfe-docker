@@ -6,9 +6,9 @@
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 
-"""Every `image:` in docker-compose.yml resolves to a digest.
+"""Every `image:` in docker-compose.yml and its part files resolves to a digest.
 
-The hard-fail run beside this proves an unpinned stack aborts, but compose stops at the FIRST missing variable, so it says nothing about the images behind it. These cases pin the shapes instead: which references the reader accepts, which it refuses, and that the committed file is clean.
+The hard-fail run beside this proves an unpinned stack aborts, but compose stops at the FIRST missing variable, so it says nothing about the images behind it. These cases pin the shapes instead: which references the reader accepts, which it refuses, and that the committed files are clean.
 """
 
 from pathlib import Path
@@ -19,17 +19,36 @@ import check_hardfail
 
 
 def _compose(tmp_path: Path, monkeypatch, body: str) -> None:
-    """Point the checker at a compose file carrying `body`."""
+    """Point the checker at a compose file carrying `body`, with no part files."""
     path = tmp_path / "docker-compose.yml"
     path.write_text(f"services:\n{body}", encoding="utf-8", newline="\n")
     monkeypatch.setattr(check_hardfail, "COMPOSE_FILE", path)
+    monkeypatch.setattr(check_hardfail, "COMPOSE_PART_FILES", (), raising=False)
 
 
 _DIGEST = "@sha256:" + "a" * 64
 
 
-def test_the_committed_compose_file_has_no_undigested_image() -> None:
+def test_the_committed_compose_files_have_no_undigested_image() -> None:
     assert check_hardfail._undigested_images() == []
+
+
+def test_an_image_in_a_part_file_is_held_to_the_same_rule(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _compose(tmp_path, monkeypatch, "  kafka: {}\n")
+    part = tmp_path / "compose" / "oauth2-proxy.yml"
+    part.parent.mkdir()
+    part.write_text(
+        "services:\n  proxy:\n    image: quay.io/oauth2-proxy:v7.15.4\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    monkeypatch.setattr(check_hardfail, "COMPOSE_PART_FILES", (part,), raising=False)
+
+    assert check_hardfail._undigested_images() == [
+        "compose/oauth2-proxy.yml:3: quay.io/oauth2-proxy:v7.15.4"
+    ]
 
 
 def test_a_mandatory_pin_is_accepted(tmp_path: Path, monkeypatch) -> None:
