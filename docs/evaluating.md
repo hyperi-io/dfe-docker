@@ -185,7 +185,7 @@ make demo DEMO_RATE=100        # replaces a running stream with a faster one
 make demo-stop                 # removes the whole demo, as do `make down`, `up`, `ci` and `dev`
 ```
 
-The demo is one set of pieces, listed in [`resources/demo/demo.json`](../resources/demo/demo.json). `make demo` installs all of it and `make demo-stop` removes all of it. A re-run replaces the pieces and never duplicates them, and a piece that fails to install takes the rest out again. `make up` installs none of it.
+The demo is one set of pieces, listed in [`resources/demo/demo.json`](../resources/demo/demo.json). `make demo` installs all of it and `make demo-stop` removes all of it but the last two rows. A re-run replaces the pieces and never duplicates them, and a piece that fails to install takes the rest out again. `make up` installs none of it.
 
 | Piece | Where | What it is |
 |-------|-------|------------|
@@ -193,6 +193,8 @@ The demo is one set of pieces, listed in [`resources/demo/demo.json`](../resourc
 | Fetchers | `feodo-c2`, `component-releases` | Pull beside the receiver's push. `feodo-c2` takes the abuse.ch Feodo Tracker botnet command-and-control blocklist every 5 minutes as one snapshot a poll. Its rows land in `dfe.feodo-c2`. `component-releases` takes the latest GitHub release of each public DFE component every 15 minutes, to stay inside GitHub's 60 unauthenticated requests an hour |
 | Archive | `demo-syslog` has `archive: true` | On a Kafka profile dfe-archiver writes the raw syslog lines to the `archiver-data` volume (`file:///var/lib/dfe-archiver/archive`). dfe-archiver has no retention of its own, so the pack runs a pruner that keeps the archive to 15 minutes and 200 MB. A gRPC profile runs no archiver, so there the Source is created without archiving |
 | Console | [`resources/demo/console/`](../resources/demo/console/) | A dashboard per source and one for the stack's health and saved searches with a live tail for each streamed source. Every name starts `demo-` |
+| Hunts and rules | [`resources/demo/hunts/`](../resources/demo/hunts/), [`resources/demo/rules/`](../resources/demo/rules/) | Failed logons on the Cisco ASAs and denied SSH on the FortiGates, each a rule and the hunt that runs it |
+| Setup | org `demo`, account `demo-analyst` | `make demo-stop` leaves both, because without them the console opens on its setup wizard |
 | Tables | `dfe.cisco-asa`, `dfe.fortinet`, `dfe.demo-syslog`, `dfe.component-releases`, `dfe.feodo-c2` | `make demo-stop` leaves them, with their rows, because only the engine issues ClickHouse DDL and it never drops a table. The next `make demo` goes on in them and `make clean` removes them with the volumes |
 
 Each device loops over the sample lines in [`resources/demo/events/<source>/`](../resources/demo/events/), which `python3 resources/demo/events/generate.py` regenerates. The run turns on dfe-receiver's syslog listener (UDP and TCP on port 514) and recreates what that changes. It returns once every device table has gained rows and the archive holds a file and leaves the stream running:

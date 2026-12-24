@@ -75,6 +75,7 @@ from post import (  # noqa: E402
     ENGINE_SERVICE,
     TARGET_DB,
     TARGET_TABLE,
+    _api_delete_json,
     _api_get_json,
     _api_post_json,
     _decoded,
@@ -1369,7 +1370,10 @@ def _keep_failure_files() -> None:
 
 
 def _remove_pack(*, args: argparse.Namespace, manifest: dict) -> None:
-    """Take everything the demo put in out again: the stream, the pruner, the sources, the console objects, the cursors and the archived objects. A step that cannot be done warns, and the rest still run."""
+    """Take what the demo put in out again: the stream, the pruner, the hunts and rules, the sources, the console objects, the cursors and the archived objects. A step that cannot be done warns, and the rest still run.
+
+    The setup org and its account stay, because without them the console opens on its setup wizard.
+    """
     manifest = {**manifest, "sources": _installed_sources(manifest=manifest)}
     _stop_stream(container=args.container)
     _stop_stream(container=args.pruner)
@@ -1392,6 +1396,13 @@ def _remove_pack(*, args: argparse.Namespace, manifest: dict) -> None:
             _load_dotenv()
             base = _engine_base()
             token = _session(base=base).token
+            try:
+                for line in remove_hunts(base=base, root=DEMO_DIR, token=token):
+                    _print(msg=line)
+            except DemoError as error:
+                _print(
+                    msg=f"WARNING the demo's hunts and rules were not removed: {error}"
+                )
             if _container(service=HYPERDX_SERVICE):
                 _print(
                     msg=f"removed {_remove_console(token=token)} console dashboard(s) and saved search(es)"
@@ -2027,6 +2038,30 @@ def refusal(*, per_source_apps: list[str], renders: bool) -> str:
             f"(DFE_PROFILE in .env), which runs it per source"
         )
     return ""
+
+
+def remove_hunts(*, base: str, root: Path, token: str) -> list[str]:
+    """Delete a pack's hunts and then its rules, returning one line per object deleted and a WARNING line per one that stayed.
+
+    Hunts go first because the engine may refuse to delete a rule a hunt names. One the engine lacks is already gone.
+    """
+    loaded = pack_hunts(root=root)
+    lines = []
+    for kind, objects in (("hunts", loaded.hunts), ("rules", loaded.rules)):
+        route = KINDS[kind].route
+        noun = KINDS[kind].noun
+        for name, _ in objects:
+            url = f"{base}{route}/{quote(safe='', string=name)}"
+            status, answer = _engine_call(
+                call=functools.partial(_api_delete_json, token=token, url=url)
+            )
+            if status in (200, 202, 204):
+                lines.append(f"deleted {noun} {name!r}")
+            elif status != 404:
+                lines.append(
+                    f"WARNING {noun} {name!r} not removed: deleting it got HTTP {status}: {answer}"
+                )
+    return lines
 
 
 def row_gains(

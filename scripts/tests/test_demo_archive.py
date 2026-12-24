@@ -6,11 +6,14 @@
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 
-"""The checks on the demo packs that need no stack: resources/demo/archive.py over a temporary archive, plus each pack's demo.json against its files."""
+"""The checks on the demo packs that need no stack: resources/demo/archive.py over a temporary archive, each pack's demo.json against its files, and the removal of its hunts and rules over HTTP."""
 
 import importlib.util
 import json
 import os
+import threading
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -485,3 +488,84 @@ class TestInstalledSources:
         monkeypatch.setattr(demo, "INSTALLED_FILE", marker)
 
         assert demo._installed_sources(manifest={"sources": ["fortinet"]}) == []
+
+
+class _Engine:
+    """A loopback dfe-engine that answers DELETE: 409 for `refused`, 204 for a path it holds and 404 for any other."""
+
+    def __init__(self) -> None:
+        self.asked: list[str] = []
+        self.held: set[str] = set()
+        self.refused = ""
+        self.url = ""
+
+
+@pytest.fixture
+def engine() -> Iterator[_Engine]:
+    state = _Engine()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_DELETE(self) -> None:
+            state.asked.append(self.path)
+            if self.path == state.refused:
+                status = 409
+            elif self.path in state.held:
+                state.held.remove(self.path)
+                status = 204
+            else:
+                status = 404
+            self.send_response(status)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *_: object) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    state.url = f"http://127.0.0.1:{server.server_port}"
+    yield state
+    server.shutdown()
+    server.server_close()
+
+
+def _paths(*, pack: str) -> tuple[list[str], list[str]]:
+    """The engine paths of a pack's hunts and of its rules, read from its files."""
+    root = demo_pack_dir(pack=pack)
+    return tuple(
+        [f"/{kind}/{path.stem}" for path in sorted((root / kind).glob("*.yaml"))]
+        for kind in ("hunts", "rules")
+    )
+
+
+class TestRemoveHunts:
+    @pytest.mark.parametrize("pack", ["", *demo_pack_names()])
+    def test_removes_a_packs_hunts_then_its_rules_and_nothing_else(
+        self, engine: _Engine, pack: str
+    ) -> None:
+        hunts, rules = _paths(pack=pack)
+        others = {"/hunts/someone-elses", "/rules/someone-elses"}
+        engine.held = {*hunts, *rules, *others}
+
+        lines = demo.remove_hunts(
+            base=engine.url, root=demo_pack_dir(pack=pack), token="t"
+        )
+
+        assert hunts and rules
+        assert engine.asked == [*hunts, *rules]
+        assert engine.held == others
+        assert len(lines) == len(hunts) + len(rules)
+
+    def test_a_gone_object_is_silent_and_a_refused_one_warns_without_stopping(
+        self, engine: _Engine
+    ) -> None:
+        hunts, rules = _paths(pack="")
+        engine.held = {hunts[0], *rules}
+        engine.refused = hunts[0]
+
+        lines = demo.remove_hunts(base=engine.url, root=demo.DEMO_DIR, token="t")
+
+        refused = hunts[0].rsplit("/", 1)[-1]
+        assert lines[0].startswith(f"WARNING hunt '{refused}' not removed")
+        assert lines[1:] == [f"deleted rule '{p.rsplit('/', 1)[-1]}'" for p in rules]
+        assert engine.asked == [*hunts, *rules]
