@@ -6,7 +6,7 @@
 # License:   BUSL-1.1
 # Copyright: (c) 2026 HYPERI PTY LIMITED
 
-# An allowlist, as init's folder holds only what it names
+# An allowlist: init's folder holds what it names and the demo-generator/ the build adds
 *
 
 # Secrets stay out: .env, env/, certs/, access-summary.md

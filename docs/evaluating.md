@@ -221,7 +221,7 @@ demo - PASS every vendor table gained rows and the archiver wrote files, ready t
 
 `dfe.component-releases` fills about 15 minutes in and the demo doesn't wait for it: an empty fetcher table only warns. A fetcher the profile can't run or the engine can't set up is skipped with a WARNING while the firewall stream runs on. A stack with the console's Search switched off gets no console pieces.
 
-`dfe.demo-syslog` holds the lines no detector claimed. The replay script comes from the dfe-transform-elastic release the stack pins, so the demo needs a release with agentless detection and stops before changing anything on one without it. A `make dev` stack takes `make demo DEV=1`, which reads the script from `DFE_SRC_ROOT` when that is set.
+`dfe.demo-syslog` holds the lines no detector claimed. The replay script comes from the dfe-transform-elastic release the stack pins. The dfe-docker image holds it for the stack it was built with. Any other stack, and a clone, fetches it from GitHub. The demo needs a release with agentless detection and stops before changing anything on one without it. A `make dev` stack takes `make demo DEV=1`, which reads the script from `DFE_SRC_ROOT` when that is set.
 
 ## What you are looking at
 

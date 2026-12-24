@@ -1636,6 +1636,44 @@ class TestApplyFailureFiles:
             assert (tmp_path / "deploy-repo.log").read_text() == "exec output\n"
 
 
+class TestResolveGenerator:
+    GENERATOR = "scripts/replay_syslog.py"
+
+    @pytest.fixture
+    def baked(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+        """The image's copy at v1.2.3, with a remote no fetch can reach."""
+        checkout = tmp_path / "baked" / f"{demo.TRANSFORM_REPO}-v1.2.3"
+        script = checkout / self.GENERATOR
+        script.parent.mkdir(parents=True)
+        script.write_text(data="print()\n", encoding="utf-8")
+        monkeypatch.setattr(demo, "BAKED_ROOT", checkout.parent)
+        monkeypatch.setattr(demo, "FETCH_ROOT", tmp_path / "fetched")
+        monkeypatch.setenv(demo.SRC_REMOTE_KEY, str(tmp_path / "no-remote"))
+        return checkout
+
+    def test_the_images_copy_at_the_pinned_tag_needs_no_fetch(
+        self, monkeypatch: pytest.MonkeyPatch, baked: Path
+    ) -> None:
+        monkeypatch.setenv(demo.TRANSFORM_VERSION_KEY, "v1.2.3@sha256:" + "a" * 64)
+
+        assert demo._resolve_generator(dev=False, generator=self.GENERATOR) == baked
+
+    @pytest.mark.usefixtures("baked")
+    def test_another_tag_is_fetched(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv(demo.TRANSFORM_VERSION_KEY, "v9.9.9@sha256:" + "a" * 64)
+
+        with pytest.raises(demo.DemoError, match="no-remote"):
+            demo._resolve_generator(dev=False, generator=self.GENERATOR)
+
+    @pytest.mark.usefixtures("baked")
+    def test_a_bake_with_no_pin_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv(demo.TRANSFORM_VERSION_KEY, raising=False)
+
+        assert demo_seed.main(argv=["bake", "--generator", self.GENERATOR]) == 1
+
+
 class TestStageFeed:
     def test_an_events_directory_replaces_its_package_fixtures_and_leaves_the_rest(
         self, tmp_path: Path

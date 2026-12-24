@@ -12,7 +12,8 @@
 The demo compose file scripts/publish_compose.py writes runs this from the dfe-docker image with DFE_IN_STACK set, so each engine and dfe-hyperdx call goes to the service by name and the image's own PyYAML reads the source files. `--pack <name>` seeds from resources/demo-<name> in place of resources/demo. One command per one-shot:
 
   sources  create, deploy and set the state of every source under the pack's sources/, then turn on the receiver's syslog listener where the pack has an intake and create the rules and hunts under the pack's rules/ and hunts/. dfe-receiver and the per-source instances wait for it to exit 0. A pack with no source files only completes the engine's first-run setup.
-  feed     fetch dfe-transform-elastic's replay script at the tag DFE_TRANSFORM_ELASTIC_VERSION pins and stage it under --feed with the pack's events in place of its fixtures, which the stream replays.
+  bake     put dfe-transform-elastic's replay script and fixtures into the image at the tag DFE_TRANSFORM_ELASTIC_VERSION pins. The image build runs it, outside a stack.
+  feed     take the replay script at the tag DFE_TRANSFORM_ELASTIC_VERSION pins, fetching it when the image holds another, and stage it under --feed with the pack's events in place of its fixtures, which the stream replays.
   console  create the pack's dashboards and saved searches, waiting up to CONSOLE_TIMEOUT_SECONDS for dfe-hyperdx to hold the sources they read.
 
 sources and console log in as the break-glass account, because the bootstrap admin keeps its issued password until the person running the demo replaces it. The stack is the demo's own, so every source they touch is one sources created.
@@ -163,15 +164,17 @@ def main(*, argv: list[str] | None = None) -> int:
     )
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("sources", help="create and deploy the demo's sources")
+    bake = commands.add_parser("bake", help="put the replay script into the image")
     feed = commands.add_parser("feed", help="stage the replay script and events")
     feed.add_argument(
         "--feed", help="where the stream reads it", required=True, type=Path
     )
-    feed.add_argument(
-        "--generator",
-        help="the replay script's path inside the dfe-transform-elastic checkout",
-        required=True,
-    )
+    for command in (bake, feed):
+        command.add_argument(
+            "--generator",
+            help="the replay script's path inside the dfe-transform-elastic checkout",
+            required=True,
+        )
     commands.add_parser("console", help="create the demo's dashboards and searches")
     args = parser.parse_args(argv)
     if args.pack and args.pack not in demo_pack_names():
@@ -179,13 +182,16 @@ def main(*, argv: list[str] | None = None) -> int:
             message=f"no pack {args.pack!r}. The packs are {demo_pack_names()}, each a resources/demo-<pack> directory"
         )
     root = demo_pack_dir(pack=args.pack)
-    if not (in_stack()):
+    if args.command != "bake" and not (in_stack()):
         _print(
             msg=f"FAIL {args.command!r} runs in the published demo's own containers, which set {IN_STACK_KEY!r}. On a checkout run `make demo`"
         )
         return 1
     try:
-        if args.command == "sources":
+        if args.command == "bake":
+            baked = demo.bake_generator(generator=args.generator)
+            _print(msg=f"baked {args.generator!r} into {str(baked)!r}")
+        elif args.command == "sources":
             seed_sources(root=root)
         elif args.command == "feed":
             stage_feed(feed=args.feed, generator=args.generator, root=root)
