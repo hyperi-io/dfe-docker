@@ -56,10 +56,13 @@ services:
   # ============================================================
 
   kafka-apache:
-    image: apache/kafka:${APACHE_KAFKA_VERSION:?run 'make stack VERSION=X.Y.Z' to pin APACHE_KAFKA_VERSION}
+    image: quay.io/strimzi/kafka:${STRIMZI_KAFKA_VERSION:-1.3.1-kafka-4.3.2@sha256:bc23e15a057a5e26e19b10eaa5be4d727b2483a1fe63f9645dcbeca4116d1013}
     container_name: ${DFE_CONTAINER_PREFIX:-}dfe-kafka-apache
     profiles: ["kafka-apache"]
     extends: {file: compose/kafka.yml, service: kafka}
+    # The uid that owns every volume the broker has written.
+    user: "1000:1000"
+    entrypoint: ["/bin/bash", "/usr/local/bin/dfe-kafka-start.sh"]
     environment:
       CLUSTER_ID: dfe-docker-dev-cluster-01
       KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://${KAFKA_ADVERTISED_HOST:-localhost}:${KAFKA_PLAINTEXT_HOST_PORT:-19092}
@@ -74,19 +77,25 @@ services:
       KAFKA_PROCESS_ROLES: broker,controller
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      LOG_DIR: /tmp/kafka-logs
+    depends_on:
+      kafka-apache-init:
+        condition: service_completed_successfully
     volumes:
       - kafka-apache-data:/var/lib/kafka/data
       - kafka-apache-secrets:/etc/kafka/secrets
       - kafka-apache-config:/mnt/shared/config
+      - ./kafka/start.sh:/usr/local/bin/dfe-kafka-start.sh:ro
     healthcheck:
-      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      # A Kafka CLI probe starts a JVM each time, which on a busy host outlasts the timeout.
+      test: ["CMD", "/bin/bash", "-c", ": > /dev/tcp/localhost/9092"]
       interval: 5s
       timeout: 5s
       retries: 10
       start_period: 15s
 
   kafka-redpanda:
-    image: docker.redpanda.com/redpandadata/redpanda:${REDPANDA_VERSION:?run 'make stack VERSION=X.Y.Z' to pin REDPANDA_VERSION}
+    image: redpandadata/redpanda:${REDPANDA_VERSION:?run 'make stack VERSION=X.Y.Z' to pin REDPANDA_VERSION}
     container_name: ${DFE_CONTAINER_PREFIX:-}dfe-kafka-redpanda
     profiles: ["kafka-redpanda"]
     extends: {file: compose/kafka.yml, service: kafka}
@@ -542,7 +551,8 @@ services:
       - path: env/ui.env
         required: false
     environment:
-      HYPERDX_PORT: ${DFE_HYPERDX_EMBED_PORT:-8091}
+      # Empty unless dfe-hyperdx runs, because dfe-ui offers its views on any value
+      HYPERDX_PORT: ${DFE_HYPERDX_RESOLVED_BASE_URL:+${DFE_HYPERDX_EMBED_PORT:-8091}}
       INTERNAL_API_URL: http://dfe-engine:8000
       NEXTAUTH_URL: ${DFE_EXTERNAL_ORIGIN:-http://localhost}:${DFE_UI_PORT:-3000}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${DFE_OTEL_EXPORTER_HTTP_ENDPOINT:-}
@@ -658,7 +668,7 @@ services:
   # ============================================================
 
   hyperdx-documentdb:
-    image: ghcr.io/documentdb/documentdb/documentdb-local:${HYPERDX_DOCUMENTDB_VERSION:-pg18-1.0.0@sha256:03aef53ed72cd3007236f8ce1b4ef7a0c958dbbce1519074b85d8a3e10be89a5}
+    image: ghcr.io/documentdb/documentdb/documentdb-local:${HYPERDX_DOCUMENTDB_VERSION:-pg18-1.0.0@sha256:475cfab1e3c2e9b7e19c114611b6198d59d823f472127b22ae865b702fa0dd20}
     container_name: ${DFE_CONTAINER_PREFIX:-}dfe-hyperdx-documentdb
     profiles: ["hyperdx"]
     restart: unless-stopped
@@ -751,7 +761,6 @@ services:
   # ============================================================
 
   oauth2-proxy-kafbat:
-    image: quay.io/oauth2-proxy/oauth2-proxy:${DFE_OAUTH2_PROXY_VERSION:-v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048}
     container_name: ${DFE_CONTAINER_PREFIX:-}dfe-oauth2-proxy-kafbat
     extends: {file: compose/oauth2-proxy.yml, service: oauth2-proxy}
     ports:
@@ -765,7 +774,6 @@ services:
         required: false
 
   oauth2-proxy-hyperdx:
-    image: quay.io/oauth2-proxy/oauth2-proxy:${DFE_OAUTH2_PROXY_VERSION:-v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048}
     container_name: ${DFE_CONTAINER_PREFIX:-}dfe-oauth2-proxy-hyperdx
     extends: {file: compose/oauth2-proxy.yml, service: oauth2-proxy}
     ports:
@@ -779,7 +787,6 @@ services:
         required: false
 
   oauth2-proxy-hyperdx-api:
-    image: quay.io/oauth2-proxy/oauth2-proxy:${DFE_OAUTH2_PROXY_VERSION:-v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048}
     container_name: ${DFE_CONTAINER_PREFIX:-}dfe-oauth2-proxy-hyperdx-api
     extends: {file: compose/oauth2-proxy.yml, service: oauth2-proxy}
     ports:

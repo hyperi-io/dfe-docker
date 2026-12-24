@@ -28,6 +28,7 @@ import pytest
 
 import _registry
 import stack
+from _common import COMPOSE_FILE, COMPOSE_ONE_SHOTS_FILE
 
 # Every image published to ghcr.io/hyperi-io that docker-compose.yml tags with a
 # pin key. A new DFE service is expected to break this and be added.
@@ -47,13 +48,13 @@ _OUR_KEYS = {
 # Third-party pins the certified stack owns. Floating any of these is what the
 # scope decision ruled out.
 _THIRD_PARTY_KEYS = {
-    "APACHE_KAFKA_VERSION",
     "CLICKHOUSE_VERSION",
     "DFE_OTEL_COLLECTOR_VERSION",
     "DFE_PROXY_VERSION",
     "HYPERDX_DOCUMENTDB_VERSION",
     "KAFBAT_VERSION",
     "REDPANDA_VERSION",
+    "STRIMZI_KAFKA_VERSION",
 }
 
 
@@ -674,3 +675,36 @@ def test_a_refused_signature_names_the_ref_the_signer_and_the_escape(
         "no matching signatures"
     ) in err
     assert f"{stack.VERIFY_ENV}=false" in err
+
+
+@pytest.mark.parametrize(
+    ("running", "kept"),
+    [
+        pytest.param("", False, id="by-hand"),
+        pytest.param("1", True, id="the-updaters-own-run"),
+    ],
+)
+def test_a_pin_by_hand_drops_the_updaters_unfinished_record(
+    anonymous_oras: Path,
+    dotenv: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running: str,
+    kept: bool,
+) -> None:
+    record = dotenv.parent / stack.UPDATE_PENDING_NAME
+    record.write_text("{}\n", encoding="utf-8")
+    monkeypatch.setenv(stack.UPDATE_RUNNING_ENV, running)
+    monkeypatch.setattr(sys, "argv", ["stack.py", "latest"])
+
+    assert stack.main() == 0
+
+    assert record.exists() is kept
+
+
+def test_the_kafka_broker_and_its_volume_step_run_one_image():
+    files = (COMPOSE_FILE, COMPOSE_ONE_SHOTS_FILE)
+    text = "".join(path.read_text(encoding="utf-8") for path in files)
+    images = re.findall(r"image: (quay\.io/strimzi/kafka:\S+)", text)
+
+    assert len(images) == 2
+    assert len(set(images)) == 1

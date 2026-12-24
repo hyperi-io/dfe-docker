@@ -3,6 +3,19 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [1.0.18](https://github.com/hyperi-io/dfe-docker/compare/v1.0.17...v1.0.18) (2026-12-23)
+
+### Bug Fixes
+
+* **ci:** pull Docker Hub images through a mirror ([#547](https://github.com/hyperi-io/dfe-docker/issues/547)) ([0ac369e](https://github.com/hyperi-io/dfe-docker/commit/0ac369e30fe10b4bfcad7c1cea6da944ccdf447d)), closes [#530](https://github.com/hyperi-io/dfe-docker/issues/530)
+* **demo:** read RIPEstat updates 24 hours behind ([5d51954](https://github.com/hyperi-io/dfe-docker/commit/5d519546d4463f1eec5cd7a4bb1572fdc6042c65))
+* **demo:** save engine log and repo history if make apply fails ([#532](https://github.com/hyperi-io/dfe-docker/issues/532)) ([811a802](https://github.com/hyperi-io/dfe-docker/commit/811a802d062c998a3855ab0f112613a8469223b9)), closes [#454](https://github.com/hyperi-io/dfe-docker/issues/454)
+* **otel:** keep log bodies searchable and prevent batch loss ([1e17df6](https://github.com/hyperi-io/dfe-docker/commit/1e17df60a955d9654a4ef629fe954f2ecae59553))
+* **source:** pass receiver ports to the flow case ([#436](https://github.com/hyperi-io/dfe-docker/issues/436)) ([f7b7a76](https://github.com/hyperi-io/dfe-docker/commit/f7b7a76dbb82897516fcd0d8fdae18fb9fff13d1))
+* **stack:** update the stack pin to 2.2.6 ([22d6c89](https://github.com/hyperi-io/dfe-docker/commit/22d6c89517e47c3b5dcbd5d2ad3a33e2d3d959e5))
+* **ui:** clear dfe-ui's HyperDX port when HyperDX is off ([#531](https://github.com/hyperi-io/dfe-docker/issues/531)) ([2e222b8](https://github.com/hyperi-io/dfe-docker/commit/2e222b8741df68842b74cedd4fc960f198d19a9c)), closes [#336](https://github.com/hyperi-io/dfe-docker/issues/336)
+* **update:** retry unfinished self-updates and report demo holds ([#530](https://github.com/hyperi-io/dfe-docker/issues/530)) ([2565033](https://github.com/hyperi-io/dfe-docker/commit/2565033e369ad02973044271cf1163738b6b0688)), closes [#476](https://github.com/hyperi-io/dfe-docker/issues/476)
+
 ## [1.0.17](https://github.com/hyperi-io/dfe-docker/compare/v1.0.16...v1.0.17) (2026-12-22)
 
 ### Bug Fixes

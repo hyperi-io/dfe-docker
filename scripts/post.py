@@ -316,6 +316,8 @@ ROUTING_SERVICES = ("dfe-engine", "dfe-receiver", "dfe-loader")
 RECORD_ROTATION = True
 # The services `make` was given in SERVICES, set by the post target, empty for the whole profile.
 POST_SERVICES_ENV = "DFE_POST_SERVICES"
+# A deploy runs DDL, topic creation and app overlay commits, and its restart hints are only ever reported once.
+DEPLOY_TIMEOUT_SECONDS = 90
 # A name of the run's own, so the claim only ever removes a source it created. Lowercase letters and digits, which both the engine and an unquoted ClickHouse identifier accept.
 ROUTING_SOURCE_PREFIX = "postroute"
 ROUTING_SOURCE_PATTERN = re.compile(rf"{ROUTING_SOURCE_PREFIX}[0-9a-f]{{8}}")
@@ -1469,25 +1471,40 @@ def _create_routed_source(*, base: str, name: str, token: str) -> tuple[bool, st
     the topic and pushes the compiled routing into the apps' overlays.
 
     Returns:
-        Whether the engine stored the source, which makes it this run's to remove,
+        Whether the engine may hold the source, which makes it this run's to remove,
         and '' or the fault.
     """
-    status, body = _api_post_json(
-        f"{base}/sources",
-        {
-            "source": name,
-            "display_name": "POST routing self test",
-            "match": {"field": "_source", "operator": "equals", "value": name},
-            "header": {"type": "common-header/timeseries", "version": "1.0.4"},
-            "schema": {"meta_schema": "meta/syslog", "meta_schema_version": "1.0.0"},
-        },
-        token=token,
-    )
+    try:
+        status, body = _api_post_json(
+            f"{base}/sources",
+            {
+                "source": name,
+                "display_name": "POST routing self test",
+                "match": {"field": "_source", "operator": "equals", "value": name},
+                "header": {"type": "common-header/timeseries", "version": "1.0.4"},
+                "schema": {
+                    "meta_schema": "meta/syslog",
+                    "meta_schema_version": "1.0.0",
+                },
+            },
+            token=token,
+        )
+    except (ApiUnreachable, OSError, subprocess.TimeoutExpired) as error:
+        # An unanswered write may still have stored the source.
+        return True, f"POST /sources was not answered: {error}"
     # 202 is stored with the apps not yet following, which still makes it ours.
     created = status in (201, 202)
     if status != 201:
         return created, f"POST /sources returned HTTP {status}: {body}"
-    status, body = _api_post_json(f"{base}/sources/{name}/deploy", {}, token=token)
+    try:
+        status, body = _api_post_json(
+            f"{base}/sources/{name}/deploy",
+            {},
+            token=token,
+            timeout=DEPLOY_TIMEOUT_SECONDS,
+        )
+    except (ApiUnreachable, OSError, subprocess.TimeoutExpired) as error:
+        return created, f"POST /sources/{name}/deploy was not answered: {error}"
     if status != 200 or not (isinstance(body, dict) and body.get("applied")):
         return created, f"POST /sources/{name}/deploy returned HTTP {status}: {body}"
     if body.get("apps_sync_error"):

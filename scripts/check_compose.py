@@ -479,7 +479,6 @@ _TLS_USER = {"DFE_DEV_GID": "4343", "DFE_DEV_UID": "4242"}
 _IMAGE_VOLUMES: dict[str, tuple[str, ...]] = {
     "clickhouse": ("/var/lib/clickhouse",),
     "hyperdx-documentdb": ("/data",),
-    "kafka-apache": ("/etc/kafka/secrets", "/mnt/shared/config", "/var/lib/kafka/data"),
     "kafka-redpanda": ("/var/lib/redpanda/data",),
     "kafka-redpanda-config": ("/var/lib/redpanda/data",),
 }
@@ -703,16 +702,23 @@ def _unpublish_fragment(*, dials: dict[str, str]) -> tuple[str, str]:
     return (REPO_ROOT / _UNPUBLISH_FRAGMENT).read_text(encoding="utf-8"), ""
 
 
+def _console_hyperdx_port(*, config: dict) -> str:
+    """Return the dfe-hyperdx embed port dfe-ui is given, empty when it is given none."""
+    environment = config.get("services", {}).get("dfe-ui", {}).get("environment")
+    return str((environment or {}).get("HYPERDX_PORT") or "")
+
+
 def _ui_exposure_failures(*, env: dict[str, str]) -> tuple[list[str], int]:
     """Return (messages, assertions made) for the web-UI exposure dials.
 
-    Three properties, all read off the interpolated model rather than the source
+    Four properties, all read off the interpolated model rather than the source
     YAML, because the whole mechanism is interpolation plus fragment merging:
 
     - the bind scope moves every UI port to the chosen address;
     - it moves nothing else, so ingest and backing-service ports keep the audience
       they were given;
-    - each opt-out in the fragment make writes drops exactly its own UI's ports and the kill switch exactly the infra class's.
+    - each opt-out in the fragment make writes drops exactly its own UI's ports and the kill switch exactly the infra class's;
+    - dfe-ui is given the dfe-hyperdx embed port only while dfe-hyperdx runs and its UI is published.
     """
     failures: list[str] = []
     made = 0
@@ -767,15 +773,32 @@ def _ui_exposure_failures(*, env: dict[str, str]) -> tuple[list[str], int]:
     }
     for service, (_, dial) in _UI_EXPOSURE.items():
         cases[f"{dial}=false"] = ({**_EXPOSED, dial: "false"}, {service})
+    # What .tmp/profile.mk exports for a footprint that runs dfe-hyperdx, and one that does not
+    running = {**env, "DFE_HYPERDX_RESOLVED_BASE_URL": "http://dfe-hyperdx:8000"}
+    embed = env.get("DFE_HYPERDX_EMBED_PORT", "").strip() or "8091"
+    stopped = {**env, "DFE_HYPERDX_RESOLVED_BASE_URL": ""}
+    for state, hyperdx_env, want in (("on", running, embed), ("off", stopped, "")):
+        config = _config_json(env=hyperdx_env, files=base)
+        made += 1
+        got = None if config is None else _console_hyperdx_port(config=config)
+        if got != want:
+            failures.append(
+                f"dfe-hyperdx {state}: dfe-ui's HYPERDX_PORT is {got!r}, not {want!r}"
+            )
+
     for label, (dials, dark) in sorted(cases.items()):
         fragment, problem = _unpublish_fragment(dials=dials)
         if problem:
             failures.append(f"{label}: {problem}")
             continue
-        config = _config_json(env=env, files=base, fragment=fragment)
+        config = _config_json(env=running, files=base, fragment=fragment)
         if config is None:
             failures.append(f"{label}: the unpublish fragment did not resolve")
             continue
+        made += 1
+        want = "" if "dfe-hyperdx-proxy" in dark else embed
+        if (got := _console_hyperdx_port(config=config)) != want:
+            failures.append(f"{label}: dfe-ui's HYPERDX_PORT is {got!r}, not {want!r}")
         for other in sorted(_UI_EXPOSURE):
             made += 1
             bound = _published(config=config, service=other)

@@ -6,18 +6,28 @@
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 
-"""The checks on the demo packs that need no stack: resources/demo/archive.py over a temporary archive, plus each pack's demo.json against its files."""
+"""The checks on the demo packs that need no stack: resources/demo/archive.py over a temporary archive, each pack's demo.json against its files, and the removal of its hunts and rules over HTTP."""
 
+import argparse
 import importlib.util
 import json
 import os
+import threading
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 
 import demo
 import demo_seed
-from _common import DEMO_PACK_NAME, REPO_ROOT, demo_pack_dir, demo_pack_names
+from _common import (
+    DEMO_PACK_NAME,
+    IN_STACK_KEY,
+    REPO_ROOT,
+    demo_pack_dir,
+    demo_pack_names,
+)
 
 pytestmark = pytest.mark.usefixtures("engine_python_here")
 
@@ -485,3 +495,185 @@ class TestInstalledSources:
         monkeypatch.setattr(demo, "INSTALLED_FILE", marker)
 
         assert demo._installed_sources(manifest={"sources": ["fortinet"]}) == []
+
+
+class _Engine:
+    """A loopback dfe-engine that answers DELETE as the real one does: 409 for `refused`, 200 for a source it holds, 204 for a hunt or rule it holds and 404 for any other. A `dropped` path loses the connection with no answer."""
+
+    def __init__(self) -> None:
+        self.asked: list[str] = []
+        self.dropped = ""
+        self.held: set[str] = set()
+        self.refused = ""
+        self.url = ""
+
+
+@pytest.fixture
+def engine() -> Iterator[_Engine]:
+    state = _Engine()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_DELETE(self) -> None:
+            state.asked.append(self.path)
+            if self.path == state.dropped:
+                self.close_connection = True
+                return
+            if self.path == state.refused:
+                status = 409
+            elif self.path in state.held:
+                state.held.remove(self.path)
+                status = 200 if self.path.startswith("/sources/") else 204
+            else:
+                status = 404
+            self.send_response(status)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *_: object) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    state.url = f"http://127.0.0.1:{server.server_port}"
+    yield state
+    server.shutdown()
+    server.server_close()
+
+
+def _paths(*, pack: str) -> tuple[list[str], list[str]]:
+    """The engine paths of a pack's hunts and of its rules, read from its files."""
+    root = demo_pack_dir(pack=pack)
+    return tuple(
+        [f"/{kind}/{path.stem}" for path in sorted((root / kind).glob("*.yaml"))]
+        for kind in ("hunts", "rules")
+    )
+
+
+class TestRemoveHunts:
+    @pytest.mark.parametrize("pack", ["", *demo_pack_names()])
+    def test_removes_a_packs_hunts_then_its_rules_and_nothing_else(
+        self, engine: _Engine, pack: str
+    ) -> None:
+        hunts, rules = _paths(pack=pack)
+        others = {"/hunts/someone-elses", "/rules/someone-elses"}
+        engine.held = {*hunts, *rules, *others}
+
+        lines = demo.remove_hunts(
+            base=engine.url, root=demo_pack_dir(pack=pack), token="t"
+        )
+
+        assert hunts and rules
+        assert engine.asked == [*hunts, *rules]
+        assert engine.held == others
+        assert len(lines) == len(hunts) + len(rules)
+
+    def test_a_gone_object_is_silent_and_a_refused_one_warns_without_stopping(
+        self, engine: _Engine
+    ) -> None:
+        hunts, rules = _paths(pack="")
+        engine.held = {hunts[0], *rules}
+        engine.refused = hunts[0]
+
+        lines = demo.remove_hunts(base=engine.url, root=demo.DEMO_DIR, token="t")
+
+        refused = hunts[0].rsplit("/", 1)[-1]
+        assert lines[0].startswith(f"WARNING hunt '{refused}' not removed")
+        assert lines[1:] == [f"deleted rule '{p.rsplit('/', 1)[-1]}'" for p in rules]
+        assert engine.asked == [*hunts, *rules]
+
+
+@pytest.mark.parametrize(
+    ("fault", "message"),
+    [
+        pytest.param("refused", "'second' returned HTTP 409", id="refused"),
+        pytest.param("dropped", "deleting source 'second' failed", id="lost"),
+    ],
+)
+def test_a_failed_source_delete_does_not_keep_the_sources_after_it(
+    engine: _Engine, monkeypatch: pytest.MonkeyPatch, fault: str, message: str
+) -> None:
+    monkeypatch.setenv(IN_STACK_KEY, "true")
+    engine.held = {"/sources/first", "/sources/second", "/sources/third"}
+    setattr(engine, fault, "/sources/second")
+
+    with pytest.raises(demo.DemoError, match=message):
+        demo._delete_sources(
+            base=engine.url, names=["first", "second", "third"], token="t"
+        )
+
+    assert engine.held == {"/sources/second"}
+
+
+@pytest.mark.parametrize(
+    ("installed", "stays"),
+    [
+        pytest.param(False, "", id="never-ran-here"),
+        pytest.param(True, "", id="installed"),
+        pytest.param(True, "hunt", id="a-hunt-stays"),
+        pytest.param(True, "console", id="a-dashboard-stays"),
+    ],
+)
+def test_removes_the_packs_objects_only_where_the_demo_was_installed(
+    engine: _Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    installed: bool,
+    stays: str,
+) -> None:
+    console_removals: list[str] = []
+
+    def container(*, service: str) -> str:
+        return service if service in (demo.ENGINE_SERVICE, demo.HYPERDX_SERVICE) else ""
+
+    def remove_console(*, token: str) -> int:
+        console_removals.append(token)
+        if stays == "console":
+            raise demo.DemoError("the console refused a delete")
+        return 1
+
+    def docker(*, args: list[str], **_: object) -> demo.subprocess.CompletedProcess:
+        return demo.subprocess.CompletedProcess(
+            args=args, returncode=0, stderr="", stdout=""
+        )
+
+    def session(**_: object) -> demo.Session:
+        return demo.Session(password="pw", token="t")
+
+    def nothing(**_: object) -> None:
+        return None
+
+    record = tmp_path / "installed.json"
+    manifest = demo._read_manifest(path=demo.MANIFEST_FILE)
+    hunts, rules = _paths(pack="")
+    mine = {*hunts, *rules}
+    engine.held = set(mine)
+    if installed:
+        record.write_text(
+            json.dumps({"sources": manifest["sources"]}), encoding="utf-8"
+        )
+        engine.held |= {f"/sources/{name}" for name in manifest["sources"]}
+    engine.refused = hunts[0] if stays == "hunt" else ""
+    # No docker, login or `make apply` behind the removal
+    monkeypatch.setenv(IN_STACK_KEY, "true")
+    monkeypatch.setattr(demo, "INSTALLED_FILE", record)
+    monkeypatch.setattr(demo, "_apply", nothing)
+    monkeypatch.setattr(demo, "_container", container)
+    monkeypatch.setattr(demo, "_docker", docker)
+    monkeypatch.setattr(demo, "_engine_base", lambda: engine.url)
+    monkeypatch.setattr(demo, "_load_dotenv", nothing)
+    monkeypatch.setattr(demo, "_load_env_file", nothing)
+    monkeypatch.setattr(demo, "_remove_console", remove_console)
+    monkeypatch.setattr(demo, "_session", session)
+    args = argparse.Namespace(
+        container="stream", dev=False, image="image", pruner="pruner"
+    )
+
+    demo._remove_pack(args=args, manifest=manifest)
+
+    if stays == "hunt":
+        assert engine.held == {hunts[0]}
+    else:
+        assert engine.held == (set() if installed else mine)
+    assert console_removals == (["t"] if installed else [])
+    # A record kept is what lets the next `make demo-stop` try again
+    assert record.exists() is bool(stays)

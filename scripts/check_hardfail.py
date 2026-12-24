@@ -41,9 +41,10 @@ slipping in alongside it would not be caught.
 The second check covers what the first cannot see. Compose aborts on the FIRST
 missing variable, so one surviving ``${VAR:?}`` is enough to make the run above
 pass, and a new ``${SOMETHING:-latest}`` beside it would resolve to whatever the
-registry serves. So every ``image:`` is read directly and required to resolve to a
-DIGEST: a mandatory ``${VAR:?}`` whose value `make stack` refuses to write without
-one, or a default that carries the digest itself.
+registry serves. So every ``image:`` in docker-compose.yml and its part files is
+read directly and required to resolve to a DIGEST: a mandatory ``${VAR:?}`` whose
+value `make stack` refuses to write without one, or a default that carries the
+digest itself.
 """
 
 from __future__ import annotations
@@ -58,7 +59,13 @@ from pathlib import Path
 # Bytecode for the repo modules imported below goes to .tmp/pycache, as it does under make
 sys.pycache_prefix = str(Path(__file__).resolve().parent.parent / ".tmp" / "pycache")
 
-from _common import COMPOSE_FILE, REPO_ROOT, _print, _required_compose_vars  # noqa: E402
+from _common import (  # noqa: E402
+    COMPOSE_FILE,
+    COMPOSE_PART_FILES,
+    REPO_ROOT,
+    _print,
+    _required_compose_vars,
+)
 from _registry import _is_stable  # noqa: E402
 from stack import StackError, release_pin  # noqa: E402
 
@@ -81,20 +88,22 @@ def _undigested_images() -> list[str]:
     one, is the registry prefix.
     """
     findings: list[str] = []
-    text = COMPOSE_FILE.read_text(encoding="utf-8", errors="replace")
-    for number, line in enumerate(text.splitlines(), start=1):
-        match = _IMAGE_LINE.match(line)
-        if not match:
-            continue
-        reference = match.group("ref")
-        interpolations = list(_INTERPOLATION.finditer(reference))
-        tag = interpolations[-1] if interpolations else None
-        if tag is not None and tag.group("form") == ":?":
-            continue
-        carrier = tag.group("default") if tag is not None else reference
-        if _DIGEST.search(carrier):
-            continue
-        findings.append(f"{COMPOSE_FILE.name}:{number}: {reference}")
+    for path in (COMPOSE_FILE, *COMPOSE_PART_FILES):
+        name = path.relative_to(COMPOSE_FILE.parent).as_posix()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for number, line in enumerate(text.splitlines(), start=1):
+            match = _IMAGE_LINE.match(line)
+            if not match:
+                continue
+            reference = match.group("ref")
+            interpolations = list(_INTERPOLATION.finditer(reference))
+            tag = interpolations[-1] if interpolations else None
+            if tag is not None and tag.group("form") == ":?":
+                continue
+            carrier = tag.group("default") if tag is not None else reference
+            if _DIGEST.search(carrier):
+                continue
+            findings.append(f"{name}:{number}: {reference}")
     return findings
 
 

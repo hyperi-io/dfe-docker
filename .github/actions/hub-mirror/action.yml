@@ -1,0 +1,23 @@
+# Project:   dfe-docker
+# File:      .github/actions/hub-mirror/action.yml
+# Purpose:   Point the runner's Docker daemon at Google's public Docker Hub mirror
+# Language:  YAML
+#
+# License:   BUSL-1.1
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+name: Docker Hub mirror
+description: Pull docker.io images through mirror.gcr.io, falling back to Docker Hub
+
+runs:
+  using: composite
+  steps:
+    # Docker Hub limits anonymous pulls by address, and hosted runners share theirs.
+    - name: Point the daemon at the mirror
+      shell: bash
+      run: |
+        sudo mkdir -p /etc/docker
+        [ -s /etc/docker/daemon.json ] || echo '{}' | sudo tee /etc/docker/daemon.json > /dev/null
+        jq '. + {"registry-mirrors": ["https://mirror.gcr.io"]}' /etc/docker/daemon.json > "$RUNNER_TEMP/daemon.json"
+        sudo install -m 0644 "$RUNNER_TEMP/daemon.json" /etc/docker/daemon.json
+        sudo systemctl restart docker
+        docker info --format '{{json .RegistryConfig.Mirrors}}' | grep mirror.gcr.io
