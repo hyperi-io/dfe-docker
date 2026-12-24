@@ -29,6 +29,7 @@ make apply SERVICES=dfe-transform-elastic-nginx-access
 The listener takes Beats only from a client holding a certificate your CA issued. These commands mint that CA, the receiver's server certificate and Filebeat's client certificate into `certs/beats/`, which git ignores. They need OpenSSL 3.
 
 ```bash
+(
 mkdir -p certs/beats && cd certs/beats && umask 077
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -noenc -days 365 -sha384 \
   -keyout ca.key -out ca.crt -subj "/CN=DFE evaluation CA"
@@ -39,7 +40,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -noenc -days 365 -
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -noenc -days 365 -sha384 \
   -keyout filebeat.key -out filebeat.crt -CA ca.crt -CAkey ca.key -subj "/CN=filebeat" \
   -addext "basicConstraints=critical,CA:FALSE" -addext "extendedKeyUsage=clientAuth"
-cd ../..
+)
 ```
 
 The receiver reads its half from `env/receiver.env`, which is yours to edit and survives every `make apply`. Each PEM goes in as one quoted line:

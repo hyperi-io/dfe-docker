@@ -19,7 +19,7 @@ dfe apps config put dfe-receiver default --changes '{"config.otlp.enabled": true
 make apply SERVICES=dfe-receiver
 ```
 
-It listens for gRPC on 4317 and HTTP on 4318. Neither port is published, so only containers on the stack's network reach them. Take OTLP from other machines by setting `DFE_RECEIVER_OTLP_GRPC_PORT=4317` and `DFE_RECEIVER_OTLP_HTTP_PORT=4318` in `.env` and running `make apply SERVICES=dfe-receiver`.
+It listens for gRPC on 4317 and HTTP on 4318. Neither port is published, so only containers on the stack's network reach them. To take OTLP/HTTP [from other machines](../README.md#from-other-machines), name their networks first, then set `DFE_RECEIVER_OTLP_HTTP_PORT=4318` in `.env` and run `make apply SERVICES=dfe-receiver`.
 
 Then the table. The receiver turns each log record into the fields HyperDX reads, such as `ServiceName`, `SeverityText` and `Body`. This schema picks four of them, and the source claims every record from the `checkout` service.
 
@@ -32,7 +32,6 @@ dfe schemas import --path meta/checkout --resource-type custom --current 1.0.0 -
   {"name": "message", "type": "string", "use_case": "word_search", "expr": "@source: Body", "comment": "The log record body"}]}}'
 dfe sources create --source checkout --display-name checkout \
   --match '{"field": "ServiceName", "operator": "equals", "value": "checkout"}' \
-  --header '{"type": "common-header/timeseries", "version": "1.0.1"}' \
   --schema '{"meta_schema": "meta/checkout", "meta_schema_version": "1.0.0"}'
 dfe sources deploy checkout
 ```

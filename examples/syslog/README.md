@@ -17,7 +17,6 @@ First, the source. The receiver labels every syslog line `_source: syslog`. This
 ```bash
 dfe sources create --source syslog --display-name Syslog \
   --match '{"field": "_source", "operator": "equals", "value": "syslog"}' \
-  --header '{"type": "common-header/timeseries", "version": "1.0.1"}' \
   --schema '{"meta_schema": "meta/syslog", "meta_schema_version": "1.0.0"}'
 dfe sources deploy syslog
 ```
@@ -32,7 +31,7 @@ dfe apps config put dfe-receiver default \
 make apply SERVICES=dfe-receiver
 ```
 
-Plain syslog has no handshake to authenticate at, so the receiver refuses to start the UDP and TCP listeners without `accept_unauthenticated`. Port 514 is not published, so only containers on the stack's network can reach it. Take syslog from other machines by setting `DFE_RECEIVER_SYSLOG_TCP_PORT` and `DFE_RECEIVER_SYSLOG_UDP_PORT` to `514` in `.env` and running `make apply SERVICES=dfe-receiver`. Hold the senders to your own networks with `config.server.ip_filter`.
+Plain syslog has no handshake to authenticate at, so the receiver refuses to start the UDP and TCP listeners without `accept_unauthenticated`. Port 514 is not published, so only containers on the stack's network can reach it. To take syslog [from other machines](../README.md#from-other-machines), name their networks first, then set `DFE_RECEIVER_SYSLOG_TCP_PORT` and `DFE_RECEIVER_SYSLOG_UDP_PORT` to `514` in `.env` and run `make apply SERVICES=dfe-receiver`.
 
 Now send four lines. Each sender runs in a throwaway container on the receiver's network, so `127.0.0.1:514` is the receiver.
 

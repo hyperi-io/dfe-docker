@@ -33,7 +33,6 @@ dfe schemas import --path meta/inventory --resource-type custom --current 1.0.0 
   {"name": "sku", "type": "string", "attribute": ["nullable"], "use_case": "exact_match", "expr": "@source: sku", "comment": "Stock keeping unit"}]}}'
 dfe sources create --source inventory --display-name inventory \
   --match '{"field": "tag", "operator": "equals", "value": "inventory"}' \
-  --header '{"type": "common-header/timeseries", "version": "1.0.1"}' \
   --schema '{"meta_schema": "meta/inventory", "meta_schema_version": "1.0.0"}'
 dfe sources deploy inventory
 ```
@@ -67,7 +66,11 @@ docker exec dfe-clickhouse clickhouse-client --query "
 
 `_timestamp` is the `timestamp` field from each line. The parser in [fluent-bit.yaml](fluent-bit.yaml) leaves it in the record on purpose, and DFE reads the event time from there. Lines without one take the time they were loaded.
 
-Already running Fluent Bit in a container on this host? Join it to the stack's network and add the `forward` output from [fluent-bit.yaml](fluent-bit.yaml) beside the outputs you have, naming `dfe-receiver` and matching the tags you want in DFE. Every output whose `match` fits a record gets a copy of it.
+Already running Fluent Bit in a container on this host? Add the `forward` output from [fluent-bit.yaml](fluent-bit.yaml) beside the outputs you have, naming `dfe-receiver` and matching the tags you want in DFE. Every output whose `match` fits a record gets a copy of it. Then join the container to the stack's network:
+
+```bash
+docker network connect "$(docker inspect -f '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}}{{end}}' dfe-receiver)" <your container>
+```
 
 ## Tear it down
 

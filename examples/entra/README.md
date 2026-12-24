@@ -12,7 +12,7 @@ Copyright: (c) 2026 HYPERI PTY LIMITED
 
 dfe-fetcher reads your tenant's directory audit log from Microsoft Graph, `auditLogs/directoryAudits`, on a schedule. That is the record of every change made in the directory: users, groups, apps, roles and policies. Each record lands whole in `dfe.entra-directory-audits`, with no transform to run, so any profile works. Start the stack and log the CLI in first, as [the examples README](../README.md) shows.
 
-You need an app registration in the tenant with a client secret and one Microsoft Graph application permission, `AuditLog.Read.All`, granted admin consent. It reads and nothing more. [dfe-fetcher's Azure guide](https://github.com/hyperi-io/dfe-fetcher/blob/main/docs/cloud-setup/azure.md) has the `az` commands for each step.
+You need an app registration in the tenant with a client secret and one Microsoft Graph application permission, `AuditLog.Read.All`, granted admin consent. It reads and nothing more. Microsoft asks for a [premium Entra ID licence](https://learn.microsoft.com/en-us/entra/identity/monitoring-health/howto-download-logs) to read logs through Graph. [dfe-fetcher's Azure guide](https://github.com/hyperi-io/dfe-fetcher/blob/main/docs/cloud-setup/azure.md) has the `az` commands for each step.
 
 Put the three values in `env/fetcher.env`, which `make init` created and every fetcher container reads. Uncomment its `AZURE_TENANT_ID`, `AZURE_CLIENT_ID` and `AZURE_CLIENT_SECRET` lines and fill them in, then add the last line here:
 
@@ -29,8 +29,7 @@ The source names those variables with `env:`, so none of the three lands in the 
 
 ```bash
 dfe sources create --source entra-directory-audits --display-name entra.directory_audits \
-  --header '{"type": "common-header/timeseries", "version": "1.0.1"}' \
-  --schema '{"meta_schema": "meta/azure/entra_directory_audits", "meta_schema_version": "1.0.0"}' \
+  --schema '{"meta_schema": "meta/azure/entra_directory_audits", "meta_schema_version": "1.1.0"}' \
   --fetcher '{"source_type": "azure", "topic": "own", "config": {
     "tenant_id": "env:AZURE_TENANT_ID", "client_id": "env:AZURE_CLIENT_ID", "client_secret": "env:AZURE_CLIENT_SECRET",
     "services": [{"name": "entra_directory_audits"}]}}'
