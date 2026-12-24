@@ -109,7 +109,7 @@ jobs:
 
       # The zero_ok tile test reads the ClickHouse pin through oras
       - name: Install oras
-        uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+        uses: oras-project/setup-oras@7aaaa39a92a58d993bf61fb110ec1fe52ce4b965 # v2.0.5
 
       - name: Tests
         run: make check-tests PYTEST=pytest
@@ -151,7 +151,7 @@ jobs:
 
       # oras: setup-oras pinned by commit, which checks the release tarball against the SHA256 it ships
       - name: Install oras
-        uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+        uses: oras-project/setup-oras@7aaaa39a92a58d993bf61fb110ec1fe52ce4b965 # v2.0.5
 
       # Envoy's validate mode loads every listener, cluster and TLS context, so a proxy config that would crash-loop dfe-proxy or dfe-hyperdx-proxy fails here. With no .env, the Envoy is the one deployment.example.yaml's pinned stack carries, read anonymously from the stack manifest through oras. The TLS variants get a throwaway certificate from the runner's openssl.
       - name: Proxy configs
@@ -367,7 +367,7 @@ jobs:
 
       # scripts/stack.py reads the stack's image pins through oras
       - name: Install oras
-        uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+        uses: oras-project/setup-oras@7aaaa39a92a58d993bf61fb110ec1fe52ce4b965 # v2.0.5
 
       - name: Build the image
         run: docker build --file docker/dfe-docker.Dockerfile --build-arg "IMAGE=$IMAGE" --build-arg "STACK=$(python3 scripts/quickstart_json.py --print-stack)" --tag "$IMAGE" .
@@ -532,7 +532,7 @@ jobs:
 
       # scripts/stack.py lists the stack tags and reads their pins through oras
       - name: Install oras
-        uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+        uses: oras-project/setup-oras@7aaaa39a92a58d993bf61fb110ec1fe52ce4b965 # v2.0.5
 
       # The candidate is the newest release, or on a dispatch the newest stack of any kind, and the start the newest release below it, both run by this commit's compose
       - name: Pick the two stacks
