@@ -389,6 +389,17 @@ jobs:
           python3 scripts/publish_compose.py --dry-run --image "$IMAGE" --out-dir "$RUNNER_TEMP/compose" "${pack[@]}"
           echo "COMPOSE_DIR=$RUNNER_TEMP/compose" >> "$GITHUB_ENV"
 
+      # Docker Desktop defaults to half the host's memory, 8 GiB on a 16 GB laptop
+      - name: Hold every container to 8 GiB
+        run: |
+          printf '[Slice]\nMemoryMax=8G\nMemorySwapMax=0\n' > "$RUNNER_TEMP/demo.slice"
+          sudo install -m 0644 "$RUNNER_TEMP/demo.slice" /etc/systemd/system/demo.slice
+          sudo systemctl daemon-reload
+          sudo systemctl start demo.slice
+          jq '. + {"cgroup-parent": "demo.slice"}' /etc/docker/daemon.json > "$RUNNER_TEMP/daemon.json"
+          sudo install -m 0644 "$RUNNER_TEMP/daemon.json" /etc/docker/daemon.json
+          sudo systemctl restart docker
+
       # The demo file holds the whole stack plus the demo
       - name: Start the demo and reach the console
         timeout-minutes: 25
@@ -449,6 +460,20 @@ jobs:
         env:
           PACK: ${{ matrix.pack }}
         run: python3 "$GITHUB_WORKSPACE/scripts/demo_verify.py" --pack "$PACK" --file "$FILE"
+
+      # The slice's counters cover every container in it
+      - name: Check the demo fitted in 8 GiB
+        if: always() && env.COMPOSE_DIR != ''
+        run: |
+          slice=/sys/fs/cgroup/demo.slice
+          limit="$(cat "$slice/memory.max")"
+          peak="$(cat "$slice/memory.peak")"
+          echo "limit $limit, peak $peak with page cache"
+          cat "$slice/memory.events"
+          test "$limit" = "$((8 * 1024 ** 3))"
+          # A peak under 1 GiB means the containers ran outside the slice
+          test "$peak" -gt "$((1024 ** 3))"
+          grep -qx 'oom_kill 0' "$slice/memory.events"
 
       - name: Show what did not come up
         if: failure()
