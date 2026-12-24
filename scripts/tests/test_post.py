@@ -21,6 +21,7 @@ from __future__ import annotations
 import datetime
 import json
 import stat
+import subprocess
 from pathlib import Path
 from typing import TypedDict
 
@@ -30,6 +31,7 @@ import _common
 import _pipeline
 import init
 import post
+import seed
 
 # Kept before the autouse fixture replaces it in every test
 _REAL_INGEST_TOKEN = post.ingest_token
@@ -1738,7 +1740,10 @@ class _RoutingEngine:
         self.cleaned: list[tuple[str, list[str]]] = []
         self.created: list[str] = []
         self.deleted: list[str] = []
+        self.deploy_limits: list[int] = []
         self.statements: list[str] = []
+        # The write the engine takes and never answers: its url suffix and the error the caller sees
+        self.unanswered: tuple[str, Exception] | None = None
 
     def cleanup(self, database: str, table: str, marker: str) -> None:
         """Record the table cleaned and the sources already deleted by then."""
@@ -1767,6 +1772,8 @@ class _RoutingEngine:
 
     def post_json(self, url: str, payload: dict, token: str = "", timeout: int = 30):
         if url.endswith("/deploy"):
+            self.deploy_limits.append(timeout)
+            self._drop_answer(url)
             return 200, {"applied": True}
         if payload["source"] in self.sources:
             return 409, {"detail": {"code": "conflict"}}
@@ -1774,7 +1781,12 @@ class _RoutingEngine:
             return self.create_status, {"detail": {"code": "validation_error"}}
         self.sources[payload["source"]] = _ago(0)
         self.created.append(payload["source"])
+        self._drop_answer(url)
         return self.create_status, {"source": payload["source"]}
+
+    def _drop_answer(self, url: str) -> None:
+        if self.unanswered and url.endswith(self.unanswered[0]):
+            raise self.unanswered[1]
 
     def delete(self, url: str, token: str = "", timeout: int = 10) -> int:
         name = url.rsplit("/", 1)[-1]
@@ -1836,6 +1848,54 @@ def test_the_routing_claim_removes_only_the_source_it_created(
     assert engine.deleted == engine.created
     dropped = [sql.removesuffix(" SYNC").rsplit(" ", 1)[1] for sql in engine.statements]
     assert dropped == [f"dfe.{name}" for name in engine.created]
+
+
+@pytest.mark.parametrize(
+    "unanswered",
+    [
+        pytest.param(
+            ("/sources", post.ApiUnreachable("POST timed out")), id="create-unreachable"
+        ),
+        pytest.param(
+            ("/deploy", post.ApiUnreachable("POST timed out")), id="deploy-unreachable"
+        ),
+        pytest.param(
+            ("/deploy", subprocess.TimeoutExpired("docker", 45)), id="deploy-exec-hung"
+        ),
+        pytest.param(("/deploy", TimeoutError("timed out")), id="deploy-socket"),
+    ],
+)
+def test_a_routing_write_with_no_answer_fails_and_removes_the_source(
+    monkeypatch: pytest.MonkeyPatch, unanswered: tuple[str, Exception]
+) -> None:
+    engine = _routing_engine(monkeypatch)
+    engine.unanswered = unanswered
+
+    claim = post._verify_routing_applied(catch_all="main", database="dfe")
+
+    assert claim.failed == 1
+    assert engine.deleted == engine.created
+    assert len(engine.created) == 1
+    dropped = [sql.removesuffix(" SYNC").rsplit(" ", 1)[1] for sql in engine.statements]
+    assert dropped == [f"dfe.{name}" for name in engine.created]
+
+
+def test_the_self_test_and_the_seed_give_a_deploy_the_same_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = _routing_engine(monkeypatch)
+    seeded: list[int] = []
+
+    def seed_post(url: str, payload: dict, token: str = "", timeout: int = 30):
+        seeded.append(timeout)
+        return 200, {"applied": True}
+
+    monkeypatch.setattr(seed, "_api_post_json", seed_post)
+
+    post._verify_routing_applied(catch_all="main", database="dfe")
+    seed._deploy(base="http://engine/api/v1", name="syslog", token="t")
+
+    assert engine.deploy_limits == seeded
 
 
 def test_each_routing_run_makes_a_source_of_its_own(
@@ -1980,6 +2040,65 @@ def test_a_profile_without_the_runner_is_not_asked_for_its_metrics(
 
     assert asked == []
     assert "dfe-hunt-runner is not in the active profile" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("bus", "reported", "failed", "says"),
+    [
+        (
+            True,
+            {"kafka.partition.current_offset", "kafka.topic.partitions"},
+            0,
+            "PASS  Kafka topic metrics are in dfe",
+        ),
+        (
+            True,
+            {"kafka.topic.partitions"},
+            1,
+            "FAIL  nothing in dfe named kafka.partition.current_offset within",
+        ),
+        (
+            True,
+            set(),
+            1,
+            "FAIL  nothing in dfe named kafka.partition.current_offset, kafka.topic.partitions",
+        ),
+        (False, set(), 0, "this tier has no bus"),
+    ],
+    ids=["arrived", "offsets-missing", "none", "no-bus"],
+)
+def test_a_tier_with_a_broker_has_to_report_its_topics(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    bus: bool,
+    reported: set[str],
+    failed: int,
+    says: str,
+) -> None:
+    monkeypatch.setattr(_pipeline, "time", _Clock())
+    asked = _reported(monkeypatch, names=reported)
+    monkeypatch.setattr(post, "_tier_has_bus", lambda: bus)
+
+    assert post._verify_kafka_metrics(database="dfe") == failed
+
+    assert says in capsys.readouterr().err
+    assert bool(asked) is bus
+    assert all("ServiceName = 'kafka'" in sql for sql in asked)
+
+
+def test_missing_topic_metrics_fail_the_self_monitoring_claim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(post, "_resolved_services", lambda: [post.OTEL_SERVICE])
+    monkeypatch.setattr(
+        post, "otel_fresh_counts", lambda *_, **__: {"otel_metrics_gauge": 1}
+    )
+    monkeypatch.setattr(post, "_container_logs_expected", lambda: False)
+    monkeypatch.setattr(post, "_verify_service_metrics", lambda **_: 0)
+    monkeypatch.setattr(post, "_verify_hunt_runner_metrics", lambda **_: 0)
+    monkeypatch.setattr(post, "_verify_kafka_metrics", lambda **_: 1)
+
+    assert post._verify_self_monitoring().failed == 1
 
 
 @pytest.mark.parametrize(

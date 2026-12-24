@@ -72,6 +72,7 @@ from post import (  # noqa: E402
     ADMIN_NAME_KEY,
     ADMIN_PASSWORD_KEY,
     APP_CONFIG_DIR_KEY,
+    DEPLOY_TIMEOUT_SECONDS,
     TARGET_DB,
     ApiUnreachable,
     IngestNotReady,
@@ -108,8 +109,6 @@ class SeedError(Exception):
 
 # Heads the seed account passwords this appends to env/engine.env
 ACCOUNT_PASSWORD_BANNER = "## Seed account passwords, handed over by `make creds`"
-# A deploy runs DDL, topic creation and app overlay commits, and its restart hints are only ever reported once.
-DEPLOY_TIMEOUT_SECONDS = 90
 EVENTS = "events"
 # Every engine call the seeder makes can fail in one of these ways without the engine answering.
 ENGINE_FAULTS = (ApiUnreachable, OSError, subprocess.TimeoutExpired)

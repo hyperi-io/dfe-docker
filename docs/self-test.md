@@ -17,7 +17,7 @@ Copyright: (c) 2026 HYPERI PTY LIMITED
 `make post` makes up to seven claims. Each one it asserts must hold and it ends by printing how many it asserted and which it skipped. A run passes with at least one claim asserted and none failed, so read that line: once the bootstrap admin is retired, the observability, console, hunts and routing claims have no login to run with and skip.
 
 - Ingest: Three marked events posted at the profile's ingest edge come back as those exact rows in `dfe.main` inside 60s. Without a login it sends the [ingest token](seeding.md#what-each-target-creates) `.tmp/ingest-token` records.
-- Self-monitoring, when a collector is running. Rows in the `dfe.otel_*` tables NEWER than five minutes and a row in `dfe.otel_logs` under each of `dfe-engine`, `dfe-loader` and `dfe-receiver` written since that container started. On the gRPC tier the loader logs at startup and is quiet after it, so a five-minute window can age its only lines out while the earlier claims run. Every service that pushes has fresh metric rows under its own name and the hunt runner reports `dfe_hunt_backlog` and `dfe_hunt_tick_duration_seconds`.
+- Self-monitoring, when a collector is running. Rows in the `dfe.otel_*` tables NEWER than five minutes and a row in `dfe.otel_logs` under each of `dfe-engine`, `dfe-loader` and `dfe-receiver` written since that container started. On the gRPC tier the loader logs at startup and is quiet after it, so a five-minute window can age its only lines out while the earlier claims run. Every service that pushes has fresh metric rows under its own name and the hunt runner reports `dfe_hunt_backlog` and `dfe_hunt_tick_duration_seconds`. On a tier with a broker, the collector's `kafka.partition.current_offset` and `kafka.topic.partitions` metrics have arrived too.
 - Observability, when dfe-hyperdx is running. Its API returns the six seeded sources and at least one provisioned dashboard, read through the proxy that gives it an identity.
 - Console: Those same marked rows read back through the engine query API.
 - Hunts: A hunt created while the runner is up is picked up without a restart and a run queued through the API detects exactly the events its rule matches and none of its near misses.
@@ -39,7 +39,7 @@ DFE_POST_ENABLED=false make ci   # opt out
 
 It is not a Docker `HEALTHCHECK`, which runs inside one container with no view of the others and repeats forever, so it would inject test events into a production ingest path on a timer.
 
-Once every claim has run, the three ingest rows are deleted: a lightweight `DELETE` or a mutation (`ALTER TABLE ... DELETE`) on a table with projections that refuse one. A delete that does not finish within 60s is reported, never failed.
+Once every claim has run, the three ingest rows are deleted: a lightweight `DELETE` or a mutation (`ALTER TABLE ... DELETE`) on a table with projections that refuse one. A delete that doesn't finish within 60s is reported, never failed.
 
 Tunables: `DFE_POST_HOST` (default `localhost`), `DFE_POST_DATABASE` (`dfe`), `DFE_POST_TABLE` (`main`). It proves nothing about profiles you are not running or about throughput.
 
@@ -51,3 +51,4 @@ Tunables: `DFE_POST_HOST` (default `localhost`), `DFE_POST_DATABASE` (`dfe`), `D
 - SKIP: the profile has no ingest component at all, so there is no ingest path to send a row through. A run in which every claim skipped fails, because it proved nothing.
 - FAIL, no otel table readable within 120s: nothing could read the otel tables, which dfe-engine creates from dfe-schemas. Read the engine's and the collector's logs.
 - FAIL, no fresh rows: the tables exist and nothing recent is in them, so the services are not exporting ([common-failures.md](common-failures.md#the-self-test-fails-on-self-telemetry)).
+- FAIL, no Kafka topic metrics: the collector read no topic from the broker within 180 seconds, so DFE Kafka shows no topics. `docker compose logs otel-collector` names the error.

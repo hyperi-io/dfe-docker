@@ -127,13 +127,17 @@ make clean   # stop everything and DELETE the volumes, including ClickHouse
 
 ## Seeing your own data go through
 
-Send an event to dfe-receiver, which every profile runs:
+Send an event to dfe-receiver, which every profile runs. The self test `make up` ran made an ingest credential, so the receiver takes only its bearer token, which is in `.tmp/ingest-token` ([seeding](seeding.md#what-each-target-creates)):
 
 ```bash
-curl -X POST http://localhost:8080/ingest \
-  -H 'Content-Type: application/json' \
-  -d '{"_source":"main","message":"hello dfe"}'
+printf 'Authorization: Bearer %s\n' "$(cat .tmp/ingest-token)" |
+  curl -X POST http://localhost:8080/ingest \
+    -H @- \
+    -H 'Content-Type: application/json' \
+    -d '{"_source":"main","message":"hello dfe"}'
 ```
+
+A stack from the published files, or one that has always run with `DFE_POST_ENABLED=false`, has no credential and takes the same request without the `Authorization` header. Turning the self test off later doesn't remove a credential already made.
 
 `make post` reads the resolved profile and skips on one with no receiver, so if you are not sure which you have, run that instead.
 
@@ -182,10 +186,10 @@ It needs a profile that runs dfe-transform-elastic per source, which is `single`
 git clone https://github.com/hyperi-io/dfe-docker && cd dfe-docker
 make demo                      # 20 lines a second over TCP, until you stop it or the receiver restarts
 make demo DEMO_RATE=100        # replaces a running stream with a faster one
-make demo-stop                 # removes the whole demo, as do `make down`, `up`, `ci` and `dev`
+make demo-stop                 # removes the demo, as do `make down`, `up`, `ci` and `dev`
 ```
 
-The demo is one set of pieces, listed in [`resources/demo/demo.json`](../resources/demo/demo.json). `make demo` installs all of it and `make demo-stop` removes all of it. A re-run replaces the pieces and never duplicates them, and a piece that fails to install takes the rest out again. `make up` installs none of it.
+The demo is one set of pieces, listed in [`resources/demo/demo.json`](../resources/demo/demo.json). `make demo` installs all of it and `make demo-stop` removes all of it but the last two rows. It deletes sources, hunts, rules, dashboards and saved searches only in a checkout where `make demo` ran, so your own of the same name stay elsewhere. A re-run replaces the pieces and never duplicates them, and a piece that fails to install takes the rest out again. `make up` installs none of it.
 
 | Piece | Where | What it is |
 |-------|-------|------------|
@@ -193,13 +197,15 @@ The demo is one set of pieces, listed in [`resources/demo/demo.json`](../resourc
 | Fetchers | `feodo-c2`, `component-releases` | Pull beside the receiver's push. `feodo-c2` takes the abuse.ch Feodo Tracker botnet command-and-control blocklist every 5 minutes as one snapshot a poll. Its rows land in `dfe.feodo-c2`. `component-releases` takes the latest GitHub release of each public DFE component every 15 minutes, to stay inside GitHub's 60 unauthenticated requests an hour |
 | Archive | `demo-syslog` has `archive: true` | On a Kafka profile dfe-archiver writes the raw syslog lines to the `archiver-data` volume (`file:///var/lib/dfe-archiver/archive`). dfe-archiver has no retention of its own, so the pack runs a pruner that keeps the archive to 15 minutes and 200 MB. A gRPC profile runs no archiver, so there the Source is created without archiving |
 | Console | [`resources/demo/console/`](../resources/demo/console/) | A dashboard per source and one for the stack's health and saved searches with a live tail for each streamed source. Every name starts `demo-` |
+| Hunts and rules | [`resources/demo/hunts/`](../resources/demo/hunts/), [`resources/demo/rules/`](../resources/demo/rules/) | Failed logons on the Cisco ASAs and denied SSH on the FortiGates, each a rule and the hunt that runs it |
+| Setup | org `demo`, admin `ops`, account `demo-analyst` | The engine opens every console page on its setup wizard until the deployment has an org and an admin besides the bootstrap one. `make demo` creates `ops`, the starter admin of `make accounts`, while the engine still asks for one, and `make creds` prints its password. In the published demo nobody holds its password, so don't retire the bootstrap admin there: only the break-glass login would be left. `make demo-stop` leaves all three |
 | Tables | `dfe.cisco-asa`, `dfe.fortinet`, `dfe.demo-syslog`, `dfe.component-releases`, `dfe.feodo-c2` | `make demo-stop` leaves them, with their rows, because only the engine issues ClickHouse DDL and it never drops a table. The next `make demo` goes on in them and `make clean` removes them with the volumes |
 
 Each device loops over the sample lines in [`resources/demo/events/<source>/`](../resources/demo/events/), which `python3 resources/demo/events/generate.py` regenerates. The run turns on dfe-receiver's syslog listener (UDP and TCP on port 514) and recreates what that changes. It returns once every device table has gained rows and the archive holds a file and leaves the stream running:
 
 ```console
-demo -   console demo-cisco-asa: http://localhost:8090/dashboards/<id>
-demo -   console demo-feodo-c2-all: http://localhost:8090/search/<id>
+demo -   console demo-cisco-asa: https://localhost:8090/dashboards/<id>
+demo -   console demo-feodo-c2-all: https://localhost:8090/search/<id>
 demo -   dfe.cisco-asa: +N rows
 demo -   dfe.fortinet: +N rows
 demo -   dfe.demo-syslog: +0 rows
@@ -213,7 +219,7 @@ demo - WARNING no rows in 'dfe.component-releases' yet. A fetcher's first poll w
 demo - PASS every vendor table gained rows and the archiver wrote files, ready to query in the console's Search. The stream runs until `make demo-stop` or a receiver restart
 ```
 
-`dfe.component-releases` fills about 15 minutes in and the demo does not wait for it: an empty fetcher table only warns. A fetcher the profile cannot run or the engine cannot set up is skipped with a WARNING while the firewall stream runs on. A stack with the console's Search switched off gets no console pieces.
+`dfe.component-releases` fills about 15 minutes in and the demo doesn't wait for it: an empty fetcher table only warns. A fetcher the profile can't run or the engine can't set up is skipped with a WARNING while the firewall stream runs on. A stack with the console's Search switched off gets no console pieces.
 
 `dfe.demo-syslog` holds the lines no detector claimed. The replay script comes from the dfe-transform-elastic release the stack pins, so the demo needs a release with agentless detection and stops before changing anything on one without it. A `make dev` stack takes `make demo DEV=1`, which reads the script from `DFE_SRC_ROOT` when that is set.
 
@@ -241,7 +247,7 @@ It **is** the same image, from the same registry, that a Kubernetes deployment
 would run. There is no separate "demo build" - what you are evaluating is the
 real thing, packaged differently.
 
-It is **not** secured, though it is not open either. `make init` mints two logins - `admin` for the console and the engine API and `breakglass` for recovery - and generates ClickHouse's password with them. `make creds` prints the admin one on a terminal and names the `env/engine.env` key holding the other. `access-summary.md`, written beside `.env` and readable only by you, holds both. Kafbat answers anyone who can reach it. The `auth` profile adds an OIDC sign-in to Kafbat and the console's Search origins. The published compose files serve no TLS. `make up` serves the console over [console TLS](configuration.md#console-tls) with a certificate it mints, which encrypts the link and does not limit who can reach it. Plain http is fine on your machine and on a throwaway demo box. It is not fine on anything reachable by people you have not met.
+It is **not** secured, though it is not open either. `make init` mints two logins - `admin` for the console and the engine API and `breakglass` for recovery - and generates ClickHouse's password with them. `make creds` prints the admin one on a terminal and names the `env/engine.env` key holding the other. `access-summary.md`, written beside `.env` and readable only by you, holds both. Kafbat answers anyone who can reach it. The `auth` profile adds an OIDC sign-in to Kafbat and the console's Search origins. The published compose files serve no TLS. `make up` serves the console over [console TLS](configuration.md#console-tls) with a certificate it mints, which encrypts the link and doesn't limit who can reach it. Plain http is fine on your machine and on a throwaway demo box. It is not fine on anything reachable by people you have not met.
 
 If the proof of concept goes well and the box becomes something real - even
 something small - read [operating.md](operating.md) before it does. Small is

@@ -838,6 +838,7 @@ class TestCompleteSetup:
             demo, "_name_your_org", lambda **kwargs: named.append(kwargs)
         )
         monkeypatch.setattr(demo, "_api_post_json", post)
+        monkeypatch.setattr(demo, "_first_user_pending", lambda **_: False)
         monkeypatch.setattr(
             demo._reauth,
             "account_grant",
@@ -865,6 +866,69 @@ class TestCompleteSetup:
         assert posted[0]["groups"] == [f"{demo.DEMO_ORG}-viewers"]
         assert sent == [{"X-DFE-Reauth": f"grant-for-{demo.DEMO_ANALYST}-pw"}]
         assert len(posted[0]["password"]) >= 32
+
+    @pytest.mark.parametrize(
+        ("answers", "published", "creates", "refused"),
+        [
+            ([["first_user"], []], False, True, None),
+            ([[]], False, False, None),
+            ([["first_user"], []], True, True, None),
+            ([["first_user"], ["first_user"]], False, True, "still asks for a first"),
+            ([None], False, False, "returned HTTP 500"),
+        ],
+        ids=["fresh", "set-up", "published-demo", "still-pending", "unreadable"],
+    )
+    def test_creates_the_starter_admin_only_while_the_engine_asks_for_one(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        answers: list[list[str] | None],
+        published: bool,
+        creates: bool,
+        refused: str | None,
+    ) -> None:
+        left = list(answers)
+        ensured = []
+
+        def setup_status(*, token: str, url: str) -> tuple[int, dict]:
+            assert url == "http://engine/auth/setup-status"
+            pending = left.pop(0)
+            if pending is None:
+                return 500, {}
+            return 200, {"initial_setup": {"pending_steps": pending}}
+
+        def ensure(
+            *, base: str, body: dict, kind: str, name: str, session: demo.Session
+        ) -> None:
+            if kind == "accounts":
+                ensured.append((name, body))
+
+        monkeypatch.setattr(demo, "_api_get_json", setup_status)
+
+        def post(url: str, body: dict, **_: object) -> tuple[int, dict]:
+            assert url == "http://engine/auth/accounts"
+            if body["username"] != demo.DEMO_ANALYST:
+                ensured.append((body["username"], body))
+            return 201, {}
+
+        monkeypatch.setattr(demo, "_api_post_json", post)
+        monkeypatch.setattr(demo, "_ensure", ensure)
+        monkeypatch.setattr(demo, "_name_your_org", lambda **_: None)
+        monkeypatch.setattr(demo, "in_stack", lambda: published)
+        monkeypatch.setattr(demo._reauth, "account_grant", lambda **_: None)
+
+        if refused is None:
+            demo._complete_setup(base="http://engine", session=_SESSION)
+        else:
+            with pytest.raises(demo.DemoError, match=refused):
+                demo._complete_setup(base="http://engine", session=_SESSION)
+
+        assert left == []
+        assert [name for name, _ in ensured] == (["ops"] if creates else [])
+        for _, body in ensured:
+            assert "dfe-admins" in body["groups"]
+            # Minted into env/engine.env, which the published demo does not have
+            assert len(body.get("password", "")) >= (32 if published else 0)
+            assert ("password" in body) is published
 
 
 class TestEventsDir:

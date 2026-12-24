@@ -307,7 +307,9 @@ def summary_lines(*, values: dict[str, str], reveal: bool = True) -> list[str]:
     lines.append(f"    show again   {_creds_command()}")
     lines.append("")
     lines.append("  Next")
-    lines.append("    1. Finish the first-run wizard in the console.")
+    lines.append(
+        "    1. Finish the first-run wizard in the console, unless `make demo` has."
+    )
     lines.append(
         "    2. Retire the bootstrap admin from its last step once your own admin "
         f"exists, then delete {_ADMIN_PASSWORD_KEY} from {engine_env}."
