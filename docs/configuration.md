@@ -460,7 +460,7 @@ Arms an oauth2-proxy per infra-UI origin, see [auth-profile.md](auth-profile.md)
 | `DFE_OAUTH2_PROXY_COOKIE_DOMAIN`                 | Cookie domain. Blank is a host-only cookie, which shares one session across the box  | blank                                                               |
 | `DFE_OAUTH2_PROXY_COOKIE_SECURE`                 | Set the Secure cookie flag. `true` on plain HTTP loops the sign-in, so set it only where the gates serve https, which console TLS does | `true` under console TLS, else `false` |
 | `DFE_OAUTH2_PROXY_EXTERNAL_ORIGIN`               | Scheme and host only, no port, the OAuth redirect URLs are built from. Overrides `DFE_EXTERNAL_ORIGIN` | follows `DFE_EXTERNAL_ORIGIN`                                       |
-| `DFE_OAUTH2_PROXY_VERSION`                       | Override the oauth2-proxy image pin. Not SSoT-derived, so keep the `tag@sha256` form | pinned in `docker-compose.yml`                                      |
+| `DFE_OAUTH2_PROXY_VERSION`                       | Override the oauth2-proxy image pin. Not SSoT-derived, so keep the `tag@sha256` form | pinned in `compose/oauth2-proxy.yml`                                |
 
 ## App contracts, and the custom environment the console writes
 
@@ -530,7 +530,7 @@ The DFE images are published from the component repos and `make stack` pins each
 - `ghcr.io/hyperi-io/dfe-transform-vrl`
 - `ghcr.io/hyperi-io/dfe-ui`
 
-This repo publishes `ghcr.io/hyperi-io/dfe-docker`, the image that sets up a folder and the compose files under its `compose`, `demo` and `demo-<pack>` tags. The third-party images are `clickhouse/clickhouse-server`, `apache/kafka`, `redpandadata/redpanda`, `ghcr.io/kafbat/kafka-ui`, `envoyproxy/envoy`, `otel/opentelemetry-collector-contrib`, `ghcr.io/documentdb/documentdb/documentdb-local` and `quay.io/oauth2-proxy/oauth2-proxy`. `docker-compose.yml` names each with the variable that pins it.
+This repo publishes `ghcr.io/hyperi-io/dfe-docker`, the image that sets up a folder and the compose files under its `compose`, `demo` and `demo-<pack>` tags. The third-party images are `clickhouse/clickhouse-server`, `apache/kafka`, `redpandadata/redpanda`, `ghcr.io/kafbat/kafka-ui`, `envoyproxy/envoy`, `otel/opentelemetry-collector-contrib`, `ghcr.io/documentdb/documentdb/documentdb-local` and `quay.io/oauth2-proxy/oauth2-proxy`. The compose files name each with the variable that pins it.
 
 
 ## Related

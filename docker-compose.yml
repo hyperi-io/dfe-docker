@@ -752,7 +752,6 @@ services:
   # ============================================================
 
   oauth2-proxy-kafbat:
-    image: quay.io/oauth2-proxy/oauth2-proxy:${DFE_OAUTH2_PROXY_VERSION:-v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048}
     container_name: ${DFE_CONTAINER_PREFIX:-}dfe-oauth2-proxy-kafbat
     extends: {file: compose/oauth2-proxy.yml, service: oauth2-proxy}
     ports:
@@ -766,7 +765,6 @@ services:
         required: false
 
   oauth2-proxy-hyperdx:
-    image: quay.io/oauth2-proxy/oauth2-proxy:${DFE_OAUTH2_PROXY_VERSION:-v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048}
     container_name: ${DFE_CONTAINER_PREFIX:-}dfe-oauth2-proxy-hyperdx
     extends: {file: compose/oauth2-proxy.yml, service: oauth2-proxy}
     ports:
@@ -780,7 +778,6 @@ services:
         required: false
 
   oauth2-proxy-hyperdx-api:
-    image: quay.io/oauth2-proxy/oauth2-proxy:${DFE_OAUTH2_PROXY_VERSION:-v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048}
     container_name: ${DFE_CONTAINER_PREFIX:-}dfe-oauth2-proxy-hyperdx-api
     extends: {file: compose/oauth2-proxy.yml, service: oauth2-proxy}
     ports:
