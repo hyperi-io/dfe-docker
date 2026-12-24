@@ -2043,6 +2043,65 @@ def test_a_profile_without_the_runner_is_not_asked_for_its_metrics(
 
 
 @pytest.mark.parametrize(
+    ("bus", "reported", "failed", "says"),
+    [
+        (
+            True,
+            {"kafka.partition.current_offset", "kafka.topic.partitions"},
+            0,
+            "PASS  Kafka topic metrics are in dfe",
+        ),
+        (
+            True,
+            {"kafka.topic.partitions"},
+            1,
+            "FAIL  nothing in dfe named kafka.partition.current_offset within",
+        ),
+        (
+            True,
+            set(),
+            1,
+            "FAIL  nothing in dfe named kafka.partition.current_offset, kafka.topic.partitions",
+        ),
+        (False, set(), 0, "this tier has no bus"),
+    ],
+    ids=["arrived", "offsets-missing", "none", "no-bus"],
+)
+def test_a_tier_with_a_broker_has_to_report_its_topics(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    bus: bool,
+    reported: set[str],
+    failed: int,
+    says: str,
+) -> None:
+    monkeypatch.setattr(_pipeline, "time", _Clock())
+    asked = _reported(monkeypatch, names=reported)
+    monkeypatch.setattr(post, "_tier_has_bus", lambda: bus)
+
+    assert post._verify_kafka_metrics(database="dfe") == failed
+
+    assert says in capsys.readouterr().err
+    assert bool(asked) is bus
+    assert all("ServiceName = 'kafka'" in sql for sql in asked)
+
+
+def test_missing_topic_metrics_fail_the_self_monitoring_claim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(post, "_resolved_services", lambda: [post.OTEL_SERVICE])
+    monkeypatch.setattr(
+        post, "otel_fresh_counts", lambda *_, **__: {"otel_metrics_gauge": 1}
+    )
+    monkeypatch.setattr(post, "_container_logs_expected", lambda: False)
+    monkeypatch.setattr(post, "_verify_service_metrics", lambda **_: 0)
+    monkeypatch.setattr(post, "_verify_hunt_runner_metrics", lambda **_: 0)
+    monkeypatch.setattr(post, "_verify_kafka_metrics", lambda **_: 1)
+
+    assert post._verify_self_monitoring().failed == 1
+
+
+@pytest.mark.parametrize(
     ("selected", "started", "expected"),
     [
         pytest.param(

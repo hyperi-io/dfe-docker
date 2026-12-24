@@ -55,6 +55,7 @@ from _common import (  # noqa: E402
     PER_SOURCE_APPS_VAR,
     PROFILE_MK,
     REPO_ROOT,
+    SEED_DIR,
     TRANSFORM_APP_PREFIX,
     _load_dotenv,
     _load_env_file,
@@ -106,9 +107,11 @@ TRANSFORM_REPO = "dfe-transform-elastic"
 TRANSFORM_VERSION_KEY = "DFE_TRANSFORM_ELASTIC_VERSION"
 # A mirror, or a remote carrying credentials, to fetch the transform from
 SRC_REMOTE_KEY = "DFE_SRC_REMOTE"
-# The org and account the engine's first-run setup asks for
+# The org the engine's first-run setup asks for, and the account that shows what a tenant user holds
 DEMO_ORG = "demo"
 DEMO_ANALYST = "demo-analyst"
+# The starter admin `make accounts` creates, which is also the first user the engine's setup asks for
+FIRST_USER_FILE = SEED_DIR / "accounts" / "ops.yaml"
 RECEIVER_SERVICE = "dfe-receiver"
 # The broker volume's mount, on the disk the whole stack shares
 BROKER_DATA_DIR = "/var/lib/redpanda/data"
@@ -670,9 +673,9 @@ def _counts(*, tables: list[str]) -> dict[str, int | None]:
 
 
 def _complete_setup(*, base: str, session: Session) -> None:
-    """Make the organisation and the real user the engine's first-run setup asks for, and name the organisation as the deployment's own so a record naming no org takes its tenant id.
+    """Make the organisation and the system admin the engine's first-run setup asks for, and name the organisation as the deployment's own so a record naming no org takes its tenant id.
 
-    Without them every console page opens on the setup wizard. Nobody logs in as the analyst, so its password is random and never shown. An org's account holds only the org's own groups, and the engine makes `<org>-viewers` with the org.
+    Without both every console page opens on the setup wizard. The admin is the starter account of `make accounts`, its password minted into env/engine.env for `make creds`, and it is created only while the engine still asks for one. The published demo keeps no env/engine.env, so it creates none. Nobody logs in as the analyst, so its password is random and never shown. An org's account holds only the org's own groups, and the engine makes `<org>-viewers` with the org.
     """
     org = _read_body(kind="orgs", path=ORGS_DIR / f"{DEMO_ORG}.yaml")
     _ensure(base=base, body=org, kind="orgs", name=DEMO_ORG, session=session)
@@ -695,7 +698,27 @@ def _complete_setup(*, base: str, session: Session) -> None:
             f"creating account {DEMO_ANALYST!r} returned "
             f"{problem_code(answer=answer, status=status)}"
         )
-    _print(msg=f"setup complete: organisation {DEMO_ORG!r}, account {DEMO_ANALYST!r}")
+    _print(msg=f"organisation {DEMO_ORG!r} and account {DEMO_ANALYST!r} are in place")
+    if not (_first_user_pending(base=base, token=session.token)):
+        return
+    if in_stack():
+        _print(
+            msg="the console opens on its setup wizard until you create the first admin in it"
+        )
+        return
+    body = _read_body(kind="accounts", path=FIRST_USER_FILE)
+    _ensure(
+        base=base,
+        body=body,
+        kind="accounts",
+        name=body["username"],
+        session=session,
+    )
+    if _first_user_pending(base=base, token=session.token):
+        raise DemoError(
+            f"the engine still asks for a first admin with account {body['username']!r} in place, "
+            "so the console opens on its setup wizard"
+        )
 
 
 def _create(*, base: str, body: dict, token: str) -> dict:
@@ -882,6 +905,14 @@ def _first_event(*, events: Path) -> dict | None:
     except json.JSONDecodeError:
         return None
     return record if isinstance(record, dict) else None
+
+
+def _first_user_pending(*, base: str, token: str) -> bool:
+    """Whether the engine's first-run setup still asks for a system admin of the deployment's own."""
+    status, answer = _api_get_json(token=token, url=f"{base}/auth/setup-status")
+    if status != 200 or not (isinstance(answer, dict)):
+        raise DemoError(f"GET '/auth/setup-status' returned HTTP {status}")
+    return "first_user" in answer["initial_setup"]["pending_steps"]
 
 
 def _generator_output(*, container: str) -> str:
@@ -1387,7 +1418,7 @@ def _keep_failure_files() -> None:
 def _remove_pack(*, args: argparse.Namespace, manifest: dict) -> None:
     """Take what the demo put in out again: the stream, the pruner, the hunts and rules, the sources, the console objects, the cursors and the archived objects. A step that cannot be done warns, and the rest still run.
 
-    The setup org and its account stay, because without them the console opens on its setup wizard.
+    The setup org and the accounts stay, because without the org and an admin the console opens on its setup wizard.
     """
     manifest = {**manifest, "sources": _installed_sources(manifest=manifest)}
     # `_run` writes the record before it creates anything, so it also covers an install that failed part way
