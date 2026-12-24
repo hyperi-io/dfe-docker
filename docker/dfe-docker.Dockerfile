@@ -44,7 +44,7 @@ COPY . .
 
 # `latest` resolves at init, a release build passes its stack
 ARG STACK=latest
-# The demo's replay script at the stack's transform tag, so its first start fetches nothing from GitHub
+# The demo's replay script at this stack's transform tag. An init on another stack fetches its own from GitHub
 RUN DFE_TRANSFORM_ELASTIC_VERSION="$(python3 scripts/stack.py --print DFE_TRANSFORM_ELASTIC_VERSION "${STACK}")" \
     && export DFE_TRANSFORM_ELASTIC_VERSION \
     && python3 scripts/demo_seed.py bake --generator scripts/replay_syslog.py \
