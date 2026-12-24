@@ -605,22 +605,31 @@ def test_a_failed_source_delete_does_not_keep_the_sources_after_it(
 
 
 @pytest.mark.parametrize(
-    ("installed", "refused"),
+    ("installed", "stays"),
     [
-        pytest.param(False, False, id="never-ran-here"),
-        pytest.param(True, False, id="installed"),
-        pytest.param(True, True, id="a-hunt-stays"),
+        pytest.param(False, "", id="never-ran-here"),
+        pytest.param(True, "", id="installed"),
+        pytest.param(True, "hunt", id="a-hunt-stays"),
+        pytest.param(True, "console", id="a-dashboard-stays"),
     ],
 )
-def test_removes_hunts_and_rules_only_where_the_demo_was_installed(
+def test_removes_the_packs_objects_only_where_the_demo_was_installed(
     engine: _Engine,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     installed: bool,
-    refused: bool,
+    stays: str,
 ) -> None:
+    console_removals: list[str] = []
+
     def container(*, service: str) -> str:
-        return "engine" if service == demo.ENGINE_SERVICE else ""
+        return service if service in (demo.ENGINE_SERVICE, demo.HYPERDX_SERVICE) else ""
+
+    def remove_console(*, token: str) -> int:
+        console_removals.append(token)
+        if stays == "console":
+            raise demo.DemoError("the console refused a delete")
+        return 1
 
     def docker(*, args: list[str], **_: object) -> demo.subprocess.CompletedProcess:
         return demo.subprocess.CompletedProcess(
@@ -643,7 +652,7 @@ def test_removes_hunts_and_rules_only_where_the_demo_was_installed(
             json.dumps({"sources": manifest["sources"]}), encoding="utf-8"
         )
         engine.held |= {f"/sources/{name}" for name in manifest["sources"]}
-    engine.refused = hunts[0] if refused else ""
+    engine.refused = hunts[0] if stays == "hunt" else ""
     # No docker, login or `make apply` behind the removal
     monkeypatch.setenv(IN_STACK_KEY, "true")
     monkeypatch.setattr(demo, "INSTALLED_FILE", record)
@@ -653,6 +662,7 @@ def test_removes_hunts_and_rules_only_where_the_demo_was_installed(
     monkeypatch.setattr(demo, "_engine_base", lambda: engine.url)
     monkeypatch.setattr(demo, "_load_dotenv", nothing)
     monkeypatch.setattr(demo, "_load_env_file", nothing)
+    monkeypatch.setattr(demo, "_remove_console", remove_console)
     monkeypatch.setattr(demo, "_session", session)
     args = argparse.Namespace(
         container="stream", dev=False, image="image", pruner="pruner"
@@ -660,9 +670,10 @@ def test_removes_hunts_and_rules_only_where_the_demo_was_installed(
 
     demo._remove_pack(args=args, manifest=manifest)
 
-    if refused:
+    if stays == "hunt":
         assert engine.held == {hunts[0]}
     else:
         assert engine.held == (set() if installed else mine)
+    assert console_removals == (["t"] if installed else [])
     # A record kept is what lets the next `make demo-stop` try again
-    assert record.exists() is refused
+    assert record.exists() is bool(stays)

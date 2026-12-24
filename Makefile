@@ -859,11 +859,11 @@ ps: ## Show running containers, and warn about a deleted source's container stil
 down: demo-stop ## Stop and remove containers across all profiles and the `make demo` pack (keeps volumes)
 	docker compose -f docker-compose.yml --profile "*" down --remove-orphans
 
-# The engine's volume goes with its sources, so the instance indexes it wrote into env/ go too.
+# The engine's volume goes with its sources, so the instance indexes it wrote into env/ and the record of what `make demo` installed go too.
 .PHONY: clean
 clean: demo-stop ## Stop and remove all containers and volumes across every profile, the `make demo` pack and dfe-engine's per-source instance indexes
 	docker compose -f docker-compose.yml --profile "*" down -v --remove-orphans
-	rm -f env/*.instances
+	rm -f env/*.instances .tmp/demo/installed.json
 
 # ---------------------------------------------------------------------------
 # Help

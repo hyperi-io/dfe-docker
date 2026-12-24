@@ -189,7 +189,7 @@ make demo DEMO_RATE=100        # replaces a running stream with a faster one
 make demo-stop                 # removes the demo, as do `make down`, `up`, `ci` and `dev`
 ```
 
-The demo is one set of pieces, listed in [`resources/demo/demo.json`](../resources/demo/demo.json). `make demo` installs all of it and `make demo-stop` removes all of it but the last two rows. It deletes sources, hunts and rules only in a checkout where `make demo` ran, so your own of the same name stay elsewhere. A re-run replaces the pieces and never duplicates them, and a piece that fails to install takes the rest out again. `make up` installs none of it.
+The demo is one set of pieces, listed in [`resources/demo/demo.json`](../resources/demo/demo.json). `make demo` installs all of it and `make demo-stop` removes all of it but the last two rows. It deletes sources, hunts, rules, dashboards and saved searches only in a checkout where `make demo` ran, so your own of the same name stay elsewhere. A re-run replaces the pieces and never duplicates them, and a piece that fails to install takes the rest out again. `make up` installs none of it.
 
 | Piece | Where | What it is |
 |-------|-------|------------|

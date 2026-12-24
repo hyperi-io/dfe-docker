@@ -183,7 +183,7 @@ CURSOR_STORAGE = (
 ARCHIVE_TOOL = DEMO_DIR / "archive.py"
 ARCHIVE_ROOT = "/a"
 MANIFEST_FILE = DEMO_DIR / "demo.json"
-# The sources this checkout's demo created, which are all the sources `make demo-stop` deletes. It deletes the pack's hunts and rules only while this record lists one, so `make down` never takes out someone else's object of the same name where no demo ran
+# The sources this checkout's demo created, which are all the sources `make demo-stop` deletes. It deletes the pack's hunts, rules and console objects only while this record lists one, so `make down` never takes out someone else's object of the same name where no demo ran
 INSTALLED_FILE = FETCH_ROOT / "installed.json"
 CONSOLE_DIR = DEMO_DIR / "console"
 # dfe-hyperdx's API as dfe-engine reaches it, which accepts the engine's own token. Everything the pack puts in the console is a plain, deletable object whose name starts with CONSOLE_PREFIX
@@ -1392,7 +1392,7 @@ def _remove_pack(*, args: argparse.Namespace, manifest: dict) -> None:
     manifest = {**manifest, "sources": _installed_sources(manifest=manifest)}
     # `_run` writes the record before it creates anything, so it also covers an install that failed part way
     installed = bool(manifest["sources"])
-    hunts_stayed = False
+    stayed = False
     _stop_stream(container=args.container)
     _stop_stream(container=args.pruner)
     cursors = _cursor_storage()
@@ -1423,13 +1423,14 @@ def _remove_pack(*, args: argparse.Namespace, manifest: dict) -> None:
                     ]
                 for line in lines:
                     _print(msg=line)
-                hunts_stayed = any(line.startswith("WARNING") for line in lines)
-            if _container(service=HYPERDX_SERVICE):
+                stayed = any(line.startswith("WARNING") for line in lines)
+            if installed and _container(service=HYPERDX_SERVICE):
                 try:
                     _print(
                         msg=f"removed {_remove_console(token=token)} console dashboard(s) and saved search(es)"
                     )
                 except (*ENGINE_FAULTS, DemoError) as error:
+                    stayed = True
                     _print(
                         msg=f"WARNING the demo's console objects were not all removed, because {error}. "
                         f"Run `make demo-stop` again"
@@ -1446,9 +1447,9 @@ def _remove_pack(*, args: argparse.Namespace, manifest: dict) -> None:
             _apply(dev=args.dev, environ=dict(os.environ), services=[])
         except DemoError as error:
             _print(msg=f"WARNING {error}")
-        if hunts_stayed:
+        if stayed:
             _print(
-                msg="WARNING run `make demo-stop` again to remove the hunts and rules that stayed"
+                msg="WARNING run `make demo-stop` again to remove what the warnings above name"
             )
         else:
             INSTALLED_FILE.unlink(missing_ok=True)
