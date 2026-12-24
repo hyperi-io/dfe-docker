@@ -20,7 +20,7 @@ Each directory here gets one common source into a local DFE and shows you the ro
 | [otlp](otlp/README.md) | A JSON app log | An OpenTelemetry Collector exporting OTLP/HTTP |
 | [fluent-bit](fluent-bit/README.md) | A JSON app log | Fluent Bit's `forward` output |
 | [entra](entra/README.md) | Entra ID directory audit logs | dfe-fetcher polling Microsoft Graph |
-| [`make demo`](../docs/evaluating.md#raw-syslog-parsed-per-vendor) | Cisco ASA and FortiGate firewall logs | Raw syslog, parsed per vendor |
+| [`make demo`](../docs/evaluating.md#raw-syslog-parsed-per-device) | Cisco ASA and FortiGate firewall logs | Raw syslog, parsed per device |
 
 ## Before any of them
 
@@ -33,10 +33,10 @@ echo 'DFE_PROFILE=single' >> .env
 make up
 ```
 
-Every example defines its source with the `dfe` CLI inside the engine container. Wrap it once per shell and log in as `admin`. It answers `You are now logged in as admin`, and the login lasts until the engine container is recreated.
+Every example defines its source with the `dfe` CLI inside the engine container. Wrap it once per shell and log in as `admin`. It answers `You are now logged in as admin`, and the login lasts until the engine container is recreated. The CLI would otherwise read the engine's `DFE_ENGINE_PROFILE` as the name of a saved login, so the wrapper clears it.
 
 ```bash
-dfe() { docker exec dfe-engine dfe "$@"; }
+dfe() { docker exec -e DFE_ENGINE_PROFILE= dfe-engine dfe "$@"; }
 dfe login --url http://localhost:8000 --username admin --password "$(sed -n 's/^DFE_ENGINE_AUTH_LOCAL_ADMIN_PASSWORD=//p' env/engine.env)"
 ```
 
@@ -45,6 +45,8 @@ Rows are read straight out of ClickHouse:
 ```bash
 docker exec dfe-clickhouse clickhouse-client --query "SHOW TABLES FROM dfe"
 ```
+
+If a read comes back empty, run it again before you tear the example down. On a Kafka profile the loader usually starts reading a new source within a minute or two, and it can take five. Lines sent before then wait in Kafka. Deleting the source deletes its topic, along with any line the loader has not read yet.
 
 A source deploy or a listener switch prints the command that applies it, such as `restart required: make apply SERVICES=dfe-receiver`. Run that line as printed. Nothing here edits a compose file.
 

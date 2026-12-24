@@ -15,7 +15,7 @@ A real Fluent Bit tails five lines of a JSON app log and sends them to dfe-recei
 First, turn the Forward listener on and recreate the receiver:
 
 ```bash
-dfe apps config-put dfe-receiver default \
+dfe apps config put dfe-receiver default \
   --changes '{"config.fluent.enabled": true, "config.fluent.accept_unauthenticated": true}'
 make apply SERVICES=dfe-receiver
 ```
@@ -38,7 +38,7 @@ dfe sources create --source inventory --display-name inventory \
 dfe sources deploy inventory
 ```
 
-The loader takes up to a minute to start writing to a new table, so give it that. Then start Fluent Bit on the receiver's network with [fluent-bit.yaml](fluent-bit.yaml) and the sample log, [inventory.txt](inventory.txt):
+The loader usually takes up to a minute to start writing to a new table, so give it that. Then start Fluent Bit on the receiver's network with [fluent-bit.yaml](fluent-bit.yaml) and the sample log, [inventory.txt](inventory.txt):
 
 ```bash
 docker run -d --name evaluate-fluent-bit --network container:dfe-receiver \
@@ -75,8 +75,8 @@ The table and its rows stay until `make clean`, and so does the `meta/inventory`
 
 ```bash
 docker rm -f evaluate-fluent-bit
-dfe --quiet sources delete inventory
-dfe apps config-delete dfe-receiver default \
+dfe sources delete --yes inventory
+dfe apps config delete --yes dfe-receiver default \
   --path config.fluent.enabled --path config.fluent.accept_unauthenticated
 make apply SERVICES=dfe-receiver
 ```

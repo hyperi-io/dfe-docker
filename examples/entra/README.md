@@ -65,6 +65,6 @@ A refused secret or a missing consent shows up in `docker logs dfe-fetcher-entra
 Delete the source and apply, which removes its container. The table and its rows stay until `make clean`. Then take the four lines back out of `env/fetcher.env`.
 
 ```bash
-dfe --quiet sources delete entra-directory-audits
+dfe sources delete --yes entra-directory-audits
 make apply
 ```

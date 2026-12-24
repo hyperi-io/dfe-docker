@@ -15,7 +15,7 @@ A real OpenTelemetry Collector tails six lines of a JSON app log and exports the
 First, turn the OTLP listener on and recreate the receiver:
 
 ```bash
-dfe apps config-put dfe-receiver default --changes '{"config.otlp.enabled": true}'
+dfe apps config put dfe-receiver default --changes '{"config.otlp.enabled": true}'
 make apply SERVICES=dfe-receiver
 ```
 
@@ -37,7 +37,7 @@ dfe sources create --source checkout --display-name checkout \
 dfe sources deploy checkout
 ```
 
-The loader takes up to a minute to start writing to a new table, so give it that. Then start the collector on the receiver's network with [otel-collector.yaml](otel-collector.yaml) and the sample log, [checkout.txt](checkout.txt). The config parses each JSON line, moves its `msg` into the record body, and sets `service.name` to `checkout`.
+The loader usually takes up to a minute to start writing to a new table, so give it that. Then start the collector on the receiver's network with [otel-collector.yaml](otel-collector.yaml) and the sample log, [checkout.txt](checkout.txt). The config parses each JSON line, moves its `msg` into the record body, and sets `service.name` to `checkout`.
 
 ```bash
 docker run -d --name evaluate-otelcol --network container:dfe-receiver \
@@ -74,7 +74,7 @@ The table and its rows stay until `make clean`, and so does the `meta/checkout` 
 
 ```bash
 docker rm -f evaluate-otelcol
-dfe --quiet sources delete checkout
-dfe apps config-delete dfe-receiver default --path config.otlp.enabled
+dfe sources delete --yes checkout
+dfe apps config delete --yes dfe-receiver default --path config.otlp.enabled
 make apply SERVICES=dfe-receiver
 ```

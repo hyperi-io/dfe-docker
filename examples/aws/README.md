@@ -74,7 +74,7 @@ A refused key shows up in `docker logs dfe-fetcher-aws-cloudtrail` as an `Access
 To tear it down, delete both sources and apply, which removes their containers. Then take the key back out of `env/fetcher.env`.
 
 ```bash
-dfe --quiet sources delete aws-cloudtrail
-dfe --quiet sources delete aws-cloudwatch-logs
+dfe sources delete --yes aws-cloudtrail
+dfe sources delete --yes aws-cloudwatch-logs
 make apply
 ```

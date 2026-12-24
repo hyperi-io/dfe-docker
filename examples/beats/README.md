@@ -12,7 +12,7 @@ Copyright: (c) 2026 HYPERI PTY LIMITED
 
 A real Filebeat ships eight lines of nginx access log to dfe-receiver's Lumberjack listener, the protocol Beats already speak. The source matches on `data_stream.dataset`, the field every Elastic integration stamps, so dfe-transform-elastic runs Elastic's own nginx pipeline and the rows land in `dfe.nginx-access` with ECS columns. Start the stack on `single` and log the CLI in first, as [the examples README](../README.md) shows.
 
-The source is the catalogue's `nginx-access` entry, on the Beats intake. Any other entry works the same way, and `dfe sources catalogue list` shows each one with the dataset it matches.
+The source is the catalogue's `nginx-access` entry, on the Beats intake. Any other entry works the same way, and `dfe sources catalogue` shows each one with the dataset it matches.
 
 ```bash
 dfe sources create --source nginx-access --display-name nginx.access \
@@ -57,7 +57,7 @@ pem() { awk '{printf "%s\\n", $0}' "$1"; }
 Switch the listener on, pointing it at those three variables:
 
 ```bash
-dfe apps config-put dfe-receiver default --changes '{
+dfe apps config put dfe-receiver default --changes '{
   "config.lumberjack.enabled": true,
   "config.lumberjack.tls.enabled": true,
   "config.lumberjack.tls.client_auth": "required",
@@ -67,10 +67,10 @@ dfe apps config-put dfe-receiver default --changes '{
 make apply SERVICES=dfe-receiver
 ```
 
-Now ship the log. Filebeat runs on the receiver's network with [filebeat.yml](filebeat.yml), the sample log and its own certificate. `--strict.perms=false` is there because the config is mounted from your checkout, which Filebeat's own user does not own.
+Now ship the log. Filebeat runs on the receiver's network with [filebeat.yml](filebeat.yml), the sample log and its own certificate. `--strict.perms=false` is there because the config is mounted from your checkout, and Filebeat's own user doesn't own it. `--user` runs it as you, because only you can read the keys made above.
 
 ```bash
-docker run -d --name evaluate-filebeat --network container:dfe-receiver \
+docker run -d --name evaluate-filebeat --network container:dfe-receiver --user "$(id -u):0" \
   -v "$PWD/examples/beats/filebeat.yml:/usr/share/filebeat/filebeat.yml:ro" \
   -v "$PWD/examples/beats/nginx-access.txt:/samples/nginx-access.txt:ro" \
   -v "$PWD/certs/beats:/certs:ro" \
@@ -104,7 +104,7 @@ Every field there came out of Elastic's nginx pipeline, and `DESCRIBE TABLE` on 
 For a first look without certificates, the listener can take any client instead. Port 5044 is not published, so only containers on the stack's network reach it, and that is the only place this setting belongs. Go back to certificates before the port is published. In place of the certificate steps and the listener switch above:
 
 ```bash
-dfe apps config-put dfe-receiver default \
+dfe apps config put dfe-receiver default \
   --changes '{"config.lumberjack.enabled": true, "config.lumberjack.accept_unauthenticated": true}'
 make apply SERVICES=dfe-receiver
 docker run -d --name evaluate-filebeat --network container:dfe-receiver \
@@ -131,8 +131,8 @@ To tear it down, remove Filebeat and the source, and put the listener back to it
 
 ```bash
 docker rm -f evaluate-filebeat
-dfe --quiet sources delete nginx-access
-dfe apps config-delete dfe-receiver default --path config.lumberjack.enabled \
+dfe sources delete --yes nginx-access
+dfe apps config delete --yes dfe-receiver default --path config.lumberjack.enabled \
   --path config.lumberjack.accept_unauthenticated \
   --path config.lumberjack.tls.enabled --path config.lumberjack.tls.client_auth \
   --path config.lumberjack.tls.ca_secret --path config.lumberjack.tls.cert_secret \

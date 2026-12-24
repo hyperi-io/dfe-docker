@@ -12,7 +12,7 @@ Copyright: (c) 2026 HYPERI PTY LIMITED
 
 Four lines of syslog go in, two from `logger` and two from netcat, over TCP and UDP. They land parsed in `dfe.syslog`, one row per line. Start the stack and log the CLI in first, as [the examples README](../README.md) shows.
 
-First, the source. The receiver labels every syslog line `_source: syslog`. This source claims that label and gives it a table with the syslog columns.
+First, the source. The receiver labels every syslog line `_source: syslog`. This source claims that label and gives it a table with the syslog columns. `make demo` has a source that claims the same label, so run `make demo-stop` first if the demo is on.
 
 ```bash
 dfe sources create --source syslog --display-name Syslog \
@@ -27,7 +27,7 @@ The deploy answers with `"applied": true` and the `CREATE TABLE` it ran.
 Then turn the syslog listener on and recreate the receiver:
 
 ```bash
-dfe apps config-put dfe-receiver default \
+dfe apps config put dfe-receiver default \
   --changes '{"config.syslog.enabled": true, "config.syslog.accept_unauthenticated": true}'
 make apply SERVICES=dfe-receiver
 ```
@@ -50,12 +50,12 @@ docker run --rm --network container:dfe-receiver "$NETCAT" sh -c \
   'echo "<134>Oct 28 09:00:00 laptop evaluate: hello from netcat over UDP" | nc -u -w 1 127.0.0.1 514'
 ```
 
-And read them back:
+The loader usually takes up to a minute to start reading a new source, so give it that. Then read them back:
 
 ```bash
 docker exec dfe-clickhouse clickhouse-client --query "
   SELECT hostname, app_name, facility, severity, message
-  FROM dfe.syslog ORDER BY _timestamp_load FORMAT PrettySpace"
+  FROM dfe.syslog ORDER BY message FORMAT PrettySpace"
 ```
 
 ```text
@@ -67,13 +67,15 @@ docker exec dfe-clickhouse clickhouse-client --query "
 4.  laptop         evaluate   local0     info       hello from netcat over UDP
 ```
 
-`logger` stamps its own hostname, which here is the container id. The netcat lines carry `laptop` because the line says so. Give it a couple of seconds if a row is missing: UDP lines are batched, and the last one can trail the others.
+`logger` stamps its own hostname, which here is the container id. The netcat lines carry `laptop` because the line says so.
 
 ## Tear it down
 
+The table and its rows stay until `make clean`.
+
 ```bash
-dfe --quiet sources delete syslog
-dfe apps config-delete dfe-receiver default \
+dfe sources delete --yes syslog
+dfe apps config delete --yes dfe-receiver default \
   --path config.syslog.enabled --path config.syslog.accept_unauthenticated
 make apply SERVICES=dfe-receiver
 ```
