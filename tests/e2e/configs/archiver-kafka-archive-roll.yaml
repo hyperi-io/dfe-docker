@@ -24,4 +24,4 @@ buffer:
   flush_age_secs: 15
 
 compression:
-  enabled: false
+  codec: none
