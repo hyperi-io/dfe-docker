@@ -183,7 +183,7 @@ CURSOR_STORAGE = (
 ARCHIVE_TOOL = DEMO_DIR / "archive.py"
 ARCHIVE_ROOT = "/a"
 MANIFEST_FILE = DEMO_DIR / "demo.json"
-# The sources this checkout's demo created, which is all `make demo-stop` deletes, so a source of the same name that someone else made is never taken out by `make down`
+# The sources this checkout's demo created, which are all the sources `make demo-stop` deletes. It deletes the pack's hunts and rules only while this record lists one, so `make down` never takes out someone else's object of the same name where no demo ran
 INSTALLED_FILE = FETCH_ROOT / "installed.json"
 CONSOLE_DIR = DEMO_DIR / "console"
 # dfe-hyperdx's API as dfe-engine reaches it, which accepts the engine's own token. Everything the pack puts in the console is a plain, deletable object whose name starts with CONSOLE_PREFIX
@@ -465,15 +465,17 @@ def _delete_source(*, base: str, name: str, token: str) -> None:
 
 
 def _delete_sources(*, base: str, names: Sequence[str], token: str) -> None:
-    """Delete each source, newest first, and raise once every one was tried if the engine refused any."""
-    refused = []
+    """Delete each source, newest first, and raise once every one was tried if any was not deleted."""
+    failed = []
     for name in reversed(names):
         try:
             _delete_source(base=base, name=name, token=token)
         except DemoError as error:
-            refused.append(str(error))
-    if refused:
-        raise DemoError(" and ".join(refused))
+            failed.append(str(error))
+        except ENGINE_FAULTS as error:
+            failed.append(f"deleting source {name!r} failed: {error}")
+    if failed:
+        raise DemoError(" and ".join(failed))
 
 
 def _await_ready(*, instance: str) -> None:
@@ -1388,6 +1390,9 @@ def _remove_pack(*, args: argparse.Namespace, manifest: dict) -> None:
     The setup org and its account stay, because without them the console opens on its setup wizard.
     """
     manifest = {**manifest, "sources": _installed_sources(manifest=manifest)}
+    # `_run` writes the record before it creates anything, so it also covers an install that failed part way
+    installed = bool(manifest["sources"])
+    hunts_stayed = False
     _stop_stream(container=args.container)
     _stop_stream(container=args.pruner)
     cursors = _cursor_storage()
@@ -1409,13 +1414,16 @@ def _remove_pack(*, args: argparse.Namespace, manifest: dict) -> None:
             _load_dotenv()
             base = _engine_base()
             token = _session(base=base).token
-            try:
-                for line in remove_hunts(base=base, root=DEMO_DIR, token=token):
+            if installed:
+                try:
+                    lines = remove_hunts(base=base, root=DEMO_DIR, token=token)
+                except DemoError as error:
+                    lines = [
+                        f"WARNING the demo's hunts and rules were not removed: {error}"
+                    ]
+                for line in lines:
                     _print(msg=line)
-            except DemoError as error:
-                _print(
-                    msg=f"WARNING the demo's hunts and rules were not removed: {error}"
-                )
+                hunts_stayed = any(line.startswith("WARNING") for line in lines)
             if _container(service=HYPERDX_SERVICE):
                 try:
                     _print(
@@ -1431,14 +1439,19 @@ def _remove_pack(*, args: argparse.Namespace, manifest: dict) -> None:
         except (*ENGINE_FAULTS, DemoError, SeedError) as error:
             _print(
                 msg=f"WARNING the demo's sources were not all removed, because {error}. "
-                f"Run `make demo-stop` again once the stack is up"
+                f"Fix what that names, then run `make demo-stop` again"
             )
     if deleted:
         try:
             _apply(dev=args.dev, environ=dict(os.environ), services=[])
         except DemoError as error:
             _print(msg=f"WARNING {error}")
-        INSTALLED_FILE.unlink(missing_ok=True)
+        if hunts_stayed:
+            _print(
+                msg="WARNING run `make demo-stop` again to remove the hunts and rules that stayed"
+            )
+        else:
+            INSTALLED_FILE.unlink(missing_ok=True)
         if cursors is not None:
             # Files are `<instance_id>.<source>...`, the id is the app name
             _docker(
