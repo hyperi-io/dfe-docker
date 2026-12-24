@@ -15,7 +15,7 @@ A Source the engine lacks is created without its `state`, because a Source creat
 
 The receiver's syslog listener, UDP and TCP on 514, is switched on through the engine and `make apply` recreates what the engine says has to change along with the intake's instance or the fetcher where either is not yet healthy. A fetcher the profile cannot run or the engine cannot set up is skipped with a warning, while an intake or vendor step that fails stops the run.
 
-The generator is dfe-transform-elastic's own replay script and fixtures, read from DFE_SRC_ROOT/dfe-transform-elastic on a `make dev` stack and otherwise fetched shallow at the tag DFE_TRANSFORM_ELASTIC_VERSION pins so the lines match the detector that runs. Each vendor's resources/demo/events/<source>/ replaces the fixtures of the package its variant names. It runs detached in a pinned Python container on the stack's network, looping raw syslog at dfe-receiver until `make demo-stop` or `make down` removes it. A second run replaces it.
+The generator is dfe-transform-elastic's own replay script and fixtures, read from DFE_SRC_ROOT/dfe-transform-elastic on a `make dev` stack and otherwise taken at the tag DFE_TRANSFORM_ELASTIC_VERSION pins so the lines match the detector that runs. The dfe-docker image holds the tag its stack pins, and any other is fetched shallow. Each vendor's resources/demo/events/<source>/ replaces the fixtures of the package its variant names. It runs detached in a pinned Python container on the stack's network, looping raw syslog at dfe-receiver until `make demo-stop` or `make down` removes it. A second run replaces it.
 
 The run returns once every vendor table has gained rows. It fails, stopping the stream, when one gains none or the generator has exited. A fetcher table with no rows yet only warns, because a fetcher's first poll waits one interval.
 
@@ -161,6 +161,8 @@ FIXTURES = "tests/fixtures/unencumbered"
 # The generator's inputs beside its own directory: the detector's label table and the fixtures it replays
 GENERATOR_INPUTS = ("src/detect", FIXTURES)
 FETCH_ROOT = REPO_ROOT / ".tmp" / "demo"
+# Where the dfe-docker image holds the generator at its stack's transform tag (docker/dfe-docker.Dockerfile)
+BAKED_ROOT = REPO_ROOT / "demo-generator"
 ARCHIVER_SERVICE = "dfe-archiver"
 # Where dfe-archiver writes (file:// in config/archiver/kafka.yaml), which throwaway containers mount to count, show, prune and purge what it archived
 ARCHIVE_MOUNT = "/var/lib/dfe-archiver/archive"
@@ -863,9 +865,9 @@ def _ensure_source(*, base: str, body: dict, token: str) -> list[dict]:
     return replies
 
 
-def _fetch_generator(*, generator: str, tag: str) -> Path:
-    """A shallow sparse checkout of dfe-transform-elastic at tag, holding the generator and its inputs."""
-    checkout = FETCH_ROOT / f"{TRANSFORM_REPO}-{tag}"
+def _fetch_generator(*, generator: str, root: Path = FETCH_ROOT, tag: str) -> Path:
+    """A shallow sparse checkout of dfe-transform-elastic at tag under root, holding the generator and its inputs."""
+    checkout = root / f"{TRANSFORM_REPO}-{tag}"
     if (checkout / generator).is_file():
         return checkout
     shutil.rmtree(ignore_errors=True, path=checkout)
@@ -1120,7 +1122,7 @@ def _read_body(*, kind: str, path: Path) -> dict:
 
 
 def _resolve_generator(*, dev: bool, generator: str) -> Path:
-    """The dfe-transform-elastic checkout the generator runs from: DFE_SRC_ROOT's on a `make dev` stack, else a fetch at the pinned tag."""
+    """The dfe-transform-elastic checkout the generator runs from: DFE_SRC_ROOT's on a `make dev` stack, else the image's own copy at the pinned tag, else a fetch at it."""
     raw_root = os.environ.get("DFE_SRC_ROOT", "").strip() if dev else ""
     if raw_root:
         checkout = Path(raw_root).expanduser() / TRANSFORM_REPO
@@ -1130,7 +1132,9 @@ def _resolve_generator(*, dev: bool, generator: str) -> Path:
             raise DemoError(
                 f"{TRANSFORM_VERSION_KEY!r} names no version. Run `make stack` to pin one"
             )
-        checkout = _fetch_generator(generator=generator, tag=tag)
+        checkout = BAKED_ROOT / f"{TRANSFORM_REPO}-{tag}"
+        if not ((checkout / generator).is_file()):
+            checkout = _fetch_generator(generator=generator, tag=tag)
     if not ((checkout / generator).is_file()):
         raise DemoError(
             f"{str(checkout)!r} has no {generator!r}: the {TRANSFORM_APP} it holds "
@@ -1692,6 +1696,17 @@ def archivable(
         {**body, "archive": False} if body.get("archive") else body for body in bodies
     ]
     return kept, [body["source"] for body in bodies if body.get("archive")]
+
+
+def bake_generator(*, generator: str) -> Path:
+    """Put the generator at the pinned tag under BAKED_ROOT, for the dfe-docker image build."""
+    tag = generator_tag(pin=os.environ.get(TRANSFORM_VERSION_KEY, ""))
+    if not (tag):
+        raise DemoError(f"{TRANSFORM_VERSION_KEY!r} names no version to bake")
+    checkout = _fetch_generator(generator=generator, root=BAKED_ROOT, tag=tag)
+    if not ((checkout / generator).is_file()):
+        raise DemoError(f"{TRANSFORM_REPO} {tag!r} has no {generator!r}")
+    return checkout
 
 
 def beats_dataset(*, events: Path) -> str | None:
