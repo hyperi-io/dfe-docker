@@ -32,6 +32,7 @@ _TREE = (
     "deployment.example.yaml",
     "docker-compose.yml",
     "env.example",
+    "kafka",
     "redpanda",
     "resources",
     "scripts",

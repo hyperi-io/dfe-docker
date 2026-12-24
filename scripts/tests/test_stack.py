@@ -28,6 +28,7 @@ import pytest
 
 import _registry
 import stack
+from _common import COMPOSE_FILE, COMPOSE_ONE_SHOTS_FILE
 
 # Every image published to ghcr.io/hyperi-io that docker-compose.yml tags with a
 # pin key. A new DFE service is expected to break this and be added.
@@ -698,3 +699,12 @@ def test_a_pin_by_hand_drops_the_updaters_unfinished_record(
     assert stack.main() == 0
 
     assert record.exists() is kept
+
+
+def test_the_kafka_broker_and_its_volume_step_run_one_image():
+    files = (COMPOSE_FILE, COMPOSE_ONE_SHOTS_FILE)
+    text = "".join(path.read_text(encoding="utf-8") for path in files)
+    images = re.findall(r"image: (quay\.io/strimzi/kafka:\S+)", text)
+
+    assert len(images) == 2
+    assert len(set(images)) == 1
