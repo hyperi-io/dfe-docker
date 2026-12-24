@@ -675,49 +675,55 @@ def _counts(*, tables: list[str]) -> dict[str, int | None]:
 def _complete_setup(*, base: str, session: Session) -> None:
     """Make the organisation and the system admin the engine's first-run setup asks for, and name the organisation as the deployment's own so a record naming no org takes its tenant id.
 
-    Without both every console page opens on the setup wizard. The admin is the starter account of `make accounts`, its password minted into env/engine.env for `make creds`, and it is created only while the engine still asks for one. The published demo keeps no env/engine.env, so it creates none. Nobody logs in as the analyst, so its password is random and never shown. An org's account holds only the org's own groups, and the engine makes `<org>-viewers` with the org.
+    Without both every console page opens on the setup wizard. The admin is the starter account of `make accounts`, its password minted into env/engine.env for `make creds`, and it is created only while the engine still asks for one. The published demo keeps no env/engine.env, so there nobody logs in as the admin. Nobody logs in as the analyst either. An org's account holds only the org's own groups, and the engine makes `<org>-viewers` with the org.
     """
     org = _read_body(kind="orgs", path=ORGS_DIR / f"{DEMO_ORG}.yaml")
     _ensure(base=base, body=org, kind="orgs", name=DEMO_ORG, session=session)
     _name_your_org(base=base, name=DEMO_ORG, token=session.token)
-    account = {
-        "username": DEMO_ANALYST,
-        "password": secrets.token_urlsafe(32),
-        "groups": [f"{DEMO_ORG}-viewers"],
-        "name": "Demo analyst",
-        "org": DEMO_ORG,
-    }
-    status, answer = _api_post_json(
-        f"{base}/auth/accounts",
-        account,
-        token=session.token,
-        headers=_reauth.account_grant(account=DEMO_ANALYST, base=base, session=session),
+    _create_unheld_account(
+        base=base,
+        body={
+            "username": DEMO_ANALYST,
+            "groups": [f"{DEMO_ORG}-viewers"],
+            "name": "Demo analyst",
+            "org": DEMO_ORG,
+        },
+        session=session,
     )
-    if status not in (201, 409):
-        raise DemoError(
-            f"creating account {DEMO_ANALYST!r} returned "
-            f"{problem_code(answer=answer, status=status)}"
-        )
     _print(msg=f"organisation {DEMO_ORG!r} and account {DEMO_ANALYST!r} are in place")
     if not (_first_user_pending(base=base, token=session.token)):
         return
-    if in_stack():
-        _print(
-            msg="the console opens on its setup wizard until you create the first admin in it"
-        )
-        return
     body = _read_body(kind="accounts", path=FIRST_USER_FILE)
-    _ensure(
-        base=base,
-        body=body,
-        kind="accounts",
-        name=body["username"],
-        session=session,
-    )
+    if in_stack():
+        _create_unheld_account(base=base, body=body, session=session)
+    else:
+        _ensure(
+            base=base,
+            body=body,
+            kind="accounts",
+            name=body["username"],
+            session=session,
+        )
     if _first_user_pending(base=base, token=session.token):
         raise DemoError(
             f"the engine still asks for a first admin with account {body['username']!r} in place, "
             "so the console opens on its setup wizard"
+        )
+
+
+def _create_unheld_account(*, base: str, body: dict, session: Session) -> None:
+    """Create an account nobody logs in as, on a random password that is never shown."""
+    name = body["username"]
+    status, answer = _api_post_json(
+        f"{base}/auth/accounts",
+        {**body, "password": secrets.token_urlsafe(32)},
+        token=session.token,
+        headers=_reauth.account_grant(account=name, base=base, session=session),
+    )
+    if status not in (201, 409):
+        raise DemoError(
+            f"creating account {name!r} returned "
+            f"{problem_code(answer=answer, status=status)}"
         )
 
 

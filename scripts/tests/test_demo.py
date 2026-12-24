@@ -872,7 +872,7 @@ class TestCompleteSetup:
         [
             ([["first_user"], []], False, True, None),
             ([[]], False, False, None),
-            ([["first_user"]], True, False, None),
+            ([["first_user"], []], True, True, None),
             ([["first_user"], ["first_user"]], False, True, "still asks for a first"),
             ([None], False, False, "returned HTTP 500"),
         ],
@@ -903,7 +903,14 @@ class TestCompleteSetup:
                 ensured.append((name, body))
 
         monkeypatch.setattr(demo, "_api_get_json", setup_status)
-        monkeypatch.setattr(demo, "_api_post_json", lambda *_, **__: (201, {}))
+
+        def post(url: str, body: dict, **_: object) -> tuple[int, dict]:
+            assert url == "http://engine/auth/accounts"
+            if body["username"] != demo.DEMO_ANALYST:
+                ensured.append((body["username"], body))
+            return 201, {}
+
+        monkeypatch.setattr(demo, "_api_post_json", post)
         monkeypatch.setattr(demo, "_ensure", ensure)
         monkeypatch.setattr(demo, "_name_your_org", lambda **_: None)
         monkeypatch.setattr(demo, "in_stack", lambda: published)
@@ -919,7 +926,9 @@ class TestCompleteSetup:
         assert [name for name, _ in ensured] == (["ops"] if creates else [])
         for _, body in ensured:
             assert "dfe-admins" in body["groups"]
-            assert "password" not in body
+            # Minted into env/engine.env, which the published demo does not have
+            assert len(body.get("password", "")) >= (32 if published else 0)
+            assert ("password" in body) is published
 
 
 class TestEventsDir:
