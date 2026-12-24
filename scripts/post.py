@@ -16,6 +16,7 @@ INGEST: uniquely-marked events put in at the ingest edge come out as those exact
 rows in ClickHouse. SELF-MONITORING: when the profile runs a collector, the
 stack's own telemetry is landing FRESH in the otel database, every service that
 pushes is in it under its own name (the hunt runner with its own hunt metrics),
+the collector's Kafka topic metrics are there on a tier with a broker,
 and each named service's stdout is landing under its own name. OBSERVABILITY: dfe-hyperdx holds the sources this deployment
 seeds it and the dashboards the engine ships, read over the compose network
 through the proxy that fronts it. CONSOLE: those same marked rows read back
@@ -231,6 +232,9 @@ OTEL_SERVICE_TIMEOUT_SECONDS = 180.0
 # The runner records these on every tick, due hunts or none. Its counters wait for a fire.
 HUNT_RUNNER_SERVICE = "dfe-hunt-runner"
 HUNT_RUNNER_METRICS = ("dfe_hunt_backlog", "dfe_hunt_tick_duration_seconds")
+# The ServiceName the collector's kafka_metrics pipeline sets, and two metrics only a topic read produces
+KAFKA_METRICS_SERVICE = "kafka"
+KAFKA_TOPIC_METRICS = ("kafka.partition.current_offset", "kafka.topic.partitions")
 
 # dfe-hyperdx assertion. The team is created by the first identified request, its
 # sources are seeded with it, and the dashboard provisioner runs on a one-minute
@@ -1094,6 +1098,7 @@ def _verify_self_monitoring() -> Claim:
     _print(msg=f"PASS  self-telemetry is streaming into {database} ({summary})")
     failed = _verify_service_metrics(database=database)
     failed += _verify_hunt_runner_metrics(database=database)
+    failed += _verify_kafka_metrics(database=database)
     if wants_logs:
         failed += _verify_container_logs(database=database)
     else:
@@ -1256,6 +1261,57 @@ def _otel_reported_metrics(
     return {line.strip() for line in raw.splitlines() if line.strip()}
 
 
+def _await_metrics(*, database: str, names: tuple[str, ...], service: str) -> list[str]:
+    """Wait for every one of `names` under one ServiceName and return those that never arrived."""
+    wanted = set(names)
+
+    def _report(attempt, result):
+        _print(
+            msg=f"  attempt {attempt}: reported = {', '.join(sorted(result)) or 'none'}"
+        )
+
+    reported = poll_until(
+        lambda: _otel_reported_metrics(database=database, service=service, names=names),
+        timeout=OTEL_SERVICE_TIMEOUT_SECONDS,
+        interval=OTEL_INTERVAL_SECONDS,
+        done=lambda result: wanted.issubset(result),
+        on_attempt=_report,
+    )
+    return sorted(wanted - reported)
+
+
+def _verify_kafka_metrics(*, database: str) -> int:
+    """Prove the collector's topic metrics reach the otel database, on a tier with a broker.
+
+    Broker and group-member counts keep arriving while every topic read fails, so rows under the receiver's name prove nothing about topics.
+    """
+    if not (_tier_has_bus()):
+        _print(
+            msg="      note: this tier has no bus, so no Kafka topic metrics are expected"
+        )
+        return 0
+
+    _print(
+        msg=f"Waiting for Kafka topic metrics in {database} "
+        f"({', '.join(KAFKA_TOPIC_METRICS)})"
+    )
+    missing = _await_metrics(
+        database=database, names=KAFKA_TOPIC_METRICS, service=KAFKA_METRICS_SERVICE
+    )
+    if missing:
+        _print(
+            msg=f"FAIL  nothing in {database} named {', '.join(missing)} within "
+            f"{OTEL_SERVICE_TIMEOUT_SECONDS:.0f}s -- the collector reads no Kafka topic, "
+            f"see `docker compose logs {OTEL_SERVICE}`"
+        )
+        return 1
+    _print(
+        msg=f"PASS  Kafka topic metrics are in {database} "
+        f"({', '.join(KAFKA_TOPIC_METRICS)})"
+    )
+    return 0
+
+
 def _verify_hunt_runner_metrics(*, database: str) -> int:
     """Prove the hunt runner's own instruments reach the otel database.
 
@@ -1270,28 +1326,13 @@ def _verify_hunt_runner_metrics(*, database: str) -> int:
         )
         return 0
 
-    wanted = set(HUNT_RUNNER_METRICS)
     _print(
         msg=f"Waiting for {HUNT_RUNNER_SERVICE}'s own metrics in {database} "
         f"({', '.join(HUNT_RUNNER_METRICS)})"
     )
-
-    def _report(attempt, result):
-        _print(
-            msg=f"  attempt {attempt}: reported = {', '.join(sorted(result)) or 'none'}"
-        )
-
-    reported = poll_until(
-        lambda: _otel_reported_metrics(
-            database=database, service=HUNT_RUNNER_SERVICE, names=HUNT_RUNNER_METRICS
-        ),
-        timeout=OTEL_SERVICE_TIMEOUT_SECONDS,
-        interval=OTEL_INTERVAL_SECONDS,
-        done=lambda result: wanted.issubset(result),
-        on_attempt=_report,
+    missing = _await_metrics(
+        database=database, names=HUNT_RUNNER_METRICS, service=HUNT_RUNNER_SERVICE
     )
-
-    missing = sorted(wanted - reported)
     if missing:
         _print(
             msg=f"FAIL  nothing in {database} named {', '.join(missing)} under "

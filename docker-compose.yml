@@ -28,8 +28,8 @@ services:
     ports:
       - ${DFE_BIND_HOST:-127.0.0.1}:${CLICKHOUSE_HTTP_PORT:-8123}:8123
       - ${DFE_BIND_HOST:-127.0.0.1}:${CLICKHOUSE_NATIVE_PORT:-9000}:9000
+    # No CLICKHOUSE_DB: with one the image's first-start init waits on http_port, which listen.xml removes, and the server restarts
     environment:
-      CLICKHOUSE_DB: ${CLICKHOUSE_DB:-default}
       CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
       CLICKHOUSE_KEEP_FREE_SPACE_BYTES: ${CLICKHOUSE_KEEP_FREE_SPACE_BYTES:-5368709120}
       CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-}
@@ -46,7 +46,7 @@ services:
       - ./config/clickhouse/disk-reserve.xml:/etc/clickhouse-server/config.d/dfe-disk-reserve.xml:ro
       - ./config/clickhouse/default-profile.xml:/etc/clickhouse-server/users.d/dfe-default-profile.xml:ro
     healthcheck:
-      test: ["CMD-SHELL", "clickhouse-client --password \"$$CLICKHOUSE_PASSWORD\" --query \"SELECT 1 FROM system.databases WHERE name = '\"$$CLICKHOUSE_DB\"'\""]
+      test: ["CMD-SHELL", "clickhouse-client --password \"$$CLICKHOUSE_PASSWORD\" --query \"SELECT 1\""]
       interval: 5s
       timeout: 5s
       retries: 10

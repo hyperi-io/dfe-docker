@@ -219,6 +219,17 @@ def test_the_service_mounts_every_overlay_into_config_d() -> None:
     assert mounts[str(_LISTEN_FILE.relative_to(REPO_ROOT))] == _IMAGE_LISTEN_NAME
 
 
+def test_the_image_runs_no_first_start_server() -> None:
+    # Either one makes the image start a server first and wait on http_port, which
+    # the listener overlay removes, so the container dies and restarts
+    assert "CLICKHOUSE_DB" not in _service_environment(service=_SERVICE)
+    assert not [
+        volume
+        for volume in _service_volumes(service=_SERVICE)
+        if "/docker-entrypoint-initdb.d" in volume
+    ]
+
+
 def test_merges_leave_memory_for_inserts_and_queries() -> None:
     root = _root(path=_MERGE_MEMORY_FILE)
 
