@@ -3,6 +3,20 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [1.0.19](https://github.com/hyperi-io/dfe-docker/compare/v1.0.18...v1.0.19) (2026-12-24)
+
+### Bug Fixes
+
+* **compose:** hold the oauth2-proxy pin in one place ([7d2839b](https://github.com/hyperi-io/dfe-docker/commit/7d2839bf0046ed33357b7b07fc039ef6ca054763))
+* **compose:** raise the published broker's memory limit ([081be5a](https://github.com/hyperi-io/dfe-docker/commit/081be5a0edbd4d16c8e0bb9f73de6ba0830fdc6f))
+* **demo:** put the replay script in the dfe-docker image ([201ed9a](https://github.com/hyperi-io/dfe-docker/commit/201ed9a52d88b9de822570239b9f0396b7b51052))
+* **demo:** remove the demo's hunts and rules on demo-stop ([087c219](https://github.com/hyperi-io/dfe-docker/commit/087c219a5a27242a7103ee530e65072d54d2466a))
+* **e2e:** turn archive compression off with codec none ([700562e](https://github.com/hyperi-io/dfe-docker/commit/700562edcc357a29520bd10b2ccf0afdeda1b749)), closes [hyperi-io/dfe-archiver#250](https://github.com/hyperi-io/dfe-archiver/issues/250)
+* give dfe-engine its tier as DFE_ENGINE_DEPLOYMENT_PROFILE ([c31e8be](https://github.com/hyperi-io/dfe-docker/commit/c31e8be46921624ba9db730d913202970185e847)), closes [hyperi-io/dfe-engine#1463](https://github.com/hyperi-io/dfe-engine/issues/1463)
+* Kafka metrics, ClickHouse restart, demo setup ([245aa6d](https://github.com/hyperi-io/dfe-docker/commit/245aa6dcce088470b15160e93baec127d1c6fc08))
+* **kafka:** run Apache Kafka on Strimzi's glibc image ([711c172](https://github.com/hyperi-io/dfe-docker/commit/711c1724ed2a52a602b35ef5f3baa78b35b48ba9))
+* **post:** give a deploy the seed's 90 s limit ([#548](https://github.com/hyperi-io/dfe-docker/issues/548)) ([9c81831](https://github.com/hyperi-io/dfe-docker/commit/9c81831f9e7be9f4253ea3811976f00458e3cfd5))
+
 ## [1.0.18](https://github.com/hyperi-io/dfe-docker/compare/v1.0.17...v1.0.18) (2026-12-23)
 
 ### Bug Fixes
