@@ -97,11 +97,15 @@ def _default_container_prefix() -> Iterator[None]:
     Every name below assumes it -- a second local stack's .env sets one, and this
     file must not fail depending on the environment it happens to run in.
     """
-    previous = os.environ.pop("DFE_CONTAINER_PREFIX", None)
+    previous = os.environ.get("DFE_CONTAINER_PREFIX")
+    # Compose falls back to .env for an unset variable, not for an empty one.
+    os.environ["DFE_CONTAINER_PREFIX"] = ""
     try:
         yield
     finally:
-        if previous is not None:
+        if previous is None:
+            del os.environ["DFE_CONTAINER_PREFIX"]
+        else:
             os.environ["DFE_CONTAINER_PREFIX"] = previous
 
 
