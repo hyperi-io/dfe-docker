@@ -137,7 +137,7 @@ printf 'Authorization: Bearer %s\n' "$(cat .tmp/ingest-token)" |
     -d '{"_source":"main","message":"hello dfe"}'
 ```
 
-A stack from the published files, or one started with `DFE_POST_ENABLED=false`, has no credential and takes the same request without the `Authorization` header.
+A stack from the published files, or one that has always run with `DFE_POST_ENABLED=false`, has no credential and takes the same request without the `Authorization` header. Turning the self test off later doesn't remove a credential already made.
 
 `make post` reads the resolved profile and skips on one with no receiver, so if you are not sure which you have, run that instead.
 

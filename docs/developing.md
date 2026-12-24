@@ -213,7 +213,7 @@ stack manifest.
 ```bash
 make dev DFE_PROFILE=single           # override the profile
 make dev KAFKA_BACKEND=apache         # Apache Kafka instead of Redpanda
-make dev DFE_CORE_ENABLED=false       # skip engine, UI, proxy and dfe-hyperdx
+make dev DFE_CORE_ENABLED=false       # skip engine, hunt runner, UI, proxy, dfe-hyperdx and the per-source apps
 make dev DFE_CLICKHOUSE_ENABLED=false # no warehouse container (external instance)
 make dev DFE_HYPERDX_ENABLED=false    # skip the dfe-hyperdx observability stack
 make dev SERVICES="dfe-loader"        # start a subset of the resolved profile

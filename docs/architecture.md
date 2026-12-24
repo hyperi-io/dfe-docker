@@ -165,8 +165,6 @@ Create a source before you send it data. A loader that meets rows for a table it
 | DFE console | dfe-ui and its Search, dfe-hyperdx, behind dfe-proxy | [dfe-ui](https://github.com/hyperi-io/dfe-ui/blob/main/docs/architecture.md) |
 | dfe-engine | Config and schema API, the schema and topic authority | [dfe-engine](https://github.com/hyperi-io/dfe-engine/blob/main/docs/architecture.md) |
 
-`dfe-transform-splack` and `dfe-transform-wasm` have repos but no service here.
-
 ## External dependencies
 
 | Dependency | Needed | Choices |
@@ -196,7 +194,7 @@ A profile declares its footprint through the `clickhouse`, `core`, `kafbat`, `hy
 | `gnmic` | `gnmic` |
 | `auth` | the three `oauth2-proxy-*` gates ([auth-profile.md](auth-profile.md)) |
 
- Four limit tiers set CPU and memory ceilings ([operating](operating.md#resource-limits-four-tiers-ceilings-not-reservations)).
+Four limit tiers set CPU and memory ceilings ([operating](operating.md#resource-limits-four-tiers-ceilings-not-reservations)).
 
 Kubernetes is the primary DFE path and Compose is for small environments. Three things differ on purpose:
 
@@ -210,7 +208,7 @@ Kubernetes is the primary DFE path and Compose is for small environments. Three 
 
 **Reliability.** Every app waits for dfe-engine to report healthy, which means its tables and topics exist. Before dfe-receiver, dfe-loader or dfe-archiver starts, a one-shot runs its `config-check` against the exact config it will use, so a broken config stops `make up` with the app's own error and not a restart loop.
 
-**Operations.** Nothing recreates a container on its own to apply a change. A change an app can't take in place is reported as `restart required: make apply SERVICES=<app>` ([per-source apps](per-source-apps.md)).
+**Operations.** Nothing recreates a container on its own to apply a config change. A change an app can't take in place is reported as `restart required: make apply SERVICES=<app>` ([per-source apps](per-source-apps.md)).
 
 **Performance.** The Compose stack is sized for one host. `DFE_SERVICE_CPUS` has a floor of 2.0 ([operating](operating.md)).
 
