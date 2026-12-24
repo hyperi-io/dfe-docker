@@ -868,31 +868,15 @@ class TestCompleteSetup:
         assert len(posted[0]["password"]) >= 32
 
     @pytest.mark.parametrize(
-        ("answers", "published", "creates", "deletion", "refused"),
+        ("answers", "published", "creates", "refused"),
         [
-            ([["first_user"], []], False, True, None, None),
-            ([[]], False, False, None, None),
-            ([["first_user"], [], []], True, True, 204, None),
-            ([["first_user"], [], ["first_user"]], True, True, 204, "still asks"),
-            ([["first_user"], []], True, True, 403, "deleting account 'ops'"),
-            (
-                [["first_user"], ["first_user"]],
-                True,
-                True,
-                None,
-                "still asks for a first",
-            ),
-            ([None], False, False, None, "returned HTTP 500"),
+            ([["first_user"], []], False, True, None),
+            ([[]], False, False, None),
+            ([["first_user"], []], True, True, None),
+            ([["first_user"], ["first_user"]], False, True, "still asks for a first"),
+            ([None], False, False, "returned HTTP 500"),
         ],
-        ids=[
-            "fresh",
-            "set-up",
-            "published-demo",
-            "published-demo-reopened",
-            "published-demo-keeps-it",
-            "still-pending",
-            "unreadable",
-        ],
+        ids=["fresh", "set-up", "published-demo", "still-pending", "unreadable"],
     )
     def test_creates_the_starter_admin_only_while_the_engine_asks_for_one(
         self,
@@ -900,11 +884,9 @@ class TestCompleteSetup:
         answers: list[list[str] | None],
         published: bool,
         creates: bool,
-        deletion: int | None,
         refused: str | None,
     ) -> None:
         left = list(answers)
-        deleted = []
         ensured = []
 
         def setup_status(*, token: str, url: str) -> tuple[int, dict]:
@@ -928,12 +910,6 @@ class TestCompleteSetup:
                 ensured.append((body["username"], body))
             return 201, {}
 
-        def delete(url: str, **_: object) -> tuple[int, dict]:
-            assert len(left) == len(answers) - 2, "the engine records setup on a read"
-            deleted.append(url)
-            return deletion, {}
-
-        monkeypatch.setattr(demo, "_api_delete_json", delete)
         monkeypatch.setattr(demo, "_api_post_json", post)
         monkeypatch.setattr(demo, "_ensure", ensure)
         monkeypatch.setattr(demo, "_name_your_org", lambda **_: None)
@@ -948,9 +924,6 @@ class TestCompleteSetup:
 
         assert left == []
         assert [name for name, _ in ensured] == (["ops"] if creates else [])
-        assert deleted == (
-            ["http://engine/auth/accounts/ops"] if deletion is not None else []
-        )
         for _, body in ensured:
             assert "dfe-admins" in body["groups"]
             # Minted into env/engine.env, which the published demo does not have

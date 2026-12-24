@@ -675,7 +675,7 @@ def _counts(*, tables: list[str]) -> dict[str, int | None]:
 def _complete_setup(*, base: str, session: Session) -> None:
     """Make the organisation and the system admin the engine's first-run setup asks for, and name the organisation as the deployment's own so a record naming no org takes its tenant id.
 
-    Without both every console page opens on the setup wizard. The admin is the starter account of `make accounts`, its password minted into env/engine.env for `make creds`, and it is created only while the engine still asks for one. The published demo keeps no env/engine.env, so there the admin is deleted once the engine has recorded setup as finished, which it does for good. Nobody logs in as the analyst. An org's account holds only the org's own groups, and the engine makes `<org>-viewers` with the org.
+    Without both every console page opens on the setup wizard. The admin is the starter account of `make accounts`, its password minted into env/engine.env for `make creds`, and it is created only while the engine still asks for one. The published demo keeps no env/engine.env, so there nobody logs in as the admin. Nobody logs in as the analyst either. An org's account holds only the org's own groups, and the engine makes `<org>-viewers` with the org.
     """
     org = _read_body(kind="orgs", path=ORGS_DIR / f"{DEMO_ORG}.yaml")
     _ensure(base=base, body=org, kind="orgs", name=DEMO_ORG, session=session)
@@ -704,17 +704,9 @@ def _complete_setup(*, base: str, session: Session) -> None:
             name=body["username"],
             session=session,
         )
-    _check_setup_finished(base=base, name=body["username"], token=session.token)
-    if in_stack():
-        _delete_account(base=base, name=body["username"], session=session)
-        _check_setup_finished(base=base, name=body["username"], token=session.token)
-
-
-def _check_setup_finished(*, base: str, name: str, token: str) -> None:
-    """Raise while the engine still asks for a first admin, which opens the console on its setup wizard."""
-    if _first_user_pending(base=base, token=token):
+    if _first_user_pending(base=base, token=session.token):
         raise DemoError(
-            f"the engine still asks for a first admin after account {name!r} was created, "
+            f"the engine still asks for a first admin with account {body['username']!r} in place, "
             "so the console opens on its setup wizard"
         )
 
@@ -754,20 +746,6 @@ def _current_deployed(*, held: dict) -> bool:
     """Whether the engine has deployed the working version of a source it holds."""
     deployed = held.get("deployed_version")
     return bool(deployed) and deployed == held.get("current")
-
-
-def _delete_account(*, base: str, name: str, session: Session) -> None:
-    """Delete the published demo's spare admin, because a second one lets the login its user holds be retired."""
-    status, answer = _api_delete_json(
-        f"{base}/auth/accounts/{name}",
-        token=session.token,
-        headers=_reauth.account_grant(account=name, base=base, session=session),
-    )
-    if status not in (204, 404):
-        raise DemoError(
-            f"deleting account {name!r} returned "
-            f"{problem_code(answer=answer, status=status)}"
-        )
 
 
 def _deploy(*, base: str, name: str, token: str) -> dict:
