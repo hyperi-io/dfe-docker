@@ -22,6 +22,8 @@ run it before any compose command -- [deploying.md](deploying.md).
 
 The sections follow [.env.example](../.env.example): stack-wide settings first, then one per component in `docker-compose.yml` order.
 
+`DFE_DATA_ROOT` moves the data volumes onto a host directory, see [secrets and storage](secrets-and-storage.md).
+
 ### Image Registry
 
 | Variable                                         | Use                                                                                  | Default                                                             |
@@ -44,7 +46,7 @@ The sections follow [.env.example](../.env.example): stack-wide settings first, 
 | Variable                                         | Use                                                                                  | Default                                                             |
 |--------------------------------------------------|--------------------------------------------------------------------------------------|---------------------------------------------------------------------|
 | `DFE_PROFILE`                                    | Override active profile from service_profiles.yaml                                   | -                                                                   |
-| `DFE_CLICKHOUSE_ENABLED`                         | Toggle to start the bundled ClickHouse. `false` with an external `CLICKHOUSE_HOST`, which alone does not skip it | unset, the profile decides                                          |
+| `DFE_CLICKHOUSE_ENABLED`                         | Toggle to start the bundled ClickHouse. `false` with an external `CLICKHOUSE_HOST`, which alone doesn't skip it | unset, the profile decides                                          |
 | `DFE_CORE_ENABLED`                               | Toggle to turn on core components                                                    | `true`                                                              |
 | `DFE_HYPERDX_ENABLED`                            | Toggle to start dfe-hyperdx + its proxy + DocumentDB. Ignored with `DFE_CORE_ENABLED=false`, since dfe-hyperdx signs callers in with the engine's token | unset, the profile decides                                          |
 | `DFE_OTEL_ENABLED`                               | Toggle to start the collector                                                        | unset, the profile decides                                          |
@@ -54,8 +56,8 @@ The sections follow [.env.example](../.env.example): stack-wide settings first, 
 ### Host exposure
 
 Which interface each published port binds. Ports are grouped by audience --
-[operating.md](operating.md#port-exposure-is-split-by-audience) has the per-port
-table and the UI classes.
+The per-port
+table and the UI classes are in [operating.md](operating.md#port-exposure-is-split-by-audience).
 
 | Variable                                         | Use                                                                                  | Default                                                             |
 |--------------------------------------------------|--------------------------------------------------------------------------------------|---------------------------------------------------------------------|
@@ -70,7 +72,7 @@ table and the UI classes.
 
 ### External origin
 
-The scheme and host a browser reaches this box on: scheme and host only, no port and no trailing slash. Compose appends the port itself (`DFE_UI_PORT` for the console), so `make` rejects a value with a port, a path, a query, no scheme or a character no host holds, such as `;`. The same holds for `DFE_HYPERDX_APP_URL` and `DFE_OAUTH2_PROXY_EXTERNAL_ORIGIN`. Four surfaces build absolute URLs from the origin and each is wrong when it says `localhost` and the browser did not: the DFE UI's post-logout redirect, the oauth2-proxy callbacks registered with the IdP, dfe-hyperdx's link-backs into the DFE UI and the `frame-ancestors` policy the proxy serves dfe-hyperdx under. The first three send the browser somewhere it cannot follow. The fourth blocks the console's embedded views outright.
+The scheme and host a browser reaches this box on: scheme and host only, no port and no trailing slash. Compose appends the port itself (`DFE_UI_PORT` for the console), so `make` rejects a value with a port, a path, a query, no scheme or a character no host holds, such as `;`. The same holds for `DFE_HYPERDX_APP_URL` and `DFE_OAUTH2_PROXY_EXTERNAL_ORIGIN`. Four surfaces build absolute URLs from the origin and each is wrong when it says `localhost` and the browser did not: the DFE UI's post-logout redirect, the oauth2-proxy callbacks registered with the IdP, dfe-hyperdx's link-backs into the DFE UI and the `frame-ancestors` policy the proxy serves dfe-hyperdx under. The first three send the browser somewhere it can't follow. The fourth blocks the console's embedded views outright.
 
 It defaults to `https://localhost`, or `http://localhost` with `DFE_PROXY_TLS=false`, and nothing infers the browser's - so reaching the stack on a hostname without setting this is what sends every logout to `https://localhost:3000`. Set it on any deployment a browser reaches by anything other than `localhost`. `DFE_BIND_SCOPE=all` needs it and `make` stops the start goals until it is set.
 
@@ -86,7 +88,7 @@ working on the box itself.
 
 ### Console TLS
 
-TLS is on by default. `make up`, `make ci` and `make dev` serve the console (`DFE_UI_PORT`), the dfe-hyperdx embed (`DFE_HYPERDX_EMBED_PORT`) and both dfe-hyperdx origins (`DFE_HYPERDX_APP_PORT`, `DFE_HYPERDX_API_PORT`) over TLS 1.3 only with one certificate, so a TLS 1.2 client is refused. Key exchange prefers the hybrid post-quantum groups MLKEM1024 and X25519MLKEM768, then P-384. The console is at `https://localhost:3000` until `DFE_EXTERNAL_ORIGIN` names another host. OIDC sign-in needs it on any hostname but `localhost`: outside a dev environment the engine marks its OIDC state and token cookies `Secure` and a browser drops a `Secure` cookie sent over plain http.
+TLS is on by default. `make up`, `make ci` and `make dev` serve the console (`DFE_UI_PORT`), the dfe-hyperdx embed (`DFE_HYPERDX_EMBED_PORT`) and both dfe-hyperdx origins (`DFE_HYPERDX_APP_PORT`, `DFE_HYPERDX_API_PORT`) over TLS 1.3 only with one certificate, so a TLS 1.2 client is rejected. Key exchange prefers the hybrid post-quantum groups MLKEM1024 and X25519MLKEM768, then P-384. The console is at `https://localhost:3000` until `DFE_EXTERNAL_ORIGIN` names another host. OIDC sign-in needs it on any hostname but `localhost`: outside a dev environment the engine marks its OIDC state and token cookies `Secure` and a browser drops a `Secure` cookie sent over plain http.
 
 `DFE_PROXY_TLS=false` keeps the stack on plain http, and `DFE_EXTERNAL_ORIGIN` then defaults to `http://localhost`.
 
@@ -104,19 +106,19 @@ A CA-issued certificate goes in the same two files instead, with the full chain 
 
 Set `DFE_EXTERNAL_ORIGIN=https://dfe.example.com`  and an `https://` origin in `DFE_HYPERDX_APP_URL` if you set it. Register the engine's callback with the IdP as `https://<hostname>:<DFE_UI_PORT>/api/v1/auth/oidc/<provider>/callback`, without the port when `DFE_UI_PORT` is 443.
 
-`make` will not start the stack until both files are real files the make user can read, `openssl` accepts them as a matching certificate and unencrypted key, every origin you set (`DFE_EXTERNAL_ORIGIN`, `DFE_HYPERDX_APP_URL`, `DFE_OAUTH2_PROXY_EXTERNAL_ORIGIN`) starts with `https://` and `DFE_NETWORK_SUBNET` overlaps no other Docker network. Both Envoy proxies and the oauth2-proxy gates run as the make user, because the images' own users cannot read the `0600` key.
+`make` will not start the stack until both files are real files the make user can read, `openssl` accepts them as a matching certificate and unencrypted key, every origin you set (`DFE_EXTERNAL_ORIGIN`, `DFE_HYPERDX_APP_URL`, `DFE_OAUTH2_PROXY_EXTERNAL_ORIGIN`) starts with `https://` and `DFE_NETWORK_SUBNET` overlaps no other Docker network. Both Envoy proxies and the oauth2-proxy gates run as the make user, because the images' own users can't read the `0600` key.
 
-dfe-proxy's two ports serve TLS only. The dfe-hyperdx ports answer TLS and plain HTTP on the same port, because the engine's admin-link probe and `make post` dial them over http on the compose network. The `auth` profile works under TLS: each oauth2-proxy gate serves https on the port it already publishes (`8081`, `8090` and `8000`), from the same pair, at TLS 1.3 and above, and its Secure cookie flag is on. The gates take Go's default key-exchange groups, not the Envoy list above: X25519MLKEM768 and X25519 negotiate there, and MLKEM1024 alone does not. Without the `auth` profile Kafbat serves plain http on `8081`, and the console's admin link to it says so.
+dfe-proxy's two ports serve TLS only. The dfe-hyperdx ports answer TLS and plain HTTP on the same port, because the engine's admin-link probe and `make post` dial them over http on the compose network. The `auth` profile works under TLS: each oauth2-proxy gate serves https on the port it already publishes (`8081`, `8090` and `8000`), from the same pair, at TLS 1.3 and above, and its Secure cookie flag is on. The gates take Go's default key-exchange groups, not the Envoy list above: X25519MLKEM768 and X25519 negotiate there, and MLKEM1024 alone doesn't. Without the `auth` profile Kafbat serves plain http on `8081`, and the console's admin link to it says so.
 
 The engine builds the callback URL from `X-Forwarded-Proto`, which it believes from dfe-proxy alone. TLS therefore pins the compose network to `DFE_NETWORK_SUBNET`, gives dfe-proxy its last host address and allocates every other container from the first half, so no other container and not the bridge gateway can hold the address the engine trusts. The default `10.207.0.0/24` sits outside Docker's stock address pools and the fleet's `172.16.0.0/12` pool. Move it when a second stack on the same host runs TLS. Move it when `make` reports an overlap or the range clashes with a LAN or VPN route. It must be a private (RFC 1918) network from `/16` to `/24`.
 
-Turning `DFE_PROXY_TLS` on or off on a running stack needs `make down` first, because Docker cannot re-address a live network. `make up`, `make ci` and `make dev` stop the stack themselves and `make apply` and `make infra` refuse until you do.
+Turning `DFE_PROXY_TLS` on or off on a running stack needs `make down` first, because Docker can't re-address a live network. `make up`, `make ci` and `make dev` stop the stack themselves and `make apply` and `make infra` refuse until you do.
 
 `make test-e2e` and `make test-resilience` run under the dial, with the same prechecks as a start. Each test's stack chains the fragments `make ci` does, so the exposure opt-outs and container logs apply to it as well. The suite probes the console at `https://<DFE_EXTERNAL_ORIGIN host>:<DFE_UI_PORT>` and verifies its certificate by chain and by name, never with verification off.
 
 A certificate from a public CA verifies against the system trust store. For a private CA, `DFE_PROXY_CA_BUNDLE` names a PEM file holding the CA chain that signed `console.crt`. It defaults to `ca.crt` in `DFE_PROXY_CERT_DIR` when that file exists, which a pair `make` minted always has. Chrome takes no CA bundle, so the browser steps are pinned to the public key of the certificate that check has just verified.
 
-To check by hand, give a tool the same file: `curl --cacert certs/ca.crt https://localhost:3000/login` returns the login page, `openssl s_client -connect localhost:3000 -tls1_2` is refused and `-tls1_3 -groups X25519MLKEM768` negotiates the hybrid group on OpenSSL 3.5 or later.
+To check by hand, give a tool the same file: `curl --cacert certs/ca.crt https://localhost:3000/login` returns the login page, `openssl s_client -connect localhost:3000 -tls1_2` is rejected and `-tls1_3 -groups X25519MLKEM768` negotiates the hybrid group on OpenSSL 3.5 or later.
 
 | Variable                                         | Use                                                                                  | Default                                                             |
 |--------------------------------------------------|--------------------------------------------------------------------------------------|---------------------------------------------------------------------|
@@ -136,17 +138,17 @@ Ceilings, not reservations, sized for the default profile on a 16 GB box. `make 
 | `DFE_CLICKHOUSE_CPUS`                            | CPU ceiling of ClickHouse                                                            | `2.0`                                                               |
 | `DFE_CLICKHOUSE_MEMORY`                          | Memory ceiling of ClickHouse                                                         | `3G`                                                                |
 | `DFE_HYPERDX_MEMORY`                             | Memory ceiling of dfe-hyperdx, which needs more than the service tier's | `2G`                                                                |
-| `DFE_SERVICE_CPUS`                               | CPU ceiling of the DFE components, the UI, Kafbat and dfe-hyperdx. Below 2.0 a scalo service gets one worker thread and `make check-compose` rejects it ([operating.md](operating.md#dfe_service_cpus-has-a-floor-of-20-and-it-is-not-about-speed)) | `2.0`                                                               |
+| `DFE_SERVICE_CPUS`                               | CPU ceiling of the DFE components, the UI, Kafbat, dfe-hyperdx and `hyperdx-documentdb`. Below 2.0 a scalo service gets one worker thread and `make check-compose` rejects it ([operating.md](operating.md#dfe_service_cpus-has-a-floor-of-20-and-it-is-not-about-speed)) | `2.0`                                                               |
 | `DFE_SERVICE_MEMORY`                             | Memory ceiling of the same service tier. kafka-ui's JVM sizes its heap from it        | `768M`                                                              |
-| `DFE_SIDECAR_CPUS`                               | CPU ceiling of the one-shots, both Envoy proxies, otel-collector and the oauth2-proxy gates | `0.5`                                                               |
+| `DFE_SIDECAR_CPUS`                               | CPU ceiling of the one-shots, both Envoy proxies, otel-collector, gnmic and the oauth2-proxy gates | `0.5`                                                               |
 | `DFE_SIDECAR_MEMORY`                             | Memory ceiling of the same sidecars                                                  | `512M`                                                              |
 
 ### All DFE apps
 
 | Variable                                         | Use                                                                                  | Default                                                             |
 |--------------------------------------------------|--------------------------------------------------------------------------------------|---------------------------------------------------------------------|
-| `LOG_LEVEL`                                      | Log level (trace\|debug\|info\|warn\|error)                                          | `info`                                                              |
-| `LOG_FORMAT`                                     | Log format                                                                           | `text`                                                              |
+| `LOG_LEVEL`                                      | Log level (trace\|debug\|info\|warn\|error) of the receiver, loader, archiver, fetcher and transforms | `info`                                                              |
+| `LOG_FORMAT`                                     | Log format of those same apps                                                        | `text`                                                              |
 | `DFE_OTEL_EXPORTER_ENDPOINT`                     | Where services push, empty exports nothing                                           | empty (the profile points it at the bundled collector)              |
 
 The DFE Rust images ship bash and no curl or wget, so their compose healthchecks are the image's own HEALTHCHECK: a GET over bash's `/dev/tcp`. `check-compose` rejects curl or wget in a DFE service with an image that lacks it. Each app's `stop_grace_period` is its deployment contract's `termination_grace_seconds`, 45 s and 90 s for the Vector transform, because Docker's 10 s default kills a drain mid-flush.
@@ -160,7 +162,7 @@ Every DFE app asks `releases.hyperi.io` at startup whether a newer version exist
 | `DFE_VERSION_CHECK_ENABLED`                      | `false` stops the check in every app, so none of them phones out                     | `true`                                                              |
 | `DFE_VERSION_CHECK_SEND_INSTANCE_ID`             | `false` keeps the check and sends no install id                                      | `true`                                                              |
 
-Compose maps them onto scalo's `version_check.enabled` and `version_check.send_instance_id` keys, in the env form scalo's cascade nests with. Each app reads those under its own prefix, so compose does the spelling: `DFE_ARCHIVER_`, `DFE_FETCHER_`, `DFE_LOADER_` and `DFE_RECEIVER_` for those four, `DFE_TRANSFORM_ELASTIC_`, `DFE_TRANSFORM_VECTOR_` and `DFE_TRANSFORM_VRL_` for the transforms and no prefix for dfe-engine. dfe-ui and the hunt runner start no check. A compose `environment:` entry beats `env/<app>.env`, so set the dial in `.env`. The third-party images keep their own telemetry settings, which this dial does not reach.
+Compose maps them onto scalo's `version_check.enabled` and `version_check.send_instance_id` keys, in the env form scalo's cascade nests with. Each app reads those under its own prefix, so compose does the spelling: `DFE_ARCHIVER_`, `DFE_FETCHER_`, `DFE_LOADER_` and `DFE_RECEIVER_` for those four, `DFE_TRANSFORM_ELASTIC_`, `DFE_TRANSFORM_VECTOR_` and `DFE_TRANSFORM_VRL_` for the transforms and no prefix for dfe-engine. dfe-ui and the hunt runner start no check. A compose `environment:` entry beats `env/<app>.env`, so set the dial in `.env`. The third-party images keep their own telemetry settings, which this dial doesn't reach.
 
 ### Dev builds
 
@@ -176,7 +178,7 @@ Compose maps them onto scalo's `version_check.enabled` and `version_check.send_i
 | Variable                                         | Use                                                                                  | Default                                                             |
 |--------------------------------------------------|--------------------------------------------------------------------------------------|---------------------------------------------------------------------|
 | `DFE_POST_DATABASE`                              | Database the traced test events land in                                              | `dfe`                                                               |
-| `DFE_POST_ENABLED`                               | Run the self test after `make dev` and `make ci`. `make post` runs it by hand        | `true`                                                              |
+| `DFE_POST_ENABLED`                               | `false` skips the self test, after `make dev` and `make ci` and in `make post`       | `true`                                                              |
 | `DFE_POST_HOST`                                  | Host the test reaches the published ports on                                         | `localhost`                                                         |
 | `DFE_POST_TABLE`                                 | Table the traced test events land in                                                 | `main`                                                              |
 
@@ -193,7 +195,7 @@ Compose maps them onto scalo's `version_check.enabled` and `version_check.send_i
 | Variable                                         | Use                                                                                  | Default                                                             |
 |--------------------------------------------------|--------------------------------------------------------------------------------------|---------------------------------------------------------------------|
 | `CLICKHOUSE_VERSION`                             | Version of ClickHouse to use                                                         | none - `make stack` pins it from the DFE stack SSoT and unset is a hard-fail                |
-| `CLICKHOUSE_HOST`                                | External ClickHouse host (skips Docker container)                                    | `clickhouse`                                                        |
+| `CLICKHOUSE_HOST`                                | External ClickHouse host. Set `DFE_CLICKHOUSE_ENABLED=false` too, or the bundled one starts as well | `clickhouse`                                                        |
 | `CLICKHOUSE_HTTP_PORT`                           | Host publish of the bundled ClickHouse's HTTP port, services in the stack dial 8123 whatever it says, so it is safe to move | `8123`                                                              |
 | `CLICKHOUSE_NATIVE_PORT`                         | Host publish of the bundled ClickHouse's native port, services in the stack dial 9000 whatever it says, so it is safe to move | `9000`                                                              |
 | `CLICKHOUSE_EXTERNAL_HTTP_PORT`                  | HTTP port dfe-engine, dfe-hunt-runner, dfe-loader and the connection the engine hands dfe-hyperdx dial on an external `CLICKHOUSE_HOST`. Leave unset for the bundled container | `8123`                                                              |
@@ -202,7 +204,7 @@ Compose maps them onto scalo's `version_check.enabled` and `version_check.send_i
 | `CLICKHOUSE_KEEP_FREE_SPACE_BYTES`               | Free disk the bundled ClickHouse keeps. Below it an insert fails with `NOT_ENOUGH_SPACE` rather than fill the disk it shares with the broker. The server stays up. 5 GiB fits a laptop. A host with a large data disk raises it, for example to 21474836480 (20 GiB) | `5368709120` |
 | `CLICKHOUSE_DB`                                  | ClickHouse initialisation database                                                   | `default`                                                           |
 | `CLICKHOUSE_USERNAME`                            | ClickHouse admin username, which only dfe-engine connects as                         | `default`                                                           |
-| `CLICKHOUSE_PASSWORD`                            | ClickHouse admin password, which only dfe-engine connects with                       | -                                                                   |
+| `CLICKHOUSE_PASSWORD`                            | ClickHouse admin password, which only dfe-engine connects with                       | generated                                                           |
 | `CLICKHOUSE_KEEPER_PASSWORD`                     | The bundled ClickHouse's embedded Keeper identity, which every znode is created under and which is fixed for the life of the `clickhouse-data` volume. Compose will not start without it | generated                                                           |
 
 ### Kafka
@@ -251,7 +253,7 @@ Only `single` runs dfe-archiver, so archiving needs a Kafka profile ([profiles.m
 | `AZURE_SUBSCRIPTION_ID`                          | In `env/fetcher.env`. Subscription an Azure source reads                             | -                                                                   |
 | `AZURE_TENANT_ID`                                | In `env/fetcher.env`. Tenant the client belongs to                                   | -                                                                   |
 
-A `sources.file` source reads files from the fetcher's container, so its globs name the container path, such as `/mnt/input/*.log`. A dump source lists them under `paths` and a tail source under `include`. Set `DFE_FETCHER_INPUT_DIR` to the host directory holding them. `make` mounts it only when the key is set and a path that does not exist stops the start. The fetcher image runs as uid 1000, so that user must be able to read the directory. A `0700` directory owned by root passes the start and fails when the source runs.
+A `sources.file` source reads files from the fetcher's container, so its globs name the container path, such as `/mnt/input/*.log`. A dump source lists them under `paths` and a tail source under `include`. Set `DFE_FETCHER_INPUT_DIR` to the host directory holding them. `make` mounts it only when the key is set and a path that doesn't exist stops the start. The fetcher image runs as uid 1000, so that user must be able to read the directory. A `0700` directory owned by root passes the start and fails when the source runs.
 
 The AWS **region** and poll interval are not environment variables: they are literals in each source's fetcher config (`region: us-west-2` and `interval_secs` in `resources/seed/sources/aws-*.yaml`, 30 seconds and 300 for GuardDuty, as its every poll stores all its findings again), because only the two credential fields are `env:`-interpolated.
 
@@ -284,13 +286,13 @@ The AWS **region** and poll interval are not environment variables: they are lit
 | `DFE_RECEIVER_SYSLOG_TLS_PORT`                   | Host TCP port for the receiver's syslog over TLS listener (container port 6514)      | unset, unpublished                                                  |
 | `DFE_RECEIVER_SYSLOG_UDP_PORT`                   | Host UDP port for the receiver's syslog listener (container port 514)                | unset, unpublished                                                  |
 
-Setting a listener's port key publishes it through a fragment `make` writes, so a raw `docker compose` outside `make` does not publish it. The listener still has to be enabled in the receiver's config. Flow takes `DFE_RECEIVER_FLOW_ENABLED=true` in `env/receiver.env`.
+Setting a listener's port key publishes it through a fragment `make` writes, so a raw `docker compose` outside `make` doesn't publish it. The listener still has to be enabled in the receiver's config. Flow takes `DFE_RECEIVER_FLOW_ENABLED=true` in `env/receiver.env`.
 
 Syslog and the Vector gRPC listener have no environment key on Docker, because the receiver reads only a fixed set of flat keys when it runs from a config file. Turn them on through the engine, as `make demo` does for syslog: `PUT /api/v1/apps/dfe-receiver/<instance>/config` with `{"changes": {"config.syslog.enabled": true, "config.syslog.accept_unauthenticated": true}}`, then `make apply`. The gRPC listener takes `config.grpc.enabled` the same way. The UDP and plain TCP syslog listeners bind whenever syslog is on and have no handshake to authenticate at, so the receiver will not start without the second key, even when only the TLS port is published.
 
 `DFE_RECEIVER_HTTPS_PORT` publishes TLS ingest to the receiver's HTTP listener, bound to `DFE_INGRESS_BIND_HOST`. dfe-proxy terminates it with the same `console.crt` and `console.key` as the console and forwards to `dfe-receiver:8080`, so callers on the compose network keep posting plain http. It exists only under `DFE_PROXY_TLS=true` and `make` rejects the key without it. A pusher outside the stack connects to the hostname the certificate names and trusts the `ca.crt` beside the pair.
 
-The receiver sees dfe-proxy as the TCP peer, so its `ip_filter` cannot tell pushers apart on this port. Its rate limit and auth-failure events key on dfe-proxy, until `server.trusted_proxies` in the receiver's config file lists dfe-proxy's address, the last host of `DFE_NETWORK_SUBNET`. That key has no environment spelling.
+The receiver sees dfe-proxy as the TCP peer, so its `ip_filter` can't tell pushers apart on this port. Its rate limit and auth-failure events key on dfe-proxy, until `server.trusted_proxies` in the receiver's config file lists dfe-proxy's address, the last host of `DFE_NETWORK_SUBNET`. That key has no environment spelling.
 
 A host port under 1024, such as 514, needs a Docker daemon allowed to bind it. Rootless Docker is not, so pick a high port such as 1514 there.
 
@@ -454,7 +456,7 @@ Arms an oauth2-proxy per infra-UI origin, see [auth-profile.md](auth-profile.md)
 | `DFE_OIDC_ISSUER_URL`                            | OIDC issuer, required when the profile is armed                                      | -                                                                   |
 | `DFE_OIDC_CLIENT_ID`                             | OAuth client id, required when the profile is armed                                  | -                                                                   |
 | `DFE_OIDC_CLIENT_SECRET`                         | OAuth client secret, required when the profile is armed                              | -                                                                   |
-| `DFE_OIDC_ALLOWED_GROUPS`                        | Groups allowed through the gate. Blank means authn alone and is refused              | `dfe-infra,dfe-admin`                                               |
+| `DFE_OIDC_ALLOWED_GROUPS`                        | Groups allowed through the gate. Blank means authn alone and is rejected              | `dfe-infra,dfe-admin`                                               |
 | `DFE_OIDC_EMAIL_DOMAINS`                         | Extra email-domain restriction on top of the group check                             | `*`                                                                 |
 | `DFE_OAUTH2_PROXY_COOKIE_SECRET`                 | Session cookie key, shared by all three proxies. `make init` generates 32 characters, which oauth2-proxy decodes to a 24-byte key | generated                                                           |
 | `DFE_OAUTH2_PROXY_COOKIE_DOMAIN`                 | Cookie domain. Blank is a host-only cookie, which shares one session across the box  | blank                                                               |
@@ -464,9 +466,9 @@ Arms an oauth2-proxy per infra-UI origin, see [auth-profile.md](auth-profile.md)
 
 ## App contracts, and the custom environment the console writes
 
-The console's app settings page reports what an app can be configured with and reads that from the app itself rather than from a list the engine keeps. One `contract-<app>` one-shot per app runs that app's pinned image, writes its config schema and capability catalogue into the shared content volume as root, since a fresh named volume lands root-owned, beside a `source.json` naming the image it ran and exits. The engine reads them at `DFE_ENGINE_APP_CONTRACT_DIR`. The one-shot emits into `<app>.new` and swaps that in whole, because the volume outlives a release. An app that cannot emit leaves its contract absent, last release's included. The engine starts anyway, so a settings page with nothing on it for one app means that app's one-shot logged a failure: `docker compose logs contract-<app>`.
+The console's app settings page reports what an app can be configured with and reads that from the app itself rather than from a list the engine keeps. One `contract-<app>` one-shot per app runs that app's pinned image, writes its config schema and capability catalogue into the shared content volume as root, since a fresh named volume lands root-owned, beside a `source.json` naming the image it ran and exits. The engine reads them at `DFE_ENGINE_APP_CONTRACT_DIR`. The one-shot emits into `<app>.new` and swaps that in whole, because the volume outlives a release. An app that can't emit leaves its contract absent, last release's included. The engine starts anyway, so a settings page with nothing on it for one app means that app's one-shot logged a failure: `docker compose logs contract-<app>`.
 
-A setting the app's own schema does not declare is written as an environment variable instead, into a file called after the Compose service: `env/dfe-loader.custom.env`, beside the `env/loader.env` that `make init` creates. Each app reads both, the custom file second, so a custom key beats the same key in the operator's file. The `environment:` block in `docker-compose.yml` beats both, which is what keeps a custom key from taking over the broker address or the warehouse credentials. Neither file has to exist.
+A setting the app's own schema doesn't declare is written as an environment variable instead, into a file called after the Compose service: `env/dfe-loader.custom.env`, beside the `env/loader.env` that `make init` creates. Each app reads both, the custom file second, so a custom key beats the same key in the operator's file. The `environment:` block in `docker-compose.yml` beats both, which is what keeps a custom key from taking over the broker address or the warehouse credentials. Neither file has to exist.
 
 A per-source instance such as `dfe-transform-vrl-<source>` reads its app's custom file and then its own, `env/dfe-transform-vrl-<source>.custom.env`, so a key set on one source reaches that source's container alone. `make apply SERVICES=dfe-transform-vrl-<source>` recreates it, the command the engine's response names.
 
@@ -476,7 +478,7 @@ The engine alone writes `*.custom.env` and only for a service it renders. A key 
 
 The engine writes those files into the `env/` directory of the checkout it is started from: `DFE_ENGINE_DEPLOYMENT_APP_ENV_DIR` names it (`/app/app-env` inside the container, the sibling of `DFE_ENGINE_DEPLOYMENT_APP_CONFIG_DIR`) and it is a read-write bind mount of `./env`, so the deployment's own working tree is what changes when an operator saves a setting.
 
-The engine runs as its image's user, not yours, so the two meet on a group. `make init` (and every start target) makes `env/` group-writable and setgid, the engine container gets the checkout's group through `group_add` (`DFE_DEV_GID`, which the Makefile sets to `id -g`), and each custom file is written `0640` in that group. Compose run by anyone in that group reads it, and nobody else on the host does. A bare `docker compose` without make adds group `1000`. When the engine cannot give a file the directory's group, its log says so and names the fix.
+The engine runs as its image's user, not yours, so the two meet on a group. `make init` (and every start target) makes `env/` group-writable and setgid, the engine container gets the checkout's group through `group_add` (`DFE_DEV_GID`, which the Makefile sets to `id -g`), and each custom file is written `0640` in that group. Compose run by anyone in that group reads it, and nobody else on the host does. A bare `docker compose` without make adds group `1000`. When the engine can't give a file the directory's group, its log says so and names the fix.
 
 ## Default Ports
 

@@ -134,7 +134,7 @@ flowchart TB
   style ctlgrp fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
 ```
 
-*Figure 1. L2 Services - DFE Compose stack. The transform stage and the gRPC profiles arrow are optional.* Up: top of dfe-docker. Down: [L4 Detail - Loader topic choice](known-issues.md#a-_load-topic-changes-what-the-loader-reads), [L4 Detail - Loader and schema checks](troubleshooting.md#events-are-accepted-but-nothing-lands), [L4 Detail - One console origin](operating.md#console-origin-and-the-port-6000-listeners), [L4 Detail - Two listeners on port 6000](operating.md#console-origin-and-the-port-6000-listeners).
+*Figure 1. L2 Services -- DFE Compose stack. The transform stage and the gRPC profiles arrow are optional.* Up: top of dfe-docker. Down: [L4 Detail - Loader topic choice](known-issues.md#a-_load-topic-changes-what-the-loader-reads), [L4 Detail - Loader and schema checks](troubleshooting.md#events-are-accepted-but-nothing-lands), [L4 Detail - One console origin](operating.md#console-origin-and-the-port-6000-listeners), [L4 Detail - Two listeners on port 6000](operating.md#console-origin-and-the-port-6000-listeners).
 
 <a id="events-arrive-two-ways-and-leave-one"></a>
 
@@ -181,7 +181,7 @@ Create a source before you send it data. A loader that meets rows for a table it
 
 There are two profiles ([profiles](profiles.md)). `slim` is the core data path over gRPC: receiver, loader, engine, console and Search. `single` runs Kafka and adds the per-source apps and one archiver. There is no `scale`, because Compose can't scale out.
 
-A profile declares its footprint through the `clickhouse`, `core`, `kafbat`, `hyperdx`, `otel` and `auth` keys, each overridable by its `.env` flag. Each footprint is a Compose profile:
+A profile declares its footprint through the `clickhouse`, `core`, `kafbat`, `hyperdx`, `otel`, `gnmic` and `auth` keys, each overridable by its `.env` flag. Each footprint is a Compose profile:
 
 | Compose profile | Services |
 |---|---|
@@ -193,6 +193,7 @@ A profile declares its footprint through the `clickhouse`, `core`, `kafbat`, `hy
 | `core` | `dfe-engine`, `dfe-hunt-runner`, `dfe-ui`, `dfe-proxy`, the `contract-<app>` one-shots |
 | `hyperdx` | `dfe-hyperdx`, `dfe-hyperdx-proxy`, `hyperdx-documentdb`, `hyperdx-documentdb-tls`, `dfe-dashboards` |
 | `otel` | `otel-collector` |
+| `gnmic` | `gnmic` |
 | `auth` | the three `oauth2-proxy-*` gates ([auth-profile.md](auth-profile.md)) |
 
  Four limit tiers set CPU and memory ceilings ([operating](operating.md#resource-limits-four-tiers-ceilings-not-reservations)).
@@ -207,9 +208,9 @@ Kubernetes is the primary DFE path and Compose is for small environments. Three 
 
 **Security.** The console and its Search authenticate. The receiver's HTTP listener takes only bearer tokens once `make post` has made the ingest credential. The other ingest ports, Kafbat and the metrics ports ask for no login, so arm the `auth` profile or put the stack behind a VPN, a tunnel or a firewall ([operating](operating.md)).
 
-**Reliability.** Every app waits for dfe-engine to report healthy, which means its tables and topics exist. Before an app starts, a one-shot runs its `config-check` against the exact config it will use, so a broken config stops `make up` with the app's own error and not a restart loop.
+**Reliability.** Every app waits for dfe-engine to report healthy, which means its tables and topics exist. Before dfe-receiver, dfe-loader or dfe-archiver starts, a one-shot runs its `config-check` against the exact config it will use, so a broken config stops `make up` with the app's own error and not a restart loop.
 
-**Operations.** Nothing restarts a container on its own. A change an app can't take in place is reported as `restart required: make apply SERVICES=<app>` ([per-source apps](per-source-apps.md)).
+**Operations.** Nothing recreates a container on its own to apply a change. A change an app can't take in place is reported as `restart required: make apply SERVICES=<app>` ([per-source apps](per-source-apps.md)).
 
 **Performance.** The Compose stack is sized for one host. `DFE_SERVICE_CPUS` has a floor of 2.0 ([operating](operating.md)).
 

@@ -39,7 +39,7 @@ aimed at one.
 
 The metrics ports bind `DFE_BIND_HOST` and the engine, proxy and dfe-hyperdx ports `DFE_UI_BIND_HOST`, both `127.0.0.1` by default, so curl them from the box, not your laptop.
 
-On dfe-ui, an unknown path returns the 200 app shell rather than a 404 - Next.js routes anything it does not recognise to the page. Only the three paths above are served there.
+On dfe-ui, an unknown path returns the 200 app shell rather than a 404 - Next.js routes anything it doesn't recognise to the page. Only the three paths above are served there.
 
 ## Compose gates on readiness, so the gated services report it
 
@@ -52,7 +52,7 @@ startup gate, so anything others wait on must report READINESS.
 | dfe-engine | `/readyz` | loader and proxy wait on it, and it provisions their schema |
 | dfe-proxy, dfe-hyperdx-proxy | Envoy admin `/ready` on 9901 | no curl in the image, so bash `/dev/tcp` sends the request |
 | dfe-hyperdx | `/health` on 8000 | its own convention, through `node`, as the image has no curl |
-| everything else | `/livez` | nothing gates on them |
+| everything else | `/livez` | only dfe-ui is waited on, by dfe-proxy |
 | otel-collector | none | distroless, so nothing inside can probe `:13133` |
 
 A loader gated on liveness reports healthy while unable to reach ClickHouse, and
@@ -62,7 +62,7 @@ Kubernetes has separate probes and ignores `HEALTHCHECK`, so it never chooses.
 
 ## Self-telemetry is pushed, bar four pulls
 
-The stack's own telemetry leaves by a different door from the data it ingests, so a broken ingest pipeline cannot take the reporting on it down. Services push to the collector, the collector pulls ClickHouse and the host and dfe-hyperdx queries what it writes.
+The stack's own telemetry leaves by a different door from the data it ingests, so a broken ingest pipeline can't take the reporting on it down. Services push to the collector, the collector pulls ClickHouse and the host and dfe-hyperdx queries what it writes.
 
 ```mermaid
 ---
@@ -156,7 +156,7 @@ flowchart TB
   style collect fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
 ```
 
-*Figure 1. L4 Detail - Self-telemetry. The arrow to dfe-hyperdx is a read, and the collector's own `:8888` metrics and dfe-hyperdx's `:8000` are scraped.* Up: [dfe-docker documentation](README.md).
+*Figure 1. L4 Detail -- Self-telemetry. The arrow to dfe-hyperdx is a read, and the collector's own `:8888` metrics and dfe-hyperdx's `:8000` are scraped.* Up: [dfe-docker documentation](README.md).
 
 Services PUSH. dfe-hyperdx reads ClickHouse rather than receiving anything -- the
 fork ships no OTLP receiver, so the collector's exporter writes the tables it
@@ -166,7 +166,7 @@ Four of the collector's inputs are PULLS, because their sources cannot push. `ho
 
 The DFE ClickHouse Health and DFE Pipeline Health dashboards read `sql_query` and `prometheus`. DFE Kafka reads `kafka_metrics`, on a profile with a broker ([configuration](configuration.md)).
 
-`/metrics` is a SEPARATE pathway, for anything that scrapes. Nothing in this repo scrapes a DFE app's `/metrics` and enabling push does not disable it, so a Prometheus estate and an OTLP one are both served.
+`/metrics` is a SEPARATE pathway, for anything that scrapes. Nothing in this repo scrapes a DFE app's `/metrics` and enabling push doesn't disable it, so a Prometheus estate and an OTLP one are both served.
 
 dfe-engine's Overview counts cores from the usage rollup dfe-schemas declares. That rollup reads the Kubernetes metric names, so the collector reports Compose in it:
 
@@ -179,7 +179,7 @@ dfe-engine's Overview counts cores from the usage rollup dfe-schemas declares. T
 All three have `k8s.node.name`, the docker host's name, which joins a service's cores to its host's.
 
 - Compose sets CPU limits where Kubernetes counts requests, so a service counts its ceiling. When limits add up to more than the host has, cores deployed reads higher than worker-node cores.
-- A one-shot (`restart: "no"`) exits once its job is done and does not count. A service with no CPU limit (`DFE_SERVICE_CPUS=0`, say) counts every core on the host.
+- A one-shot (`restart: "no"`) exits once its job is done and doesn't count. A service with no CPU limit (`DFE_SERVICE_CPUS=0`, say) counts every core on the host.
 - `make dev`, `ci`, `up`, `infra` and `apply` read the limits from the compose model of what `up` starts and hand them to the collector as `DFE_USAGE_CPU_LIMITS` and `DFE_USAGE_NODE_NAME`. A collector started by a plain `docker compose up` has neither, so cores deployed reads as not measured. `make apply` recreates the collector when an added or deleted source moved them.
 
 ## What reports, and turning it off
@@ -224,7 +224,7 @@ scraping estate nothing.
 Nothing in the stack exports logs over OTLP, so the lines a service writes to stdout reach ClickHouse a different way: Docker's own `fluentd` log driver sends them to the collector's `fluent_forward` receiver, which turns the driver's tag into `ServiceName` and writes `dfe.otel_logs`. Search them in dfe-hyperdx on the `otel_logs` source.
 
 Kubernetes reads the same lines off the node with a DaemonSet filelog receiver.
-That does not port: the files live under the daemon's data-root, which is not
+That doesn't port: the files live under the daemon's data-root, which is not
 `/var/lib/docker` on every host and is not on the host at all under Docker
 Desktop, and listing that directory needs root. The log driver needs no host path
 and no privilege.
@@ -241,7 +241,7 @@ DFE_CONTAINER_LOGS_ENABLED=false
 | `DFE_CONTAINER_LOG_ADDRESS` | `tcp://<DFE_BIND_HOST>:<DFE_OTEL_FLUENT_PORT>` | where the DAEMON sends it |
 | `DFE_OTEL_FLUENT_PORT` | `24224` | the collector's receiver, on `DFE_BIND_HOST` |
 
-The driver runs with `fluentd-async`, so a container starts whether or not the collector is up. Without it Docker will not create a container it cannot reach a logging endpoint for, which would put the collector on the startup path of the whole stack. Lines written while the collector is down queue in the daemon and are sent when it answers.
+The driver runs with `fluentd-async`, so a container starts whether or not the collector is up. Without it Docker won't create a container it can't reach a logging endpoint for, which would put the collector on the startup path of the whole stack. Lines written while the collector is down queue in the daemon and are sent when it answers.
 
 It runs with `fluentd-request-ack` and the queue depends on it. The collector's host port is Docker's port proxy, which accepts connections from the moment the container starts, before the collector inside is listening and drops what it is sent. Without an ack the driver counts those lines as delivered and a service starting beside the collector loses its startup lines.
 

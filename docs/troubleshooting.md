@@ -29,7 +29,7 @@ curl -sf http://localhost:8003/readyz     # engine ready?
 curl -sf http://localhost:13133/          # collector healthy? (otel profile only)
 ```
 
-These bind `127.0.0.1` by default, so curl them from the box. The full port table, which path each HEALTHCHECK uses and why and dfe-ui's 200-on-unknown -paths trap are in [observability.md](observability.md).
+These bind `127.0.0.1` by default, so curl them from the box. The full port table, which path each HEALTHCHECK uses and why and dfe-ui's 200-on-unknown-paths trap are in [observability.md](observability.md).
 
 If the stack sets `DFE_CONTAINER_PREFIX` (a second stack on the same host), every
 raw `docker exec` / `docker inspect` / `docker logs` below needs that prefix on
@@ -43,7 +43,7 @@ docker compose exec clickhouse sh -c 'clickhouse-client --password "$CLICKHOUSE_
   "SELECT Timestamp, Body FROM dfe.otel_logs WHERE ServiceName = '"'"'dfe-loader'"'"' ORDER BY Timestamp DESC LIMIT 50"'
 ```
 
-dfe-hyperdx logs there. ClickHouse, the broker and the proxies keep `json-file`. To put every service back on it, set `DFE_CONTAINER_LOGS_ENABLED=false` and restart.
+dfe-hyperdx logs there. ClickHouse, the broker and the proxies keep `json-file`. To put every service back on it, set `DFE_CONTAINER_LOGS_ENABLED=false` and run `make ci`, which recreates the containers.
 
 ## Events are accepted but nothing lands
 
@@ -131,10 +131,10 @@ flowchart LR
   classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
 ```
 
-*Figure 1. L4 Detail - Loader and schema checks. The no arrows are where to look next.* Up: [L2 Services - DFE Compose stack](architecture.md#events-arrive-two-ways-and-leave-one).
+*Figure 1. L4 Detail -- Loader and schema checks. The no arrows are where to look next.* Up: [L2 Services - DFE Compose stack](architecture.md#events-arrive-two-ways-and-leave-one).
 
 **Loader health first.** `curl -sf http://localhost:9091/readyz`. A loader that
-cannot reach ClickHouse is the single most common cause, and readiness is what
+can't reach ClickHouse is the single most common cause, and readiness is what
 tells you.
 
 **Then the schema.** dfe-engine is the schema authority: it ships `/app/schemas`
@@ -227,7 +227,7 @@ flowchart LR
   classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
 ```
 
-*Figure 2. L4 Detail - Topic and dead-letter checks. Read them is the end where events were accepted and not delivered.* Up: [L2 Services - DFE Compose stack](architecture.md#events-arrive-two-ways-and-leave-one).
+*Figure 2. L4 Detail -- Topic and dead-letter checks. Read them is the end where events were accepted and not delivered.* Up: [L2 Services - DFE Compose stack](architecture.md#events-arrive-two-ways-and-leave-one).
 
 **Then the topic.** On a Kafka profile, do not check that the topic exists - check what the loader actually SUBSCRIBED to. Those are different questions and the gap between them is where this hides: the loader logs the topic set it resolved and a topic can exist, be produced to and still not be in it.
 
@@ -258,18 +258,18 @@ commits one: the lag grows and nothing is archived.
 
 `fetcher-cursors`, mounted at `/var/lib/dfe-fetcher`, gets the same fix. Without it every fetcher logs `Cursor directory is not writable` and re-fetches its lookback window on each restart.
 
-Per-service volumes do not fix it: a fresh volume is root-owned, because ownership is inherited from a path the image does not have and no component image creates `/var/spool/dfe` as appuser. The one-shot reuses the archiver image because that image is pinned.
+Per-service volumes don't fix it: a fresh volume is root-owned, because ownership is inherited from a path the image doesn't have and no component image creates `/var/spool/dfe` as appuser. The one-shot reuses the archiver image because that image is pinned.
 
 Three ways that arrangement fails:
 
-1. `required: false` on the dependents means a **failed** dlq-init does not stop them - Compose logs one warning and goes on with a zero exit. Watch for the warning.
+1. `required: false` on the dependents means a **failed** dlq-init doesn't stop them - Compose logs one warning and goes on with a zero exit. Watch for the warning.
 2. uid 1000 is hard-coded and nothing verifies it, so an image that renumbers
    appuser breaks the DLQ silently.
 3. In dev mode dlq-init runs `dfe-archiver:local`, so `make dev` builds the archiver from source even on profiles that run no archiver. `make dev LOCAL=...` without `dfe-archiver` in the list leaves dlq-init on the **registry** image instead, which needs GHCR access and a pinned `DFE_ARCHIVER_VERSION`.
 
 ## Dead letters are undelivered events
 
-Files under `/var/spool/dfe/dlq` mean events were accepted and then could not be delivered. They are evidence, not noise: read them to see what was rejected and why. On a gRPC profile, where there is no broker, the loader writes its own dead letters there, under `dlq/loader/`. On a Kafka profile it writes them to the `dfe_loader_dlq` topic, which Kafbat on `:8081` shows and to that file only when the broker does not take them.
+Files under `/var/spool/dfe/dlq` mean events were accepted and then could not be delivered. They are evidence, not noise: read them to see what was rejected and why. On a gRPC profile, where there is no broker, the loader writes its own dead letters there, under `dlq/loader/`. On a Kafka profile it writes them to the `dfe_loader_dlq` topic, which Kafbat on `:8081` shows and to that file only when the broker doesn't take them.
 
 ```bash
 docker compose exec dfe-loader ls -la /var/spool/dfe/dlq/loader
@@ -281,6 +281,6 @@ A row ClickHouse rejects with no working DLQ to take it is lost. The loader logs
 
 `service "config-check-dfe-loader" didn't complete successfully: exit 1` means the loader's config failed its own check and the loader was never started. `docker compose logs config-check-dfe-loader` shows the app's error. Fix the config, then run `make apply SERVICES=dfe-loader`, which runs the check again first.
 
-dfe-receiver mounts `.secrets/ingest/bearer-tokens` from the `dfe-engine-config` volume as a subpath, which Docker rejects when the path does not exist. The `bearer-tokens-init` one-shot creates it first, as uid 1000 and owner-only like the engine's other secrets. It is a directory mount so the engine's token rewrites reach the running receiver.
+dfe-receiver mounts `.secrets/ingest/bearer-tokens` from the `dfe-engine-config` volume as a subpath, which Docker rejects when the path doesn't exist. The `bearer-tokens-init` one-shot creates it first, as uid 1000 and owner-only like the engine's other secrets. It is a directory mount so the engine's token rewrites reach the running receiver.
 
 For the ports and settings behind all of this, see [operating.md](operating.md) and [configuration.md](configuration.md).

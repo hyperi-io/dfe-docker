@@ -15,7 +15,7 @@ test it against.
 
 You do not develop *this* repo to change component behaviour - it is packaging. What you get from it is a running pipeline that either pulls published images or compiles your local component source. The suites that test events traverse it are in [testing.md](testing.md) and [checks.md](checks.md).
 
-Read [architecture.md](architecture.md) first if you have not: which services
+Read [architecture.md](architecture.md) first if you haven't: which services
 exist, and how a profile decides which of them run.
 
 ## Prerequisites
@@ -171,20 +171,20 @@ flowchart TB
   style pack fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
 ```
 
-*Figure 1. L4 Detail - Dev image build. Component source, Compiled binary and service:local are files and images, and the two Dockerfile boxes are build steps.* Up: [dfe-docker documentation](README.md).
+*Figure 1. L4 Detail -- Dev image build. Component source, Compiled binary and service:local are files and images, and the two Dockerfile boxes are build steps.* Up: [dfe-docker documentation](README.md).
 
 This repo owns the build and the component owns the runtime. The builder image holds the toolchain, the pinned Rust version and hyperi-ci's static C library prefix (librdkafka, OpenSSL, zstd, zlib), so no runtime image installs those libraries and the runtime image you test is the one the component ships. `dfe-engine`, `dfe-ui` and `dfe-hyperdx` build straight from their own Dockerfile. ClickHouse, the broker and `kafka-ui` are skipped with a message.
 
-A service that runs a component's image under another name follows it: `dlq-init` runs the archiver image, `dfe-hunt-runner` and `dfe-dashboards` the engine image. The map is `IMAGE_CONSUMERS` in `scripts/build_dev_images.py` and `make check-compose` asserts the overlay a full build writes covers all of it.
+A service that runs a component's image under another name follows it: `dlq-init` runs the archiver image, `dfe-hunt-runner`, `dfe-dashboards`, `bearer-tokens-init` and `hyperdx-documentdb-tls` the engine image and each `config-check-<app>` its app's image. The map is `IMAGE_CONSUMERS` in `scripts/build_dev_images.py` and `make check-compose` asserts the overlay a full build writes covers all of it.
 
 The `contract-<app>` one-shots are the deliberate
 exception: they emit an artefact of the PINNED release and stay on the registry
 pin while a local build runs beside them, because moving them onto `:local` would
 make a core-only profile compile the Rust components to emit a few files.
 
-Two of them can start without their component (`IMPLICIT_CONSUMERS`, same file):
-`dlq-init`, which a `depends_on` starts under every Rust app, and
-`dfe-dashboards`, which starts with `dfe-hyperdx` whether or not the engine runs.
+Four of them can start without their component (`IMPLICIT_CONSUMERS`, same file):
+`dlq-init`, which a `depends_on` starts under the archiver, fetcher, loader, receiver and Elastic transform, `bearer-tokens-init`, which the receiver starts, and
+`dfe-dashboards` and `hyperdx-documentdb-tls`, which start with dfe-hyperdx whether or not the engine runs.
 `make dev` builds the archiver or the engine for them even on a profile that runs neither, so every DFE image its stack starts comes from source.
 
 ## Some from source, the rest pinned
@@ -211,11 +211,11 @@ stack manifest.
 `service_profiles.yaml` decides which DFE services run and which config each mounts. `active_profile` is the default and `DFE_PROFILE` overrides it for one invocation. Which profile runs what is in [profiles.md](profiles.md).
 
 ```bash
-DFE_PROFILE=single make dev     # override the profile
-KAFKA_BACKEND=apache make dev         # Apache Kafka instead of Redpanda
-DFE_CORE_ENABLED=false make dev       # skip engine, UI, proxy and dfe-hyperdx
-DFE_CLICKHOUSE_ENABLED=false make dev # no warehouse container (external instance)
-DFE_HYPERDX_ENABLED=false make dev    # skip the dfe-hyperdx observability stack
+make dev DFE_PROFILE=single           # override the profile
+make dev KAFKA_BACKEND=apache         # Apache Kafka instead of Redpanda
+make dev DFE_CORE_ENABLED=false       # skip engine, UI, proxy and dfe-hyperdx
+make dev DFE_CLICKHOUSE_ENABLED=false # no warehouse container (external instance)
+make dev DFE_HYPERDX_ENABLED=false    # skip the dfe-hyperdx observability stack
 make dev SERVICES="dfe-loader"        # start a subset of the resolved profile
 ```
 
@@ -225,17 +225,17 @@ Two of those need a warning.
 
 `DFE_CORE_ENABLED=false` drops `dfe-engine` and **dfe-engine is the schema authority** - nothing else provisions the ClickHouse tables or registers the schemas the loader pre-warms. Without it the loader holds messages pending-schema and dead-letters them, so the data path looks broken when it is really unprovisioned. Use it when you are working on the UI or proxy against existing tables, not on a fresh stack.
 
-`make dev SERVICES="..."` does not start a subset on top of a running stack, because `dev` depends on `down`, which tears down every profile first.
+`make dev SERVICES="..."` doesn't start a subset on top of a running stack, because `dev` depends on `down`, which tears down every profile first.
 
-A name in `SERVICES` that is not part of the resolved stack is a hard error, not a silent no-op. Adding a config to a profile that does not exist on disk is caught: `resolve_profile.py` validates every `config_path` before writing `.tmp/profile.mk`.
+A name in `SERVICES` that isn't part of the resolved stack is a hard error, not a silent no-op. Adding a config to a profile that doesn't exist on disk is caught: `resolve_profile.py` validates every `config_path` before writing `.tmp/profile.mk`.
 
 ## What bites
 
 `make down` tears down every profile, not just the active one: `docker compose -f docker-compose.yml --profile "*" down --remove-orphans`, keeping volumes. `make dev` and `make ci` run it first, so `make dev SERVICES="dfe-loader"` stops everything else.
 
-A key set in `.env` beats the same variable in your shell through make, so `DFE_PROFILE=single make dev` uses the `.env` value. [known-issues.md](known-issues.md#env-shadows-command-line-environment-variables-through-make) has the ways round it.
+A key set in `.env` beats the same variable in your shell through make, so `DFE_PROFILE=single make dev` uses the `.env` value. The ways round it are in [known issues](known-issues.md#env-shadows-command-line-environment-variables-through-make).
 
-Compose `environment:` beats `env/<service>.env`. A key listed in a service's `environment:` block in `docker-compose.yml` wins over the same key in the per-service env file. `LOG_LEVEL` is forwarded by compose, so setting it in `env/receiver.env` does nothing, but a key compose does not forward reaches the container fine.
+Compose `environment:` beats `env/<service>.env`. A key listed in a service's `environment:` block in `docker-compose.yml` wins over the same key in the per-service env file. `LOG_LEVEL` is forwarded by compose, so setting it in `env/receiver.env` does nothing, but a key compose doesn't forward reaches the container fine.
 
 A one-shot's `sh -c` command is a list of one. Compose splits a scalar `command:` into argv, so `sh -c` would run only its first word.
 
@@ -249,7 +249,6 @@ and `DFE_E2E_COMPOSE_FILES` naming an extra compose file (`:`-separated) the
 suite chains onto every `up`, one that re-prefixes each `container_name`.
 
 A build failure in dev mode is usually a component-repo problem. The builder
-
 compiles from staged source with no `target/` -- it uses a cache mount rather than
 your local build artefacts, so a first build after a toolchain change is slow, and
 a compile error is yours, not the harness's.
