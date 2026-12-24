@@ -95,7 +95,7 @@ services:
       start_period: 15s
 
   kafka-redpanda:
-    image: docker.redpanda.com/redpandadata/redpanda:${REDPANDA_VERSION:?run 'make stack VERSION=X.Y.Z' to pin REDPANDA_VERSION}
+    image: redpandadata/redpanda:${REDPANDA_VERSION:?run 'make stack VERSION=X.Y.Z' to pin REDPANDA_VERSION}
     container_name: ${DFE_CONTAINER_PREFIX:-}dfe-kafka-redpanda
     profiles: ["kafka-redpanda"]
     extends: {file: compose/kafka.yml, service: kafka}
@@ -551,7 +551,8 @@ services:
       - path: env/ui.env
         required: false
     environment:
-      HYPERDX_PORT: ${DFE_HYPERDX_EMBED_PORT:-8091}
+      # Empty unless dfe-hyperdx runs, because dfe-ui offers its views on any value
+      HYPERDX_PORT: ${DFE_HYPERDX_RESOLVED_BASE_URL:+${DFE_HYPERDX_EMBED_PORT:-8091}}
       INTERNAL_API_URL: http://dfe-engine:8000
       NEXTAUTH_URL: ${DFE_EXTERNAL_ORIGIN:-http://localhost}:${DFE_UI_PORT:-3000}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${DFE_OTEL_EXPORTER_HTTP_ENDPOINT:-}
@@ -760,7 +761,6 @@ services:
   # ============================================================
 
   oauth2-proxy-kafbat:
-    image: quay.io/oauth2-proxy/oauth2-proxy:${DFE_OAUTH2_PROXY_VERSION:-v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048}
     container_name: ${DFE_CONTAINER_PREFIX:-}dfe-oauth2-proxy-kafbat
     extends: {file: compose/oauth2-proxy.yml, service: oauth2-proxy}
     ports:
@@ -774,7 +774,6 @@ services:
         required: false
 
   oauth2-proxy-hyperdx:
-    image: quay.io/oauth2-proxy/oauth2-proxy:${DFE_OAUTH2_PROXY_VERSION:-v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048}
     container_name: ${DFE_CONTAINER_PREFIX:-}dfe-oauth2-proxy-hyperdx
     extends: {file: compose/oauth2-proxy.yml, service: oauth2-proxy}
     ports:
@@ -788,7 +787,6 @@ services:
         required: false
 
   oauth2-proxy-hyperdx-api:
-    image: quay.io/oauth2-proxy/oauth2-proxy:${DFE_OAUTH2_PROXY_VERSION:-v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048}
     container_name: ${DFE_CONTAINER_PREFIX:-}dfe-oauth2-proxy-hyperdx-api
     extends: {file: compose/oauth2-proxy.yml, service: oauth2-proxy}
     ports:

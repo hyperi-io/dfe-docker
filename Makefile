@@ -41,7 +41,7 @@ endif
 
 # Goals that run without a resolved profile, so a fresh checkout can be checked
 # and a stack on a broken profile can still be stopped.
-BOOTSTRAP_GOALS := init env-files creds certs up demo dev-posture e2e-posture e2e-posture-off e2e-posture-check help stack dial modes down clean demo-stop limits check check-compose check-hardfail check-dockerfile check-docs check-locks check-proxy check-python check-tests print-default-profile print-demo-stream publish-compose
+BOOTSTRAP_GOALS := init env-files creds certs up demo dev-posture e2e-posture e2e-posture-off e2e-posture-check help stack dial modes down clean demo-stop limits check check-compose check-hardfail check-dockerfile check-docs check-locks check-proxy check-python check-tests print-default-profile print-demo-container print-demo-stream publish-compose
 
 # Resolve the active profile only when a goal actually needs the compose stack
 ifneq (,$(filter-out $(BOOTSTRAP_GOALS),$(or $(MAKECMDGOALS),help)))
@@ -242,7 +242,7 @@ define newline
 
 endef
 
-# The console's dfe-hyperdx embed goes with dfe-hyperdx, auth or not, keeping the console's line. dfe-proxy's own reset drops both and a second key would be duplicate YAML
+# The console's dfe-hyperdx embed goes with dfe-hyperdx, auth or not, keeping the console's line. dfe-proxy's own reset drops both and a second key would be duplicate YAML. dfe-ui is told of no embed it can't load
 EMBED_UNPUBLISHED := $(if $(filter dfe-proxy,$(UNPUBLISHED)),,$(HYPERDX_GATED))
 
 ifneq ($(strip $(UNPUBLISHED))$(EMBED_UNPUBLISHED),)
@@ -250,6 +250,9 @@ ifneq ($(strip $(UNPUBLISHED))$(EMBED_UNPUBLISHED),)
     $(foreach service,$(UNPUBLISHED),$(file >> .tmp/docker-compose.unpublish.yml,  $(service):$(newline)    ports: !reset []))
     ifneq ($(EMBED_UNPUBLISHED),)
         $(file >> .tmp/docker-compose.unpublish.yml,  dfe-proxy:$(newline)    ports: !override$(newline)      - $${DFE_UI_BIND_HOST:-127.0.0.1}:$${DFE_UI_PORT:-3000}:8080)
+    endif
+    ifneq ($(HYPERDX_GATED),)
+        $(file >> .tmp/docker-compose.unpublish.yml,  dfe-ui:$(newline)    environment:$(newline)      HYPERDX_PORT: "")
     endif
     $(eval $(call chain_fragment,.tmp/docker-compose.unpublish.yml))
 endif
@@ -673,6 +676,11 @@ print-compose-env:
 .PHONY: print-default-profile
 print-default-profile:
 	@echo $(DEFAULT_PROFILE)
+
+# The daemon updater reads the stream container's name from here
+.PHONY: print-demo-container
+print-demo-container:
+	@echo $(DEMO_CONTAINER)
 
 # The replay script, protocol and rate both demos stream with
 .PHONY: print-demo-stream

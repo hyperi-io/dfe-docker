@@ -69,7 +69,7 @@ A client limited to TLS 1.2 fails the handshake outright, because both proxies a
 
 Symptom: a second stack on the same Docker host stops at `DFE_NETWORK_SUBNET='10.207.0.0/24' overlaps Docker network`.
 
-Console TLS pins each stack's network to `DFE_NETWORK_SUBNET`, so two stacks cannot share the default. Give the second a free private /24 in `.env`, such as `DFE_NETWORK_SUBNET=10.208.0.0/24`.
+Console TLS pins each stack's network to `DFE_NETWORK_SUBNET`, so two stacks can't share the default. Give the second a free private /24 in `.env`, such as `DFE_NETWORK_SUBNET=10.208.0.0/24`.
 
 ## `port is already allocated`
 

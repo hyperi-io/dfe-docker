@@ -16,7 +16,7 @@ This applies to you if other people depend on this stack: a single box, an edge 
 
 The engine's API needs a login. `make init` mints two passwords into `env/engine.env` and `make creds` hands them over: `admin` from `DFE_ENGINE_AUTH_LOCAL_ADMIN_PASSWORD` and the `breakglass` recovery admin. The engine commits its hash to its deploy repo on first boot, so it outlives the engine, the UI and `env/engine.env`.
 
-The engine issues `admin` with a forced change at first login, which `make post` makes and records back in `env/engine.env`. Rotate it by changing the value there and running `make up`. The value the engine last issued or the account's current password, re-issues nothing, so a restart never undoes a change. The engine will not start when that password is empty or the shipped default and `DFE_ENGINE_ENV` is not a dev environment and compose sets an unset `DFE_ENGINE_ENV` to `production`.
+The engine issues `admin` with a forced change at first login, which `make post` makes and records back in `env/engine.env`. Rotate it by changing the value there and running `make up`. The value the engine last issued, or the account's current password, re-issues nothing, so a restart never undoes a change. The engine will not start when that password is empty or the shipped default and `DFE_ENGINE_ENV` is not a dev environment and compose sets an unset `DFE_ENGINE_ENV` to `production`.
 
 `make init` and `make up` write `access-summary.md` (0600, gitignored) with both passwords in plaintext. Once your own admin exists, retire the bootstrap admin from the console wizard's last step or `POST /api/v1/auth/setup/retire-admin`, then delete `DFE_ENGINE_AUTH_LOCAL_ADMIN_PASSWORD` from `env/engine.env`. The account stays disabled and is never reseeded. Keep the break-glass password offline and delete both plaintexts, that file included: the engine keeps only the hash.
 
@@ -120,13 +120,13 @@ flowchart TB
   style operator fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
 ```
 
-*Figure 1. L4 Detail - Who reaches which port. The loopback only arrow to the web UIs opens with `DFE_BIND_SCOPE=all`, and the one to the operator ports with `DFE_BIND_HOST=0.0.0.0`.* Up: [dfe-docker documentation](README.md).
+*Figure 1. L4 Detail -- Who reaches which port. The loopback only arrow to the web UIs opens with `DFE_BIND_SCOPE=all`, and the one to the operator ports with `DFE_BIND_HOST=0.0.0.0`.* Up: [dfe-docker documentation](README.md).
 
 Behind those ports, dfe-proxy sends `/api/v1/*` to the engine ([console origin](#console-origin-and-the-port-6000-listeners)) and dfe-hyperdx queries ClickHouse for the browser.
 
 ## Two consequences survive the loopback defaults
 
-**The engine API is reachable from wherever the console is.** `dfe-proxy` reverse-proxies `/api/v1/*` straight through to the dfe-engine API on the Docker network (`config/proxy/envoy.yaml`), so unpublishing the engine's own `:8003` does not take that API off `:3000`. The proxy adds no authentication and the engine's own login protects it there as on `:8003`.
+**The engine API is reachable from wherever the console is.** `dfe-proxy` reverse-proxies `/api/v1/*` straight through to the dfe-engine API on the Docker network (`config/proxy/envoy.yaml`), so unpublishing the engine's own `:8003` doesn't take that API off `:3000`. The proxy adds no authentication and the engine's own login protects it there as on `:8003`.
 
 **dfe-hyperdx asks the engine who you are.** It runs in `oidc-proxy` mode, as on Kubernetes: it verifies the engine's ES384 token against the engine's JWKS and a caller carrying none is unauthenticated. The console mirrors its session into a `dfe_token` cookie and cookies ignore ports, so one console login covers `:8090`, `:8091` and `:8000`. Its ClickHouse credential stays server-side, because queries go through dfe-hyperdx's own proxy.
 
@@ -171,7 +171,7 @@ Setting `DFE_BIND_HOST=0.0.0.0` opens every operator port at once, including a C
 
 ## Console origin and the port 6000 listeners
 
-The console's client calls the engine with a relative `/api/v1/...` base URL, so `dfe-proxy` gives both one origin. It sends `/api/v1` to dfe-engine and every other path to dfe-ui.
+The console's client calls the engine with a relative `/api/v1/...` base URL, so `dfe-proxy` gives both one origin. It sends `/api/v1` to dfe-engine and every other path to dfe-ui, except `/livez`, which it answers itself, and `/metrics`, which gets a 404.
 
 ```mermaid
 ---
@@ -261,7 +261,7 @@ flowchart TB
 
 *Figure 2. L4 Detail -- One console origin. The ports in the boxes are container ports.* Up: [L2 Services -- DFE Compose stack](architecture.md).
 
-Two gRPC listeners share port 6000, and they aren't the same thing. `slim` runs both.
+Two gRPC listeners share port 6000, and they aren't the same thing. `slim` can run both.
 
 ```mermaid
 ---
@@ -355,13 +355,13 @@ Every web UI publishes by default. `DFE_BIND_SCOPE` says where:
 
 | Mode | Publishes on | For |
 |---|---|---|
-| `localhost` (default) | `127.0.0.1` | A developer workstation -- the host sees every UI, the LAN does not |
+| `localhost` (default) | `127.0.0.1` | A developer workstation -- the host sees every UI, the LAN doesn't |
 | `all` | `0.0.0.0` | A small or VM deploy |
 
 It moves the UI ports and nothing else. Ingest and the backing services keep the
 two surfaces above, so widening the UIs never opens ClickHouse.
 
-`all` needs `DFE_EXTERNAL_ORIGIN` set to the address browsers use. The console embeds dfe-hyperdx behind a `frame-ancestors` policy built from that origin and next-auth builds its redirects from it, so at the default both name the browser's own machine: the console loads with its observability views blocked and sends logins back to loopback. Nothing can infer the address, so `make dev`, `make ci`, `make up`, `make apply`, `make infra`, `make post`, `make test-source` and `make test-flows` stop and name the key instead of starting a console that is broken in that one place. The lifecycle and check goals are exempt - `make down` has to work whatever the configuration says.
+`all` needs `DFE_EXTERNAL_ORIGIN` set to the address browsers use. The console embeds dfe-hyperdx behind a `frame-ancestors` policy built from that origin and next-auth builds its redirects from it, so at the default both name the browser's own machine: the console loads with its observability views blocked and sends logins back to loopback. Nothing can infer the address, so `make dev`, `make ci`, `make up`, `make apply`, `make infra`, `make post`, `make test-source`, `make test-flows` and `make test-gnmi` (under console TLS `make test-e2e` and `make test-resilience` too) stop and name the key instead of starting a console that is broken in that one place. The lifecycle and check goals are exempt - `make down` has to work whatever the configuration says.
 
 Each UI has a class and the class decides what can take it dark:
 
@@ -376,9 +376,9 @@ Each UI has a class and the class decides what can take it dark:
 infra-class UI at once and beats their individual flags. The product UIs are
 exempt, so locking the ops surfaces down never takes the DFE UI with it.
 
-The console frames dfe-hyperdx from dfe-proxy's `:8091`, so dfe-hyperdx's two flags unpublish that port and the console's own `:3000` stays. Switching dfe-hyperdx off this way takes the console's observability views dark.
+The console frames dfe-hyperdx from dfe-proxy's `:8091`, so dfe-hyperdx's two flags unpublish that port and the console's own `:3000` stays. Switching dfe-hyperdx off this way also removes the console's observability views.
 
-Both dials take effect through `make`, which resolves the scope into `DFE_UI_BIND_HOST`, writes a `!reset` ports entry per opted-out UI into `.tmp/docker-compose.unpublish.yml` and chains it. Compose merging can add a ports mapping but never remove one, so an opt-out has to arrive as a `!reset` rather than an override. The embed alone drops through a `!override` that restates the console's line. A raw `docker compose` outside `make` therefore publishes everything on loopback.
+Both dials take effect through `make`, which resolves the scope into `DFE_UI_BIND_HOST`, writes a `!reset` ports entry per opted-out UI into `.tmp/docker-compose.unpublish.yml` and chains it. Compose merging can add a ports mapping but never remove one, so an opt-out has to arrive as a `!reset` rather than an override. The embed alone drops through a `!override` that restates the console's line. In a clone, a raw `docker compose` outside `make` therefore publishes every web UI, on loopback. A folder the dfe-docker image set up holds the chain in its `.env`, so plain `docker compose` honours the opt-outs there.
 
 Unpublishing leaves the container running and reachable on the compose network, so it is not access control.
 
@@ -393,7 +393,7 @@ Every service extends a tier in `compose/limits.yml` for its `deploy.resources.l
 | `DFE_CLICKHOUSE_*` | clickhouse |
 | `DFE_BROKER_*` | kafka-apache, kafka-redpanda |
 | `DFE_SERVICE_*` | the DFE components, engine, UI, kafka-ui, dfe-hyperdx, its DocumentDB store. dfe-hyperdx's memory is `DFE_HYPERDX_MEMORY` |
-| `DFE_SIDECAR_*` | the init and contract one-shots, dfe-dashboards, hyperdx-documentdb-tls, both Envoy proxies, otel-collector and the oauth2-proxy gates |
+| `DFE_SIDECAR_*` | the init and contract one-shots, dfe-dashboards, hyperdx-documentdb-tls, both Envoy proxies, otel-collector, gnmic, the Redpanda config one-shot and the oauth2-proxy gates |
 
 `make limits` prints the values and totals from the resolved config:
 
@@ -419,13 +419,13 @@ forever while events archive normally. `TOKIO_WORKER_THREADS=4` at that same
 ceiling restores the endpoints, which is how you tell worker-thread starvation
 from a shortage of CPU.
 
-`make check-compose` rejects any value under 2.0 on a service that gates on `/readyz`, so you cannot ship this by accident. scalo-rs polls Kafka on tokio's blocking pool (`src/transport/kafka/mod.rs` in scalo-rs) and nobody has tested whether an image built on it still needs the floor, so keep it.
+`make check-compose` rejects any value under 2.0 on a service that gates on `/readyz`, so you can't ship this by accident. scalo-rs polls Kafka on tokio's blocking pool (`src/transport/kafka/mod.rs` in scalo-rs) and nobody has tested whether an image built on it still needs the floor, so keep it.
 
 ### ClickHouse memory: merges leave room for inserts
 
 ClickHouse refuses inserts and queries with code 241 (`MEMORY_LIMIT_EXCEEDED`) at its server limit. On the demo packs the cause was background merges of wide tables, which hold a write buffer per column. `config/clickhouse/merge-memory.xml` sets these:
 
-- `max_server_memory_usage_to_ram_ratio` 0.75 sets the server limit. Memory ClickHouse does not track then stays inside the container, so a merge gets a 241 rather than the kernel's OOM kill and a restart loop.
+- `max_server_memory_usage_to_ram_ratio` 0.75 sets the server limit. Memory ClickHouse doesn't track then stays inside the container, so a merge gets a 241 rather than the kernel's OOM kill and a restart loop.
 - `merges_mutations_memory_usage_soft_limit` caps the memory running merges may hold at 512 MiB. Past it no new merge starts. The ratio setting is gone, because the soft limit overrides it: with the ratio at 0.25 the server still logged 512 MiB, not 768 MiB.
 - `max_compress_block_size` is the write buffer per column. At 64 KiB every merge and insert of a wide table needs less memory.
 
