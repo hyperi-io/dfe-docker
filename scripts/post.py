@@ -39,8 +39,9 @@ that is bus-shaped, and it SKIPS where the resolved tier has no bus.
 OPT-OUT, not opt-in: it runs unless `DFE_POST_ENABLED=false`. Something that only
 runs when you remember to ask for it is not a power-on self test.
 
-`DFE_POST_INGEST_ONLY=1` makes the INGEST claim alone, which is all the daemon
-updater asks of a stack before it leaves it.
+`DFE_POST_INGEST_ONLY=1` is what the daemon updater asks of a stack before it
+leaves it: the INGEST claim, plus the secrets and the broker licence violation a
+restack would not repair.
 
 An engine that issues its bootstrap admin a password to replace at first login
 refuses that account every route but the change itself. POST makes the change,
@@ -393,12 +394,12 @@ def _secret_values() -> dict[str, str]:
     return values
 
 
-def _weak_secrets() -> list[tuple[str, str]]:
+def _weak_secrets(*, blank_is_weak: bool = True) -> list[tuple[str, str]]:
     """Return (name, value) for every in-use secret still at its built-in default.
 
     Scoped to the services the resolved profile actually starts. An unset secret
     for a service nobody runs is not a finding, and reporting it as one buries the
-    case that matters.
+    case that matters. Without `blank_is_weak` a blank counts for ClickHouse alone.
     """
     running = set(_resolved_services())
     values = _secret_values()
@@ -407,6 +408,8 @@ def _weak_secrets() -> list[tuple[str, str]]:
         if running and service not in running:
             continue
         value = values.get(name, "").strip()
+        if not (value) and not (blank_is_weak):
+            continue
         if not (value) or value == default:
             weak.append((name, value or default))
 
@@ -2969,6 +2972,20 @@ def _ingest_answers(*, ingest_url: str, minted: str) -> tuple[bool, bool] | None
     return refused, taken
 
 
+def _upgrade_bearer(*, base: str, ingest_url: str) -> str:
+    """The token for the updater's check: the recorded one when the engine cannot be asked, so the send decides."""
+    try:
+        return _ingest_bearer(base=base, ingest_url=ingest_url)
+    except (
+        ApiUnreachable,
+        IngestCredentialError,
+        OSError,
+        subprocess.TimeoutExpired,
+    ) as reason:
+        _print(msg=f"      engine not asked, sending with any recorded token: {reason}")
+        return _recorded_ingest_token()
+
+
 def _ingest_bearer(*, base: str, ingest_url: str) -> str:
     """The token to send marked events with: one minted or recorded through an engine session, else the recorded one, else none."""
     session = login(base=base)
@@ -3177,6 +3194,25 @@ def _stack_faults() -> int:
     return 0
 
 
+def _upgrade_faults() -> int:
+    """Check for what a restack would not repair: a secret `make init` cannot put right and a broker in licence violation. 0 when neither holds."""
+    # `make init` fills a blank, but a ClickHouse volume keeps the empty password it was made with
+    weak = _weak_secrets(blank_is_weak=False)
+    for name, value in weak:
+        _print(msg=f"FAIL  {name} ({value!r}) has to be set by hand before an upgrade")
+
+    try:
+        info = _broker_licence_info()
+    except (BrokerLicenceError, OSError, subprocess.TimeoutExpired) as error:
+        _print(msg=f"      {BROKER_SERVICE!r} licence not read: {error}")
+        info = None
+    # Features in use alone don't count, since the next stack's one-shot turns them off
+    violation = info is not None and info.get("license_violation") is True
+    if violation:
+        _print(msg=f"FAIL  {BROKER_SERVICE!r} reports a licence violation: {info!r}")
+    return 1 if weak or violation else 0
+
+
 def main() -> int:
     _load_env_file(
         component=ENGINE_COMPONENT, keys=(ADMIN_NAME_KEY, ADMIN_PASSWORD_KEY)
@@ -3192,8 +3228,8 @@ def main() -> int:
 
     ingest_only = os.environ.get(INGEST_ONLY_KEY, "").strip().lower() not in FALSY
 
-    # These hold a stack to this checkout's settings, which an older running stack need not match
-    if not (ingest_only) and _stack_faults():
+    # The full checks hold a stack to this checkout's settings, which an older running stack need not match
+    if _upgrade_faults() if ingest_only else _stack_faults():
         return 1
 
     try:
@@ -3217,7 +3253,8 @@ def main() -> int:
         return 1
 
     try:
-        bearer = _ingest_bearer(base=_engine_base(), ingest_url=ingest_url)
+        find = _upgrade_bearer if ingest_only else _ingest_bearer
+        bearer = find(base=_engine_base(), ingest_url=ingest_url)
     except (ApiUnreachable, IngestCredentialError) as reason:
         _print(msg=f"FAIL  {reason}")
         return 1

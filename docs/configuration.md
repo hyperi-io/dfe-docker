@@ -180,6 +180,7 @@ Compose maps them onto scalo's `version_check.enabled` and `version_check.send_i
 | `DFE_POST_DATABASE`                              | Database the traced test events land in                                              | `dfe`                                                               |
 | `DFE_POST_ENABLED`                               | `false` skips the self test, after `make dev` and `make ci` and in `make post`       | `true`                                                              |
 | `DFE_POST_HOST`                                  | Host the test reaches the published ports on                                         | `localhost`                                                         |
+| `DFE_POST_INGEST_ONLY`                           | `1` runs only what the daemon updater checks before it leaves a stack                | unset                                                               |
 | `DFE_POST_TABLE`                                 | Table the traced test events land in                                                 | `main`                                                              |
 
 ### OIDC test-fixture login

@@ -9,20 +9,25 @@
 """The checks on the daemon updater that need no stack and no registry."""
 
 import json
+import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import NotRequired, TypedDict
 
 import pytest
 
+import _common
 import _stack_lock
 import post
 import proof
 import stack
 from _registry import RegistryError, images_version
+from test_make_local import _RESOLVER
+from test_make_local import _make as _run_make
 
 UPDATER_DIR = Path(__file__).resolve().parents[2] / "ops" / "daemon-update"
 if str(UPDATER_DIR) not in sys.path:
@@ -31,6 +36,10 @@ if str(UPDATER_DIR) not in sys.path:
 import self_update  # noqa: E402
 
 _DEMO_NAME = "box-demo-syslog-stream"
+# Kept before any test replaces them
+_REAL_LICENCE_INFO = post._broker_licence_info
+_REAL_LOGIN = post.login
+_REAL_WEAK_SECRETS = post._weak_secrets
 _IMAGE_PINS = {"DFE_ENGINE_VERSION": "DFE_ENGINE_VERSION=v2@sha256:b"}
 _IMAGE_TARGET = images_version(pins=_IMAGE_PINS.values(), version="2.2.1")
 _OLD_IMAGE_TARGET = "2.2.1+images.000000000000"
@@ -1691,10 +1700,11 @@ def _fake_stack(*, monkeypatch: pytest.MonkeyPatch) -> None:
 
     stubs = {
         "_broker_enterprise_features": lambda: None,
+        "_broker_licence_info": lambda: None,
         "_cleanup": lambda *args: None,
         "_ingest_target": lambda *, table: ("dfe-receiver", "http://ingest/ingest"),
         "_wait_schema_converged": lambda: 0,
-        "_weak_secrets": list,
+        "_weak_secrets": _REAL_WEAK_SECRETS,
         "ch_count": lambda *args: 0,
         "ch_marker_count": lambda *args: post.EVENT_COUNT,
         "http_post": lambda **kwargs: 200,
@@ -1712,8 +1722,15 @@ def _fake_stack(*, monkeypatch: pytest.MonkeyPatch) -> None:
         stubs[claim] = lambda **kwargs: post.HELD
     for name, stub in stubs.items():
         monkeypatch.setattr(name=name, target=post, value=stub)
-    monkeypatch.delenv(name="DFE_POST_ENABLED", raising=False)
-    monkeypatch.delenv(name=post.BROKER_LICENCE_VAR, raising=False)
+    # Every secret but ClickHouse's is blank, as on a box whose .env predates the key
+    for name in (
+        "CLICKHOUSE_HOST",
+        "DFE_POST_ENABLED",
+        post.BROKER_LICENCE_VAR,
+        *post.WEAK_SECRET_DEFAULTS,
+    ):
+        monkeypatch.delenv(name=name, raising=False)
+    monkeypatch.setenv(name="CLICKHOUSE_PASSWORD", value="minted")
     monkeypatch.setattr(name="_make", target=self_update, value=make)
 
 
@@ -1726,11 +1743,77 @@ def _newer_claim_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
-def _newer_secret_check_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A secret the checkout now insists on, which only the update's `make init` mints."""
+def _licence(info: dict | Exception) -> Callable[[pytest.MonkeyPatch], None]:
+    """A broker answering `info` when asked about its licence, or failing with it."""
+
+    def fault(monkeypatch: pytest.MonkeyPatch) -> None:
+        def answer() -> dict:
+            if isinstance(info, Exception):
+                raise info
+            return info
+
+        monkeypatch.setattr(name="_broker_licence_info", target=post, value=answer)
+
+    return fault
+
+
+def _secret(name: str, value: str) -> Callable[[pytest.MonkeyPatch], None]:
+    """A box whose environment sets one secret to `value`."""
+
+    def fault(monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv(name=name, value=value)
+
+    return fault
+
+
+def _takes_only_the_minted_token(
+    monkeypatch: pytest.MonkeyPatch, *, recorded: str
+) -> None:
+    """A receiver that takes the box's minted token alone, with `recorded` on record."""
     monkeypatch.setattr(
-        name="_weak_secrets", target=post, value=lambda: [("NEW_SECRET", "x")]
+        name="_recorded_ingest_token", target=post, value=lambda: recorded
     )
+    monkeypatch.setattr(
+        name="http_post",
+        target=post,
+        value=lambda **kwargs: 200 if kwargs["token"] == "minted-token" else 401,
+    )
+
+
+def _engine(
+    error: Exception, *, recorded: str = "minted-token"
+) -> Callable[[pytest.MonkeyPatch], None]:
+    """An engine the login fails against with `error`."""
+
+    def fault(monkeypatch: pytest.MonkeyPatch) -> None:
+        def login(*, base: str) -> post.Login:
+            raise error
+
+        monkeypatch.setattr(name="login", target=post, value=login)
+        _takes_only_the_minted_token(monkeypatch, recorded=recorded)
+
+    return fault
+
+
+def _compose_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A checkout whose compose file needs a pin this box's .env lacks, so every `docker compose` command fails."""
+
+    def run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+        assert args[:2] == ["docker", "compose"], args
+        return subprocess.CompletedProcess(
+            args=args, returncode=1, stderr="X_VERSION is missing", stdout=""
+        )
+
+    fake = SimpleNamespace(run=run, TimeoutExpired=subprocess.TimeoutExpired)
+    monkeypatch.setattr(name="subprocess", target=post, value=fake)
+    monkeypatch.setattr(name="login", target=post, value=_REAL_LOGIN)
+    monkeypatch.setattr(
+        name="_broker_licence_info", target=post, value=_REAL_LICENCE_INFO
+    )
+    monkeypatch.setenv(name=post.ADMIN_PASSWORD_KEY, value="set")
+    monkeypatch.delenv(name=_common.IN_STACK_KEY, raising=False)
+    post.api_container.cache_clear()
+    _takes_only_the_minted_token(monkeypatch, recorded="minted-token")
 
 
 def _no_ingest_component(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1749,29 +1832,95 @@ def _nothing_lands(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(name="LAND_TIMEOUT_SECONDS", target=post, value=0.0)
 
 
+_ENGINE_DOWN = post.ApiUnreachable("no running 'dfe-engine'")
+_ENGINE_HUNG = subprocess.TimeoutExpired(cmd="docker exec", timeout=1)
+_ENGINE_REFUSES = post.IngestCredentialError("GET returned HTTP 500")
+
+
 @pytest.mark.usefixtures("dotenv")
 class TestLeavingAStack:
     @pytest.mark.parametrize(
-        "fault",
+        ("fault", "leaves"),
         [
-            pytest.param(_newer_claim_fails, id="newer-claim"),
-            pytest.param(_newer_secret_check_fails, id="newer-secret-check"),
-            pytest.param(_no_ingest_component, id="no-ingest-component"),
+            pytest.param(_newer_claim_fails, True, id="newer-claim"),
+            pytest.param(_no_ingest_component, True, id="no-ingest-component"),
+            pytest.param(
+                _secret("HYPERDX_DOCUMENTDB_PASSWORD", ""), True, id="blank-secret"
+            ),
+            pytest.param(
+                _licence(
+                    {"license_violation": False, "enterprise_features_in_use": ["x"]}
+                ),
+                True,
+                id="features-in-use",
+            ),
+            pytest.param(
+                _licence(post.BrokerLicenceError("rpk exited 1")),
+                True,
+                id="licence-unread",
+            ),
+            pytest.param(_engine(_ENGINE_DOWN), True, id="engine-down"),
+            pytest.param(_engine(_ENGINE_HUNG), True, id="engine-hung"),
+            pytest.param(_engine(_ENGINE_REFUSES), True, id="engine-refuses"),
+            pytest.param(_compose_fails, True, id="compose-needs-a-new-pin"),
+            pytest.param(
+                _engine(_ENGINE_DOWN, recorded=""), False, id="engine-down-no-token"
+            ),
+            pytest.param(
+                _licence({"license_violation": True, "license_status": "expired"}),
+                False,
+                id="licence-violation",
+            ),
+            pytest.param(
+                _secret("CLICKHOUSE_PASSWORD", ""), False, id="blank-clickhouse"
+            ),
+            pytest.param(
+                _secret("HYPERDX_DOCUMENTDB_PASSWORD", "hyperdx"),
+                False,
+                id="published-documentdb-password",
+            ),
+            pytest.param(
+                _secret(
+                    "DFE_ENGINE_API_JWT_SECRET",
+                    "dev-secret-key-change-in-production",
+                ),
+                False,
+                id="published-jwt-secret",
+            ),
         ],
     )
-    def test_only_the_ingest_claim_holds_a_box(
+    def test_what_holds_a_box(
         self,
         monkeypatch: pytest.MonkeyPatch,
         tmp_path: Path,
         fault: Callable[[pytest.MonkeyPatch], None],
+        leaves: bool,
     ) -> None:
         repo = _checkout(applied="2.2.0-rc.13", tmp_path=tmp_path)
         applied = _discover(latest="2.2.0-rc.14", monkeypatch=monkeypatch)
         _fake_stack(monkeypatch=monkeypatch)
         fault(monkeypatch)
 
-        assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 0
-        assert applied == ["2.2.0-rc.14"]
+        code = _main(dry_run=False, monkeypatch=monkeypatch, repo=repo)
+
+        assert (code, applied) == ((0, ["2.2.0-rc.14"]) if leaves else (1, []))
+
+    def test_the_makefile_forwards_the_health_checks_setting(
+        self, tmp_path: Path
+    ) -> None:
+        scripts = tmp_path / "scripts"
+        scripts.mkdir()
+        shutil.copy(dst=tmp_path / "Makefile", src=UPDATER_DIR.parents[1] / "Makefile")
+        (scripts / "resolve_profile.py").write_text(_RESOLVER, encoding="utf-8")
+        (scripts / "post.py").write_text(
+            "import os\nprint(os.environ.get('DFE_POST_INGEST_ONLY', 'unset'))\n",
+            encoding="utf-8",
+        )
+
+        result = _run_make(args=list(self_update._HEALTH_TARGET), cwd=tmp_path)
+
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.split() == ["1"]
 
     @pytest.mark.parametrize(
         ("dirty", "expected_pulled", "expected_log"),
