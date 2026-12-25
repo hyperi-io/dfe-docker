@@ -27,7 +27,7 @@ Each stack's signed manifest carries `dfe-upgrade-graph.json`, an edge into ever
 
 Without `DFE_UPDATE_ALLOW_PRERELEASE=1` every stop is a release or a re-cut such as `2.2.2-fix.1`. A withdrawn stack can start a route but is never a stop or a target, so the tick aims at the newest stack the newest graph doesn't list as withdrawn. No route, or an applied version the graph doesn't list, logs one `refusing` line and exits 0 with nothing changed. Only a box with no `.env` pin and no state file takes the target directly.
 
-Before leaving a stack the tick runs `make post`, and a failure exits non-zero with nothing changed. `DFE_UPDATE_REQUIRE_PROOF=1` also waits for `.dfe-proof-passed` to name the applied stack. That wait exits 0, so a proof the update starts with `OnSuccess=` runs again.
+Before leaving a stack the tick runs `make post DFE_POST_INGEST_ONLY=1`, which checks only that events sent in come back out. A failure still fast-forwards the checkout, then exits non-zero with the stack unchanged. `DFE_UPDATE_REQUIRE_PROOF=1` also waits for `.dfe-proof-passed` to name the applied stack. That wait exits 0, so a proof the update starts with `OnSuccess=` runs again.
 
 ## A failed update
 

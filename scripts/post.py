@@ -39,6 +39,9 @@ that is bus-shaped, and it SKIPS where the resolved tier has no bus.
 OPT-OUT, not opt-in: it runs unless `DFE_POST_ENABLED=false`. Something that only
 runs when you remember to ask for it is not a power-on self test.
 
+`DFE_POST_INGEST_ONLY=1` makes the INGEST claim alone, which is all the daemon
+updater asks of a stack before it leaves it.
+
 An engine that issues its bootstrap admin a password to replace at first login
 refuses that account every route but the change itself. POST makes the change,
 records the new password in env/engine.env where the engine, `make creds` and the
@@ -320,6 +323,7 @@ ROUTING_SERVICES = ("dfe-engine", "dfe-receiver", "dfe-loader")
 RECORD_ROTATION = True
 # The services `make` was given in SERVICES, set by the post target, empty for the whole profile.
 POST_SERVICES_ENV = "DFE_POST_SERVICES"
+INGEST_ONLY_KEY = "DFE_POST_INGEST_ONLY"
 # A deploy runs DDL, topic creation and app overlay commits, and its restart hints are only ever reported once.
 DEPLOY_TIMEOUT_SECONDS = 90
 # A name of the run's own, so the claim only ever removes a source it created. Lowercase letters and digits, which both the engine and an unquoted ClickHouse identifier accept.
@@ -3129,19 +3133,8 @@ def login(base: str) -> Login:
     )
 
 
-def main() -> int:
-    _load_env_file(
-        component=ENGINE_COMPONENT, keys=(ADMIN_NAME_KEY, ADMIN_PASSWORD_KEY)
-    )
-    _load_dotenv()
-
-    if not (_enabled()):
-        _print(msg="SKIP  DFE_POST_ENABLED is false -- power-on self test disabled")
-        return 0
-
-    database = os.environ.get("DFE_POST_DATABASE", TARGET_DB)
-    table = os.environ.get("DFE_POST_TABLE", TARGET_TABLE)
-
+def _stack_faults() -> int:
+    """Check the stack against this checkout's secrets, broker licence and engine schema. 0 when all hold."""
     weak = _weak_secrets()
     if weak:
         # The compose defaults for these are deterministic, publicly-committed
@@ -3181,6 +3174,28 @@ def main() -> int:
     if _wait_schema_converged():
         return 1
 
+    return 0
+
+
+def main() -> int:
+    _load_env_file(
+        component=ENGINE_COMPONENT, keys=(ADMIN_NAME_KEY, ADMIN_PASSWORD_KEY)
+    )
+    _load_dotenv()
+
+    if not (_enabled()):
+        _print(msg="SKIP  DFE_POST_ENABLED is false -- power-on self test disabled")
+        return 0
+
+    database = os.environ.get("DFE_POST_DATABASE", TARGET_DB)
+    table = os.environ.get("DFE_POST_TABLE", TARGET_TABLE)
+
+    ingest_only = os.environ.get(INGEST_ONLY_KEY, "").strip().lower() not in FALSY
+
+    # These hold a stack to this checkout's settings, which an older running stack need not match
+    if not (ingest_only) and _stack_faults():
+        return 1
+
     try:
         service, ingest_url = _ingest_target(table=table)
     except NoIngestComponent as reason:
@@ -3188,6 +3203,8 @@ def main() -> int:
         # (loader-only), so there is nothing to prove end to end. Self-monitoring
         # is a separate pipeline and is still worth asserting.
         _print(msg=f"SKIP  {reason} -- nothing to prove end to end")
+        if ingest_only:
+            return 0
         return _report_claims(
             claims={
                 "ingest": SKIPPED,
@@ -3274,6 +3291,9 @@ def main() -> int:
         _print(
             msg=f"PASS  {matched}/{EVENT_COUNT} marked event(s) landed in {database}.{table}"
         )
+        if ingest_only:
+            _cleanup(database, table, marker)
+            return _report_claims(claims={"ingest": HELD})
         # Every remaining claim runs even when an earlier one fails, so one boot
         # reports every broken pipeline rather than the first one.
         claims = {

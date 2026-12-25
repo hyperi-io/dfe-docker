@@ -11,7 +11,7 @@
 import json
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import NotRequired, TypedDict
@@ -19,6 +19,7 @@ from typing import NotRequired, TypedDict
 import pytest
 
 import _stack_lock
+import post
 import proof
 import stack
 from _registry import RegistryError, images_version
@@ -463,7 +464,7 @@ WALK_CASES = [
         expected_graphs=["2.2.5"],
         expected_log=[
             "route '2.2.3' -> '2.2.5': 2 edge(s), 1 untested, this run takes '2.2.3' -> '2.2.4'",
-            "dry-run: would run make post on '2.2.3' before leaving it",
+            "dry-run: would run make post DFE_POST_INGEST_ONLY=1 on '2.2.3' before leaving it",
             "dry-run: would update '2.2.3' -> '2.2.4'",
         ],
         expected_posts=0,
@@ -664,7 +665,7 @@ WALK_CASES = [
         expected_code=1,
         expected_graphs=["2.2.5"],
         expected_log=[
-            "error: holding '2.2.3': its self test failed, so '2.2.3' -> '2.2.4' waits: 'make post' failed (exit 1)"
+            "error: holding '2.2.3': its self test failed, so '2.2.3' -> '2.2.4' waits: 'make post DFE_POST_INGEST_ONLY=1' failed (exit 1)"
         ],
         expected_posts=1,
         expected_state="2.2.3",
@@ -1267,7 +1268,9 @@ class TestDemoHold:
         assert code == case["expected_code"]
         assert applied == case["expected_applied"]
         # The self test is not the demo's business
-        assert [target for target in ran if target != "post"] == case["expected_make"]
+        assert [target for target in ran if not (target.startswith("post"))] == case[
+            "expected_make"
+        ]
         for line in case["expected_log"]:
             assert line in out
 
@@ -1513,7 +1516,7 @@ class TestFailedUpdate:
 
         assert "stack VERSION=2.2.0-rc.14" in ran
         assert ran[-1] == "ci"
-        assert "post" not in ran
+        assert not [target for target in ran if target.startswith("post")]
         assert _state(repo=repo) == "2.2.0-rc.14"
         assert not (repo / stack.UPDATE_PENDING_NAME).exists()
         # The images of the stack the box left, not only of the half made pins
@@ -1531,7 +1534,7 @@ class TestFailedUpdate:
         ran.clear()
         assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 0
         # The stack is whole, so its self test still guards the move
-        assert ran[0] == "post"
+        assert ran[0] == "post DFE_POST_INGEST_ONLY=1"
         assert _state(repo=repo) == "2.2.0-rc.14"
 
     def test_a_permanent_failure_waits_longer_and_restarts_nothing(
@@ -1666,6 +1669,143 @@ class TestFailedUpdate:
 
         assert ran == []
         assert "is unreadable" in capsys.readouterr().out
+
+
+def _fake_stack(*, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let the updater's `make post` run post.py against a stack that takes events in and gives them back."""
+
+    def make(*, repo_dir: Path, target: Sequence[str]) -> None:
+        goal, *assignments = target
+        if goal != "post":
+            return
+        with monkeypatch.context() as scoped:
+            for assignment in assignments:
+                name, _, value = assignment.partition("=")
+                scoped.setenv(name=name, value=value)
+            code = post.main()
+        if code:
+            raise self_update.UpdateError(f"'make {' '.join(target)}' failed ({code})")
+
+    def login(*, base: str) -> post.Login:
+        return post.Login(fault="", status=200, token="t", username="u")
+
+    stubs = {
+        "_broker_enterprise_features": lambda: None,
+        "_cleanup": lambda *args: None,
+        "_ingest_target": lambda *, table: ("dfe-receiver", "http://ingest/ingest"),
+        "_wait_schema_converged": lambda: 0,
+        "_weak_secrets": list,
+        "ch_count": lambda *args: 0,
+        "ch_marker_count": lambda *args: post.EVENT_COUNT,
+        "http_post": lambda **kwargs: 200,
+        "ingest_token": lambda **kwargs: "ingest-token",
+        "login": login,
+    }
+    for claim in (
+        "_verify_hunt",
+        "_verify_hyperdx",
+        "_verify_loader_subscription",
+        "_verify_routing_applied",
+        "_verify_self_monitoring",
+        "_verify_ui_query",
+    ):
+        stubs[claim] = lambda **kwargs: post.HELD
+    for name, stub in stubs.items():
+        monkeypatch.setattr(name=name, target=post, value=stub)
+    monkeypatch.delenv(name="DFE_POST_ENABLED", raising=False)
+    monkeypatch.delenv(name=post.BROKER_LICENCE_VAR, raising=False)
+    monkeypatch.setattr(name="_make", target=self_update, value=make)
+
+
+def _newer_claim_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A claim the checkout gained, which the running stack cannot make."""
+    monkeypatch.setattr(
+        name="_verify_self_monitoring",
+        target=post,
+        value=lambda: post.Claim(asserted=True, failed=1),
+    )
+
+
+def _newer_secret_check_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A secret the checkout now insists on, which only the update's `make init` mints."""
+    monkeypatch.setattr(
+        name="_weak_secrets", target=post, value=lambda: [("NEW_SECRET", "x")]
+    )
+
+
+def _no_ingest_component(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A profile with nothing to send to, whose other claim the running stack cannot make."""
+
+    def none(*, table: str) -> tuple[str, str]:
+        raise post.NoIngestComponent("active profile has no ingest component")
+
+    monkeypatch.setattr(name="_ingest_target", target=post, value=none)
+    _newer_claim_fails(monkeypatch)
+
+
+def _nothing_lands(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A stack that accepts events and never gives them back."""
+    monkeypatch.setattr(name="ch_marker_count", target=post, value=lambda *args: 0)
+    monkeypatch.setattr(name="LAND_TIMEOUT_SECONDS", target=post, value=0.0)
+
+
+@pytest.mark.usefixtures("dotenv")
+class TestLeavingAStack:
+    @pytest.mark.parametrize(
+        "fault",
+        [
+            pytest.param(_newer_claim_fails, id="newer-claim"),
+            pytest.param(_newer_secret_check_fails, id="newer-secret-check"),
+            pytest.param(_no_ingest_component, id="no-ingest-component"),
+        ],
+    )
+    def test_only_the_ingest_claim_holds_a_box(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        fault: Callable[[pytest.MonkeyPatch], None],
+    ) -> None:
+        repo = _checkout(applied="2.2.0-rc.13", tmp_path=tmp_path)
+        applied = _discover(latest="2.2.0-rc.14", monkeypatch=monkeypatch)
+        _fake_stack(monkeypatch=monkeypatch)
+        fault(monkeypatch)
+
+        assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 0
+        assert applied == ["2.2.0-rc.14"]
+
+    @pytest.mark.parametrize(
+        ("dirty", "expected_pulled", "expected_log"),
+        [
+            pytest.param(False, True, "its self test failed", id="clean"),
+            pytest.param(True, False, "uncommitted changes", id="dirty"),
+        ],
+    )
+    def test_a_held_box_still_gets_the_newer_checkout(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        clone: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        dirty: bool,
+        expected_pulled: bool,
+        expected_log: str,
+    ) -> None:
+        seed = tmp_path / "seed"
+        (seed / "fix.txt").write_text("fix\n", encoding="utf-8")
+        _git("add", "fix.txt", cwd=seed)
+        _git("commit", "-qm", "fix", cwd=seed)
+        _git("push", "-q", "origin", "HEAD:main", cwd=seed)
+        if dirty:
+            (clone / "tracked.txt").write_text("edited\n", encoding="utf-8")
+        repo = _checkout(applied="2.2.0-rc.13", tmp_path=clone)
+        applied = _discover(latest="2.2.0-rc.14", monkeypatch=monkeypatch)
+        _fake_stack(monkeypatch=monkeypatch)
+        _nothing_lands(monkeypatch)
+
+        assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 1
+        assert applied == []
+        assert (repo / "fix.txt").is_file() is expected_pulled
+        assert expected_log in capsys.readouterr().out
 
 
 class TestImageReleases:
@@ -2062,7 +2202,7 @@ class TestWalk:
         out = capsys.readouterr().out
         assert code == case["expected_code"]
         assert applied == case["expected_applied"]
-        assert posts.count("post") == case["expected_posts"]
+        assert posts.count("post DFE_POST_INGEST_ONLY=1") == case["expected_posts"]
         assert read == case["expected_graphs"]
         for line in case["expected_log"]:
             assert line in out

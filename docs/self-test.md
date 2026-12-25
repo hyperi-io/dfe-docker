@@ -41,7 +41,7 @@ It is not a Docker `HEALTHCHECK`, which runs inside one container with no view o
 
 Once every claim has run, the three ingest rows are deleted: a lightweight `DELETE` or a mutation (`ALTER TABLE ... DELETE`) on a table with projections that refuse one. A delete that doesn't finish within 60s is reported, never failed.
 
-Tunables: `DFE_POST_HOST` (default `localhost`), `DFE_POST_DATABASE` (`dfe`), `DFE_POST_TABLE` (`main`). It proves nothing about profiles you are not running or about throughput.
+Tunables: `DFE_POST_HOST` (default `localhost`), `DFE_POST_DATABASE` (`dfe`), `DFE_POST_TABLE` (`main`). `DFE_POST_INGEST_ONLY=1` makes the ingest claim alone, as the [daemon updater](../ops/daemon-update/README.md) does before it leaves a stack. It proves nothing about profiles you are not running or about throughput.
 
 - FAIL on weak secrets: a key in `WEAK_SECRET_DEFAULTS` (`scripts/post.py`) that a running service reads is unset or at its default or the bundled ClickHouse has no password. Run `make init`.
 - FAIL, schema not converged: within 300 seconds dfe-engine's `/readyz` never showed its `schema` check true, or never said `ready` where it sends its status alone. `GET /api/v1/system/schema` on the engine, signed in, names the object that failed.

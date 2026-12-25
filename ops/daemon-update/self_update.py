@@ -57,6 +57,8 @@ STATE_FILENAME = ".dfe-stack-applied"
 GRAPH_MEMBER = "dfe-upgrade-graph.json"
 REQUIRE_PROOF_ENV = "DFE_UPDATE_REQUIRE_PROOF"
 STOP_DEMO_AFTER_ENV = "DFE_UPDATE_STOP_DEMO_AFTER_HOURS"
+# Only the ingest claim: the checkout's other claims describe a stack newer than the running one
+_HEALTH_TARGET = ("post", "DFE_POST_INGEST_ONLY=1")
 # The longest a repeatedly failing update waits before the next try
 _RETRY_CAP_HOURS = 24
 _STATUS_ARGS = ("status", "--porcelain", "--untracked-files=no")
@@ -251,10 +253,10 @@ def _git(*, args: Sequence[str], repo_dir: Path) -> subprocess.CompletedProcess:
 def _health_check(*, applied: str, dry_run: bool, hop: str, repo_dir: Path) -> bool:
     """Return whether the stack on `applied` may be left for `hop`.
 
-    With DFE_UPDATE_REQUIRE_PROOF set, the proof's pass record must name `applied`. A missing pass returns False, so the tick exits 0 and a proof started on the update's success runs again. Then `make post` must pass, which a dry run only reports.
+    With DFE_UPDATE_REQUIRE_PROOF set, the proof's pass record must name `applied`. A missing pass returns False, so the tick exits 0 and a proof started on the update's success runs again. Then the ingest claim of `make post` must pass, which a dry run only reports.
 
     Raises:
-        UpdateError: When the self test fails.
+        UpdateError: When the self test fails, after the checkout is fast-forwarded so a later fix reaches this box.
     """
     if _flag_set(name=REQUIRE_PROOF_ENV):
         marker = proof.PROVEN_MARKER.name
@@ -268,14 +270,18 @@ def _health_check(*, applied: str, dry_run: bool, hop: str, repo_dir: Path) -> b
             )
             return False
     if dry_run:
-        _log(message=f"dry-run: would run make post on {applied!r} before leaving it")
+        command = " ".join(("make", *_HEALTH_TARGET))
+        _log(message=f"dry-run: would run {command} on {applied!r} before leaving it")
         return True
     try:
-        _make(repo_dir=repo_dir, target=["post"])
+        _make(repo_dir=repo_dir, target=_HEALTH_TARGET)
     except UpdateError as error:
-        raise UpdateError(
-            f"holding {applied!r}: its self test failed, so {applied!r} -> {hop!r} waits: {error}"
-        ) from error
+        held = f"holding {applied!r}: its self test failed, so {applied!r} -> {hop!r} waits: {error}"
+        try:
+            _refresh_checkout(repo_dir=repo_dir)
+        except UpdateError as refresh:
+            held = f"{held}. The checkout stayed put: {refresh}"
+        raise UpdateError(held) from error
     return True
 
 
