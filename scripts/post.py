@@ -39,6 +39,10 @@ that is bus-shaped, and it SKIPS where the resolved tier has no bus.
 OPT-OUT, not opt-in: it runs unless `DFE_POST_ENABLED=false`. Something that only
 runs when you remember to ask for it is not a power-on self test.
 
+`DFE_POST_INGEST_ONLY=1` is what the daemon updater asks of a stack before it
+leaves it: the INGEST claim, plus the secrets and the broker licence violation a
+restack would not repair.
+
 An engine that issues its bootstrap admin a password to replace at first login
 refuses that account every route but the change itself. POST makes the change,
 records the new password in env/engine.env where the engine, `make creds` and the
@@ -320,6 +324,13 @@ ROUTING_SERVICES = ("dfe-engine", "dfe-receiver", "dfe-loader")
 RECORD_ROTATION = True
 # The services `make` was given in SERVICES, set by the post target, empty for the whole profile.
 POST_SERVICES_ENV = "DFE_POST_SERVICES"
+INGEST_ONLY_KEY = "DFE_POST_INGEST_ONLY"
+# A volume keeps the password it was made with, so one `make init` mints for a blank locks the app out
+VOLUME_KEPT_SECRETS = frozenset({"CLICKHOUSE_PASSWORD", "HYPERDX_DOCUMENTDB_PASSWORD"})
+_SECRET_REMEDIES = {
+    "CLICKHOUSE_PASSWORD": "set one in .env and give the server the same with ALTER USER default IDENTIFIED BY '<value>' (docs/deploying.md)",
+    "HYPERDX_DOCUMENTDB_PASSWORD": "set a new one in .env and give the DocumentDB user the same, or recreate its volume",
+}
 # A deploy runs DDL, topic creation and app overlay commits, and its restart hints are only ever reported once.
 DEPLOY_TIMEOUT_SECONDS = 90
 # A name of the run's own, so the claim only ever removes a source it created. Lowercase letters and digits, which both the engine and an unquoted ClickHouse identifier accept.
@@ -389,12 +400,12 @@ def _secret_values() -> dict[str, str]:
     return values
 
 
-def _weak_secrets() -> list[tuple[str, str]]:
+def _weak_secrets(*, blanks: frozenset[str] | None = None) -> list[tuple[str, str]]:
     """Return (name, value) for every in-use secret still at its built-in default.
 
     Scoped to the services the resolved profile actually starts. An unset secret
     for a service nobody runs is not a finding, and reporting it as one buries the
-    case that matters.
+    case that matters. With `blanks`, an empty value counts for those keys alone.
     """
     running = set(_resolved_services())
     values = _secret_values()
@@ -403,6 +414,8 @@ def _weak_secrets() -> list[tuple[str, str]]:
         if running and service not in running:
             continue
         value = values.get(name, "").strip()
+        if not (value) and blanks is not None and name not in blanks:
+            continue
         if not (value) or value == default:
             weak.append((name, value or default))
 
@@ -412,9 +425,9 @@ def _weak_secrets() -> list[tuple[str, str]]:
     # the Docker ClickHouse: with CLICKHOUSE_HOST set the operator points at an
     # external instance and owns its credential, so an empty value here is theirs
     # to make, not a missed `make init`.
-    if not (os.environ.get("CLICKHOUSE_HOST", "").strip()):
+    if os.environ.get("CLICKHOUSE_HOST", "").strip() in ("", "clickhouse"):
         ch = os.environ.get("CLICKHOUSE_PASSWORD", "").strip()
-        if not (ch):
+        if not (ch) and (blanks is None or "CLICKHOUSE_PASSWORD" in blanks):
             weak.append(
                 (
                     "CLICKHOUSE_PASSWORD",
@@ -2965,6 +2978,24 @@ def _ingest_answers(*, ingest_url: str, minted: str) -> tuple[bool, bool] | None
     return refused, taken
 
 
+def _upgrade_bearer(*, base: str, ingest_url: str) -> str:
+    """The token for the updater's check: the recorded one when the engine cannot be asked, so the send decides."""
+    try:
+        return _ingest_bearer(base=base, ingest_url=ingest_url)
+    except (
+        ApiUnreachable,
+        IngestCredentialError,
+        OSError,
+        subprocess.TimeoutExpired,
+    ) as reason:
+        _print(msg=f"      engine not asked, sending with any recorded token: {reason}")
+    try:
+        return _recorded_ingest_token()
+    except OSError as reason:
+        _print(msg=f"      recorded ingest token unread, sending with none: {reason}")
+        return ""
+
+
 def _ingest_bearer(*, base: str, ingest_url: str) -> str:
     """The token to send marked events with: one minted or recorded through an engine session, else the recorded one, else none."""
     session = login(base=base)
@@ -3129,19 +3160,8 @@ def login(base: str) -> Login:
     )
 
 
-def main() -> int:
-    _load_env_file(
-        component=ENGINE_COMPONENT, keys=(ADMIN_NAME_KEY, ADMIN_PASSWORD_KEY)
-    )
-    _load_dotenv()
-
-    if not (_enabled()):
-        _print(msg="SKIP  DFE_POST_ENABLED is false -- power-on self test disabled")
-        return 0
-
-    database = os.environ.get("DFE_POST_DATABASE", TARGET_DB)
-    table = os.environ.get("DFE_POST_TABLE", TARGET_TABLE)
-
+def _stack_faults() -> int:
+    """Check the stack against this checkout's secrets, broker licence and engine schema. 0 when all hold."""
     weak = _weak_secrets()
     if weak:
         # The compose defaults for these are deterministic, publicly-committed
@@ -3181,6 +3201,55 @@ def main() -> int:
     if _wait_schema_converged():
         return 1
 
+    return 0
+
+
+def _upgrade_faults() -> int:
+    """Check for what a restack would not repair: a secret `make init` cannot put right and a broker in licence violation. 0 when neither holds."""
+    # The updater's wipe empties every volume, except one bound under DFE_DATA_ROOT
+    flag = os.environ.get("DFE_UPDATE_WIPE_STATE", "").strip()
+    wipes = flag in ("1", "true", "yes") and not (os.environ.get("DFE_DATA_ROOT"))
+
+    weak = _weak_secrets(blanks=frozenset() if wipes else VOLUME_KEPT_SECRETS)
+    for name, value in weak:
+        remedy = _SECRET_REMEDIES.get(name, "change it, as `make init` keeps it")
+        _print(msg=f"FAIL  {name} is {value!r}: {remedy}")
+    if wipes:
+        return 1 if weak else 0
+
+    try:
+        info = _broker_licence_info()
+    except (BrokerLicenceError, OSError, subprocess.TimeoutExpired) as error:
+        _print(msg=f"      {BROKER_SERVICE!r} licence not read: {error}")
+        info = None
+    # Features in use alone don't count, since the next stack's one-shot turns them off
+    violation = info is not None and info.get("license_violation") is True
+    if violation:
+        _print(
+            msg=f"FAIL  {BROKER_SERVICE!r} reports a licence violation, which blocks its version upgrade. Turn off the features it lists or load a licence: {info!r}"
+        )
+    return 1 if weak or violation else 0
+
+
+def main() -> int:
+    _load_env_file(
+        component=ENGINE_COMPONENT, keys=(ADMIN_NAME_KEY, ADMIN_PASSWORD_KEY)
+    )
+    _load_dotenv()
+
+    if not (_enabled()):
+        _print(msg="SKIP  DFE_POST_ENABLED is false -- power-on self test disabled")
+        return 0
+
+    database = os.environ.get("DFE_POST_DATABASE", TARGET_DB)
+    table = os.environ.get("DFE_POST_TABLE", TARGET_TABLE)
+
+    ingest_only = os.environ.get(INGEST_ONLY_KEY, "").strip().lower() not in FALSY
+
+    # The full checks hold a stack to this checkout's settings, which an older running stack need not match
+    if _upgrade_faults() if ingest_only else _stack_faults():
+        return 1
+
     try:
         service, ingest_url = _ingest_target(table=table)
     except NoIngestComponent as reason:
@@ -3188,6 +3257,8 @@ def main() -> int:
         # (loader-only), so there is nothing to prove end to end. Self-monitoring
         # is a separate pipeline and is still worth asserting.
         _print(msg=f"SKIP  {reason} -- nothing to prove end to end")
+        if ingest_only:
+            return 0
         return _report_claims(
             claims={
                 "ingest": SKIPPED,
@@ -3200,7 +3271,8 @@ def main() -> int:
         return 1
 
     try:
-        bearer = _ingest_bearer(base=_engine_base(), ingest_url=ingest_url)
+        find = _upgrade_bearer if ingest_only else _ingest_bearer
+        bearer = find(base=_engine_base(), ingest_url=ingest_url)
     except (ApiUnreachable, IngestCredentialError) as reason:
         _print(msg=f"FAIL  {reason}")
         return 1
@@ -3274,6 +3346,9 @@ def main() -> int:
         _print(
             msg=f"PASS  {matched}/{EVENT_COUNT} marked event(s) landed in {database}.{table}"
         )
+        if ingest_only:
+            _cleanup(database, table, marker)
+            return _report_claims(claims={"ingest": HELD})
         # Every remaining claim runs even when an earlier one fails, so one boot
         # reports every broken pipeline rather than the first one.
         claims = {
