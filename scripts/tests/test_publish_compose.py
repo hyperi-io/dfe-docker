@@ -834,6 +834,7 @@ class TestDemoOverlay:
         assert services["demo-sources"]["environment"] == {
             "DFE_IN_STACK": "true",
             publish_compose.BREAKGLASS_PASSWORD_KEY: "bg",
+            "DFE_DEMO_SETUP_PASSWORD": "@@DFE_DEMO_SETUP_PASSWORD@@",
         }
         assert services["demo-feed"]["environment"][demo.TRANSFORM_VERSION_KEY] == (
             "v1.1.31@sha256:" + "a" * 64
@@ -1334,6 +1335,49 @@ def _secret_stack() -> dict:
             "dfe-receiver": {"environment": {"LOG_LEVEL": "info"}, "image": "receiver"},
         },
     }
+
+
+def test_the_seeders_setup_password_is_minted_by_secrets_init_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = publish_compose.demo_overlay(
+        archive=ARCHIVE,
+        image="ghcr.io/hyperi-io/dfe-docker@sha256:" + "b" * 64,
+        model=_stack(services=DEMO_STACK),
+        roles=ROLES,
+        stream=["scripts/replay_syslog.py", "tcp", "20"],
+    )
+    secured = publish_compose.secure(
+        image="i",
+        image_command=_image_command,
+        minted={"bg": publish_compose.BREAKGLASS_PASSWORD_KEY},
+        model={
+            "configs": {},
+            "services": {
+                name: {**model["services"][name], "image": "engine"}
+                for name in ("demo-console", "demo-sources", "dlq-init")
+            },
+        },
+    )
+
+    for helper in ("demo-console", "demo-sources"):
+        assert (
+            "DFE_DEMO_SETUP_PASSWORD" not in secured["services"][helper]["environment"]
+        )
+    plan = json.loads(
+        secured["configs"]["secrets-plan.json"]["content"].replace("$$", "$")
+    )
+    # Its own gids, which a test host may not be able to hand a file to
+    monkeypatch.setattr(secrets_init.os, "chown", lambda *_args: None)
+    monkeypatch.setattr(secrets_init.os, "fchown", lambda *_args: None)
+    secrets_init.apply(plan=plan, root=tmp_path)
+    held = {
+        helper: (tmp_path / helper / "env").read_text(encoding="utf-8")
+        for helper in ("demo-console", "demo-sources")
+    }
+    setup = (tmp_path / ".minted" / "DFE_DEMO_SETUP_PASSWORD").read_text()
+    assert len(setup) == 32
+    assert all(f"DFE_DEMO_SETUP_PASSWORD={setup}\n" in env for env in held.values())
 
 
 class TestSecure:

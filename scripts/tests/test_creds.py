@@ -224,7 +224,10 @@ def test_the_file_is_the_shape_dfe_infra_writes(dotenv: Path) -> None:
         "admin exists.\n"
     ) in body
     assert body.endswith(
-        "3. Keep the break-glass password somewhere safe, then delete this file.\n"
+        "3. Keep the break-glass password somewhere safe, then delete this file. Signing in "
+        "as `breakglass` makes or resets one local admin, then signs out.\n"
+        "4. Issue a set of recovery tokens, which do the same, from Security accounts in "
+        "the console's settings.\n"
     )
 
 

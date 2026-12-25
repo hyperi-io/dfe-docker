@@ -20,7 +20,7 @@ Each is generated, never edited. The tree the dfe-docker image carries is copied
 - every published port binds to 127.0.0.1 and no profile, env_file or other interpolation is left. `-f oci://` asks only about the chosen-login and feed variables below. Its default answer carries on.
 - the admin's issued password is minted like the rest and `docker compose -f oci://... run --rm secrets-init login` prints it. A person may choose the admin's name and password with DFE_ADMIN_NAME and DFE_ADMIN_PASSWORD in the shell that runs `up`. They and DFE_SRC_REMOTE on demo-feed (a mirror or authenticated remote for its transform fetch) are the only interpolations the file keeps, and nothing else in it reads the shell. A memory limit is a fixed number, because `docker compose publish` rejects a variable in one. The Redpanda broker's is 8G, a ceiling over the host's kernel reserve, and every other limit is the size the scratch install resolved. A host that must raise one passes a second compose file (docs/evaluating.md).
 
-The stack file is project `dfe`. The demo file is that model with the intake's transform instance declared, its own project `dfe-demo` and containers prefixed `demo-`, plus the demo overlay: one-shots that seed its sources and console through scripts/demo_seed.py, the syslog stream `make demo` runs and the archive pruner. dfe-receiver, dfe-fetcher and the instance start once the sources exist. Each file tells the engine which per-source instances it runs (DFE_ENGINE_DEPLOYMENT_HOSTED_INSTANCES), none for the stack file, so a source needing any other is refused at save. secrets-init and the demo's helpers run the dfe-docker image --image names.
+The stack file is project `dfe`. The demo file is that model with the intake's transform instance declared, its own project `dfe-demo` and containers prefixed `demo-`, plus the demo overlay: one-shots that seed its sources and console through scripts/demo_seed.py as `demo-setup`, an admin whose password secrets-init mints for them alone, the syslog stream `make demo` runs and the archive pruner. dfe-receiver, dfe-fetcher and the instance start once the sources exist. Each file tells the engine which per-source instances it runs (DFE_ENGINE_DEPLOYMENT_HOSTED_INSTANCES), none for the stack file, so a source needing any other is refused at save. secrets-init and the demo's helpers run the dfe-docker image --image names.
 
 `--pack <name>` writes dfe-demo-<name>.yaml alone, the same overlay seeded from resources/demo-<name>: project `dfe-demo-<name>`, containers prefixed `demo-<name>-`, published as `demo-<name>`. A pack with no vendor source gets no syslog stream or intake transform and one with no archived source gets no pruner. A pack's Beats and JSON sources replay through demo-beats, which runs the pack's own events/generate.py `replay` at the receiver's /ingest.
 
@@ -63,6 +63,7 @@ from _common import (  # noqa: E402
     PUBLISHED_STACK_TAG,
     REPO_ROOT,
     SECRETS_SERVICE,
+    SETUP_PASSWORD_KEY,
     _parse_dotenv,
     _print,
     _rel_path,
@@ -591,7 +592,10 @@ def _secret_templates(
         template = value.replace("$$", "$")
         for secret, key in minted.items():
             template = template.replace(secret, PLACEHOLDER.format(key=key))
-        if template != value.replace("$$", "$"):
+        # A value only secrets-init mints arrives as its placeholder already
+        if template != value.replace("$$", "$") or secrets_init.PLACEHOLDER.fullmatch(
+            template
+        ):
             templates[name] = template
     return templates
 
@@ -745,9 +749,11 @@ def demo_overlay(
         "dns_search": sidecar.get("dns_search", ["."]),
         "image": image,
     }
+    # break-glass makes `demo-setup` on the first start, which secrets-init mints a password for
     seeding = {
         IN_STACK_KEY: "true",
         BREAKGLASS_PASSWORD_KEY: engine_env[BREAKGLASS_PASSWORD_KEY],
+        SETUP_PASSWORD_KEY: PLACEHOLDER.format(key=SETUP_PASSWORD_KEY),
     }
     seed_entrypoint = [
         "python3",

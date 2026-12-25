@@ -121,6 +121,9 @@ SECRETS_SERVICE = "secrets-init"
 LOGIN_COMMAND = "login"
 # Runs it with that arg, waiting on nothing, then removes it
 LOGIN_VERB = f"run --rm {SECRETS_SERVICE} {LOGIN_COMMAND}"
+# The admin a published demo seeds as, and the key its minted password is under
+SETUP_ACCOUNT = "demo-setup"
+SETUP_PASSWORD_KEY = "DFE_DEMO_SETUP_PASSWORD"
 
 # Repo constants
 REPO_ROOT = __find_repo_root()
