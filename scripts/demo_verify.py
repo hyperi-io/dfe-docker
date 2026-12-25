@@ -289,9 +289,20 @@ class Compose:
                 )
             ]
         )
-        if reply.status != 200:
-            return self
-        return replace(self, setup_login=(SETUP_ACCOUNT, password))
+        if reply.status == 200:
+            return replace(self, setup_login=(SETUP_ACCOUNT, password))
+        # Break-glass is an admin on an older engine only, and this raises where it isn't
+        self.calls(
+            requests=[
+                Request(
+                    identity="setup",
+                    method="GET",
+                    payload=None,
+                    url=f"{ENGINE_API}/auth/setup-status",
+                )
+            ]
+        )
+        return self
 
 
 DATABASE = "dfe"
@@ -375,6 +386,8 @@ ENGINE_SCRIPT = (
     "def login(username, password):\n"
     "    status, body = call('POST', base + '/auth/login', {'username': username, 'password': password}, '')\n"
     "    token = body.get('access_token', '') if isinstance(body, dict) else ''\n"
+    "    if token and body.get('recovery_session'):\n"
+    "        sys.exit('demo-setup can not sign in, and ' + username + ' opens only a recovery session here, which reads nothing')\n"
     "    if token and body.get('password_change_required') is True:\n"
     "        fresh = secrets.token_hex(16)\n"
     "        status, body = call('POST', base + '/auth/accounts/reset-password', {'current_password': password, 'new_password': fresh}, token)\n"

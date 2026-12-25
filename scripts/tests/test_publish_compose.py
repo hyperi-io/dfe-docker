@@ -851,6 +851,10 @@ class TestDemoOverlay:
         assert services["demo-prune"]["entrypoint"][2] == (
             "/opt/dfe-docker/resources/demo/archive.py"
         )
+        # With no demo-beats, this is what lets `up --wait` accept the seeder's exit
+        assert services["demo-prune"]["depends_on"]["demo-console"] == {
+            "condition": "service_completed_successfully"
+        }
         assert model["volumes"][publish_compose.DEMO_FEED_VOLUME] == {}
         assert "demo-beats" not in services
         # Only the demo's transformed sources, a console one is refused

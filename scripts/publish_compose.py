@@ -834,8 +834,10 @@ def demo_overlay(
     if archive["sources"]:
         services["demo-prune"] = {
             **helper,
+            # A completed dependency, so `up --wait` accepts the seeder's exit 0
             "depends_on": {
-                SIDECAR_SERVICE: {"condition": "service_completed_successfully"}
+                SIDECAR_SERVICE: {"condition": "service_completed_successfully"},
+                "demo-console": {"condition": "service_completed_successfully"},
             },
             "entrypoint": demo.pruner_command(
                 archive=dict(archive), tool=f"{IMAGE_TREE}/resources/demo/archive.py"

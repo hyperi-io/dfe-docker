@@ -1035,13 +1035,16 @@ class _Engine(BaseHTTPRequestHandler):
             name = body["username"]
             self.server.logins.append(name)
             held = self.server.accounts.get(name) == body["password"]
-            self._reply(
-                status=200 if held else 401,
-                body={"access_token": f"{name}-token"} if held else {},
-            )
+            reply = {"access_token": f"{name}-token"} if held else {}
+            if held and name == "breakglass" and self.server.recovery:
+                reply["recovery_session"] = True
+            self._reply(status=200 if held else 401, body=reply)
             return
         self.server.bearers.append(self.headers["Authorization"])
         self._reply(status=200, body={"rows": []})
+
+    def do_GET(self) -> None:
+        self._reply(status=200, body={})
 
     def _reply(self, *, status: int, body: dict) -> None:
         data = json.dumps(body).encode()
@@ -1052,19 +1055,25 @@ class _Engine(BaseHTTPRequestHandler):
 
 
 @pytest.mark.parametrize(
-    ("accounts", "signs_in_as", "setup_attempts"),
+    ("accounts", "recovery", "signs_in_as", "setup_attempts"),
     [
-        ({"demo-setup": _SETUP_PASSWORD}, "demo-setup", 3),
+        ({"demo-setup": _SETUP_PASSWORD}, True, "demo-setup", 3),
         # A name the engine refuses is tried once, never on each exec
-        ({}, "breakglass", 1),
+        ({}, False, "breakglass", 1),
+        ({}, True, None, 1),
     ],
-    ids=["the-setup-account", "break-glass-where-there-is-none"],
+    ids=[
+        "the-setup-account",
+        "break-glass-where-there-is-none",
+        "neither-on-an-engine-with-recovery-sessions",
+    ],
 )
 def test_the_checks_sign_in_as_the_seeders_account(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     accounts: dict[str, str],
-    signs_in_as: str,
+    recovery: bool,
+    signs_in_as: str | None,
     setup_attempts: int,
 ) -> None:
     docker = tmp_path / "docker"
@@ -1072,6 +1081,7 @@ def test_the_checks_sign_in_as_the_seeders_account(
     docker.chmod(0o755)
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Engine)
     server.accounts = {"breakglass": _RECOVERY_PASSWORD, **accounts}
+    server.recovery = recovery
     server.bearers, server.logins = [], []
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_address[1]}"
@@ -1082,12 +1092,17 @@ def test_the_checks_sign_in_as_the_seeders_account(
     monkeypatch.setattr(dv, "SECRETS_FILE", "/dev/null")
 
     try:
-        stack = dv.Compose(file=tmp_path / "compose.yaml").with_setup_login()
-        stack.calls(requests=[dv._sql_request(sql="SELECT 1")])
-        stack.calls(requests=[dv._sql_request(sql="SELECT 2")])
+        if signs_in_as is None:
+            with pytest.raises(dv.VerifyError, match="opens only a recovery session"):
+                dv.Compose(file=tmp_path / "compose.yaml").with_setup_login()
+        else:
+            stack = dv.Compose(file=tmp_path / "compose.yaml").with_setup_login()
+            stack.calls(requests=[dv._sql_request(sql="SELECT 1")])
+            stack.calls(requests=[dv._sql_request(sql="SELECT 2")])
     finally:
         server.shutdown()
         server.server_close()
 
-    assert server.bearers == [f"Bearer {signs_in_as}-token"] * 2
+    sent = [f"Bearer {signs_in_as}-token"] * 2 if signs_in_as else []
+    assert server.bearers == sent
     assert server.logins.count("demo-setup") == setup_attempts
