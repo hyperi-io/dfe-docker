@@ -53,7 +53,7 @@ The console is at https://localhost:3000, over TLS 1.3 only, with a certificate 
 
 ## Configuration
 
-There are two profiles. `slim` is the core data path over gRPC: receiver, loader, engine, console, HyperDX, ClickHouse and the self-monitoring collector. `single` runs Kafka and adds the archiver, Kafbat and the per-source apps. The engine runs as `docker-slim` or `docker-single` to match, as on Kubernetes. There is no `scale` tier, because Compose cannot scale out. `KAFKA_BACKEND=apache` swaps Redpanda, which is BSL, for Apache Kafka on `single`. The old `slim-grpc`, `single-kafka` and `kafka-*` names are refused with the profile that replaces them ([profiles](docs/profiles.md)).
+There are two profiles. `slim` is the core data path over gRPC: receiver, loader, engine, console with log search, ClickHouse and the self-monitoring collector. `single` runs Kafka and adds the archiver, Kafbat and the per-source apps. The engine runs as `docker-slim` or `docker-single` to match, as on Kubernetes. There is no `scale` tier, because Compose cannot scale out. `KAFKA_BACKEND=apache` swaps Redpanda, which is BSL, for Apache Kafka on `single`. The old `slim-grpc`, `single-kafka` and `kafka-*` names are refused with the profile that replaces them ([profiles](docs/profiles.md)).
 
 ### Memory
 
