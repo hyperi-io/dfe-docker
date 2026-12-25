@@ -325,6 +325,12 @@ RECORD_ROTATION = True
 # The services `make` was given in SERVICES, set by the post target, empty for the whole profile.
 POST_SERVICES_ENV = "DFE_POST_SERVICES"
 INGEST_ONLY_KEY = "DFE_POST_INGEST_ONLY"
+# A volume keeps the password it was made with, so one `make init` mints for a blank locks the app out
+VOLUME_KEPT_SECRETS = frozenset({"CLICKHOUSE_PASSWORD", "HYPERDX_DOCUMENTDB_PASSWORD"})
+_SECRET_REMEDIES = {
+    "CLICKHOUSE_PASSWORD": "set one in .env and give the server the same with ALTER USER default IDENTIFIED BY '<value>' (docs/deploying.md)",
+    "HYPERDX_DOCUMENTDB_PASSWORD": "set a new one in .env and give the DocumentDB user the same, or recreate its volume",
+}
 # A deploy runs DDL, topic creation and app overlay commits, and its restart hints are only ever reported once.
 DEPLOY_TIMEOUT_SECONDS = 90
 # A name of the run's own, so the claim only ever removes a source it created. Lowercase letters and digits, which both the engine and an unquoted ClickHouse identifier accept.
@@ -394,12 +400,12 @@ def _secret_values() -> dict[str, str]:
     return values
 
 
-def _weak_secrets(*, blank_is_weak: bool = True) -> list[tuple[str, str]]:
+def _weak_secrets(*, blanks: frozenset[str] | None = None) -> list[tuple[str, str]]:
     """Return (name, value) for every in-use secret still at its built-in default.
 
     Scoped to the services the resolved profile actually starts. An unset secret
     for a service nobody runs is not a finding, and reporting it as one buries the
-    case that matters. Without `blank_is_weak` a blank counts for ClickHouse alone.
+    case that matters. With `blanks`, an empty value counts for those keys alone.
     """
     running = set(_resolved_services())
     values = _secret_values()
@@ -408,7 +414,7 @@ def _weak_secrets(*, blank_is_weak: bool = True) -> list[tuple[str, str]]:
         if running and service not in running:
             continue
         value = values.get(name, "").strip()
-        if not (value) and not (blank_is_weak):
+        if not (value) and blanks is not None and name not in blanks:
             continue
         if not (value) or value == default:
             weak.append((name, value or default))
@@ -419,9 +425,9 @@ def _weak_secrets(*, blank_is_weak: bool = True) -> list[tuple[str, str]]:
     # the Docker ClickHouse: with CLICKHOUSE_HOST set the operator points at an
     # external instance and owns its credential, so an empty value here is theirs
     # to make, not a missed `make init`.
-    if not (os.environ.get("CLICKHOUSE_HOST", "").strip()):
+    if os.environ.get("CLICKHOUSE_HOST", "").strip() in ("", "clickhouse"):
         ch = os.environ.get("CLICKHOUSE_PASSWORD", "").strip()
-        if not (ch):
+        if not (ch) and (blanks is None or "CLICKHOUSE_PASSWORD" in blanks):
             weak.append(
                 (
                     "CLICKHOUSE_PASSWORD",
@@ -2983,7 +2989,11 @@ def _upgrade_bearer(*, base: str, ingest_url: str) -> str:
         subprocess.TimeoutExpired,
     ) as reason:
         _print(msg=f"      engine not asked, sending with any recorded token: {reason}")
+    try:
         return _recorded_ingest_token()
+    except OSError as reason:
+        _print(msg=f"      recorded ingest token unread, sending with none: {reason}")
+        return ""
 
 
 def _ingest_bearer(*, base: str, ingest_url: str) -> str:
@@ -3196,10 +3206,16 @@ def _stack_faults() -> int:
 
 def _upgrade_faults() -> int:
     """Check for what a restack would not repair: a secret `make init` cannot put right and a broker in licence violation. 0 when neither holds."""
-    # `make init` fills a blank, but a ClickHouse volume keeps the empty password it was made with
-    weak = _weak_secrets(blank_is_weak=False)
+    # The updater's wipe empties every volume, except one bound under DFE_DATA_ROOT
+    flag = os.environ.get("DFE_UPDATE_WIPE_STATE", "").strip()
+    wipes = flag in ("1", "true", "yes") and not (os.environ.get("DFE_DATA_ROOT"))
+
+    weak = _weak_secrets(blanks=frozenset() if wipes else VOLUME_KEPT_SECRETS)
     for name, value in weak:
-        _print(msg=f"FAIL  {name} ({value!r}) has to be set by hand before an upgrade")
+        remedy = _SECRET_REMEDIES.get(name, "change it, as `make init` keeps it")
+        _print(msg=f"FAIL  {name} is {value!r}: {remedy}")
+    if wipes:
+        return 1 if weak else 0
 
     try:
         info = _broker_licence_info()
@@ -3209,7 +3225,9 @@ def _upgrade_faults() -> int:
     # Features in use alone don't count, since the next stack's one-shot turns them off
     violation = info is not None and info.get("license_violation") is True
     if violation:
-        _print(msg=f"FAIL  {BROKER_SERVICE!r} reports a licence violation: {info!r}")
+        _print(
+            msg=f"FAIL  {BROKER_SERVICE!r} reports a licence violation, which blocks its version upgrade. Turn off the features it lists or load a licence: {info!r}"
+        )
     return 1 if weak or violation else 0
 
 

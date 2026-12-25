@@ -1703,6 +1703,8 @@ def _fake_stack(*, monkeypatch: pytest.MonkeyPatch) -> None:
         "_broker_licence_info": lambda: None,
         "_cleanup": lambda *args: None,
         "_ingest_target": lambda *, table: ("dfe-receiver", "http://ingest/ingest"),
+        # No profile, so the developer's own never narrows which secrets are checked
+        "_resolved_services": list,
         "_wait_schema_converged": lambda: 0,
         "_weak_secrets": _REAL_WEAK_SECRETS,
         "ch_count": lambda *args: 0,
@@ -1722,15 +1724,18 @@ def _fake_stack(*, monkeypatch: pytest.MonkeyPatch) -> None:
         stubs[claim] = lambda **kwargs: post.HELD
     for name, stub in stubs.items():
         monkeypatch.setattr(name=name, target=post, value=stub)
-    # Every secret but ClickHouse's is blank, as on a box whose .env predates the key
+    # A secret no volume keeps is blank, as on a box whose .env predates the key
     for name in (
         "CLICKHOUSE_HOST",
+        "DFE_DATA_ROOT",
         "DFE_POST_ENABLED",
+        "DFE_UPDATE_WIPE_STATE",
         post.BROKER_LICENCE_VAR,
         *post.WEAK_SECRET_DEFAULTS,
     ):
         monkeypatch.delenv(name=name, raising=False)
-    monkeypatch.setenv(name="CLICKHOUSE_PASSWORD", value="minted")
+    for name in ("CLICKHOUSE_PASSWORD", "HYPERDX_DOCUMENTDB_PASSWORD"):
+        monkeypatch.setenv(name=name, value="minted")
     monkeypatch.setattr(name="_make", target=self_update, value=make)
 
 
@@ -1757,13 +1762,39 @@ def _licence(info: dict | Exception) -> Callable[[pytest.MonkeyPatch], None]:
     return fault
 
 
-def _secret(name: str, value: str) -> Callable[[pytest.MonkeyPatch], None]:
-    """A box whose environment sets one secret to `value`."""
+def _env(**settings: str) -> Callable[[pytest.MonkeyPatch], None]:
+    """A box whose environment holds `settings`."""
 
     def fault(monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv(name=name, value=value)
+        for name, value in settings.items():
+            monkeypatch.setenv(name=name, value=value)
 
     return fault
+
+
+def _all(
+    *faults: Callable[[pytest.MonkeyPatch], None],
+) -> Callable[[pytest.MonkeyPatch], None]:
+    """Every one of `faults` at once."""
+
+    def fault(monkeypatch: pytest.MonkeyPatch) -> None:
+        for each in faults:
+            each(monkeypatch)
+
+    return fault
+
+
+def _token_unreadable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An engine that is down and a token file this user cannot read, on a receiver that asks for none."""
+
+    def login(*, base: str) -> post.Login:
+        raise _ENGINE_DOWN
+
+    monkeypatch.setattr(name="login", target=post, value=login)
+    # Reading a directory fails as reading another user's 0600 file does
+    monkeypatch.setattr(
+        name="INGEST_TOKEN_FILE", target=post, value=Path(__file__).parent
+    )
 
 
 def _takes_only_the_minted_token(
@@ -1835,6 +1866,8 @@ def _nothing_lands(monkeypatch: pytest.MonkeyPatch) -> None:
 _ENGINE_DOWN = post.ApiUnreachable("no running 'dfe-engine'")
 _ENGINE_HUNG = subprocess.TimeoutExpired(cmd="docker exec", timeout=1)
 _ENGINE_REFUSES = post.IngestCredentialError("GET returned HTTP 500")
+_VIOLATION = {"license_violation": True, "license_status": "expired"}
+_WIPE = "DFE_UPDATE_WIPE_STATE"
 
 
 @pytest.mark.usefixtures("dotenv")
@@ -1844,9 +1877,7 @@ class TestLeavingAStack:
         [
             pytest.param(_newer_claim_fails, True, id="newer-claim"),
             pytest.param(_no_ingest_component, True, id="no-ingest-component"),
-            pytest.param(
-                _secret("HYPERDX_DOCUMENTDB_PASSWORD", ""), True, id="blank-secret"
-            ),
+            pytest.param(_env(NEXTAUTH_SECRET=""), True, id="blank-secret"),
             pytest.param(
                 _licence(
                     {"license_violation": False, "enterprise_features_in_use": ["x"]}
@@ -1866,26 +1897,61 @@ class TestLeavingAStack:
             pytest.param(
                 _engine(_ENGINE_DOWN, recorded=""), False, id="engine-down-no-token"
             ),
+            pytest.param(_token_unreadable, True, id="token-unreadable"),
+            pytest.param(_licence(_VIOLATION), False, id="licence-violation"),
+            pytest.param(_env(CLICKHOUSE_PASSWORD=""), False, id="blank-clickhouse"),
             pytest.param(
-                _licence({"license_violation": True, "license_status": "expired"}),
+                _env(CLICKHOUSE_HOST="clickhouse", CLICKHOUSE_PASSWORD=""),
                 False,
-                id="licence-violation",
+                id="blank-clickhouse-named-host",
             ),
             pytest.param(
-                _secret("CLICKHOUSE_PASSWORD", ""), False, id="blank-clickhouse"
+                _env(CLICKHOUSE_HOST="db.example", CLICKHOUSE_PASSWORD=""),
+                True,
+                id="blank-external-clickhouse",
             ),
             pytest.param(
-                _secret("HYPERDX_DOCUMENTDB_PASSWORD", "hyperdx"),
+                _env(HYPERDX_DOCUMENTDB_PASSWORD=""), False, id="blank-documentdb"
+            ),
+            pytest.param(
+                _env(HYPERDX_DOCUMENTDB_PASSWORD="hyperdx"),
                 False,
                 id="published-documentdb-password",
             ),
             pytest.param(
-                _secret(
-                    "DFE_ENGINE_API_JWT_SECRET",
-                    "dev-secret-key-change-in-production",
-                ),
+                _env(DFE_ENGINE_API_JWT_SECRET="dev-secret-key-change-in-production"),
                 False,
                 id="published-jwt-secret",
+            ),
+            pytest.param(
+                _all(_env(**{_WIPE: "1"}), _licence(_VIOLATION)),
+                True,
+                id="wipe-clears-violation",
+            ),
+            pytest.param(
+                _env(**{_WIPE: "1"}, CLICKHOUSE_PASSWORD=""),
+                True,
+                id="wipe-clears-blank-clickhouse",
+            ),
+            pytest.param(
+                _env(**{_WIPE: "1"}, HYPERDX_DOCUMENTDB_PASSWORD=""),
+                True,
+                id="wipe-clears-blank-documentdb",
+            ),
+            pytest.param(
+                _env(**{_WIPE: "1"}, HYPERDX_DOCUMENTDB_PASSWORD="hyperdx"),
+                False,
+                id="wipe-keeps-published-default",
+            ),
+            pytest.param(
+                _env(**{_WIPE: "1"}, DFE_DATA_ROOT="/srv/dfe", CLICKHOUSE_PASSWORD=""),
+                False,
+                id="wipe-over-data-root",
+            ),
+            pytest.param(
+                _all(_env(**{_WIPE: "1"}), _nothing_lands),
+                False,
+                id="wipe-still-needs-ingest",
             ),
         ],
     )
@@ -1904,6 +1970,37 @@ class TestLeavingAStack:
         code = _main(dry_run=False, monkeypatch=monkeypatch, repo=repo)
 
         assert (code, applied) == ((0, ["2.2.0-rc.14"]) if leaves else (1, []))
+
+    @pytest.mark.parametrize(
+        ("fault", "says"),
+        [
+            pytest.param(_licence(_VIOLATION), "load a licence", id="licence"),
+            pytest.param(
+                _env(CLICKHOUSE_PASSWORD=""), "ALTER USER default", id="clickhouse"
+            ),
+            pytest.param(
+                _env(HYPERDX_DOCUMENTDB_PASSWORD=""),
+                "give the DocumentDB user the same",
+                id="documentdb",
+            ),
+        ],
+    )
+    def test_a_hold_says_what_clears_it(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        fault: Callable[[pytest.MonkeyPatch], None],
+        says: str,
+    ) -> None:
+        repo = _checkout(applied="2.2.0-rc.13", tmp_path=tmp_path)
+        _discover(latest="2.2.0-rc.14", monkeypatch=monkeypatch)
+        _fake_stack(monkeypatch=monkeypatch)
+        fault(monkeypatch)
+
+        assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 1
+        captured = capsys.readouterr()
+        assert says in captured.out + captured.err
 
     def test_the_makefile_forwards_the_health_checks_setting(
         self, tmp_path: Path
