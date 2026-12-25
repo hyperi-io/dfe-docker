@@ -822,6 +822,10 @@ def demo_overlay(
     if roles.get("replay"):
         services[REPLAY_SERVICE] = {
             **helper,
+            # A completed dependency, so `up --wait` accepts the seeder's exit 0
+            "depends_on": {
+                "demo-console": {"condition": "service_completed_successfully"}
+            },
             "entrypoint": [
                 "python3",
                 f"{IMAGE_TREE}/scripts/replay_fetch.py",

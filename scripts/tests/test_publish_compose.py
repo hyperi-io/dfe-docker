@@ -1094,6 +1094,10 @@ class TestDemoOverlay:
             "theatre",
         ]
         assert (replay["image"], replay["restart"]) == ("i", "unless-stopped")
+        # With no demo-beats or demo-prune, this is what lets `up --wait` accept the seeder's exit
+        assert replay["depends_on"] == {
+            "demo-console": {"condition": "service_completed_successfully"}
+        }
         for absent in ("demo-feed", "demo-stream", "demo-prune"):
             assert absent not in services
         assert services["dfe-fetcher"]["depends_on"]["demo-replay"] == {
