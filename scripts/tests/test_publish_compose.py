@@ -852,9 +852,10 @@ class TestDemoOverlay:
             "/opt/dfe-docker/resources/demo/archive.py"
         )
         # With no demo-beats, this is what lets `up --wait` accept the seeder's exit
-        assert services["demo-prune"]["depends_on"]["demo-console"] == {
-            "condition": "service_completed_successfully"
-        }
+        assert (
+            services["demo-prune"]["depends_on"]["demo-console"]
+            == publish_compose.AFTER_CONSOLE_SEED
+        )
         assert model["volumes"][publish_compose.DEMO_FEED_VOLUME] == {}
         assert "demo-beats" not in services
         # Only the demo's transformed sources, a console one is refused
@@ -984,7 +985,7 @@ class TestDemoOverlay:
             str(demo.STREAM_SECONDS),
         ]
         assert replay["depends_on"] == {
-            "demo-console": {"condition": "service_completed_successfully"},
+            "demo-console": publish_compose.AFTER_CONSOLE_SEED,
             "demo-sources": {"condition": "service_completed_successfully"},
             "dfe-receiver": {"condition": "service_healthy"},
         }
@@ -1033,9 +1034,10 @@ class TestDemoOverlay:
             "replay",
         ]
         assert replay[replay.index("--sources") + 1] == "core-probes,ran-kpis"
-        assert services["demo-beats"]["depends_on"]["demo-console"] == {
-            "condition": "service_completed_successfully"
-        }
+        assert (
+            services["demo-beats"]["depends_on"]["demo-console"]
+            == publish_compose.AFTER_CONSOLE_SEED
+        )
         for absent in ("demo-feed", "demo-stream", "demo-prune"):
             assert absent not in services
         assert "demo-sources" in services["dfe-fetcher"]["depends_on"]
@@ -1095,8 +1097,10 @@ class TestDemoOverlay:
         ]
         assert (replay["image"], replay["restart"]) == ("i", "unless-stopped")
         # With no demo-beats or demo-prune, this is what lets `up --wait` accept the seeder's exit
+        # A failed seed must not keep the fetcher down
+        assert publish_compose.AFTER_CONSOLE_SEED["required"] is False
         assert replay["depends_on"] == {
-            "demo-console": {"condition": "service_completed_successfully"}
+            "demo-console": publish_compose.AFTER_CONSOLE_SEED
         }
         for absent in ("demo-feed", "demo-stream", "demo-prune"):
             assert absent not in services

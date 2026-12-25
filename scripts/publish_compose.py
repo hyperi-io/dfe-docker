@@ -120,6 +120,12 @@ DEMO_FEED_MOUNT = "/demo-feed"
 # A subdirectory, as a volume's root cannot be removed
 DEMO_FEED_SUBPATH = "feed"
 DEMO_UID = "1000:1000"
+# Lets `up --wait` accept the console seed's exit 0. Not required, so the demo
+# still runs when the seed fails.
+AFTER_CONSOLE_SEED = {
+    "condition": "service_completed_successfully",
+    "required": False,
+}
 ROOT_UID = "0:0"
 SECRETS_VOLUME = "dfe-secrets"
 SECRETS_ROOT = "/secrets"
@@ -796,9 +802,8 @@ def demo_overlay(
     if replays:
         services["demo-beats"] = {
             **helper,
-            # A completed dependency, so `up --wait` accepts an exit 0
             "depends_on": {
-                "demo-console": {"condition": "service_completed_successfully"},
+                "demo-console": dict(AFTER_CONSOLE_SEED),
                 "demo-sources": {"condition": "service_completed_successfully"},
                 RECEIVER_SERVICE: {"condition": "service_healthy"},
             },
@@ -822,10 +827,7 @@ def demo_overlay(
     if roles.get("replay"):
         services[REPLAY_SERVICE] = {
             **helper,
-            # A completed dependency, so `up --wait` accepts the seeder's exit 0
-            "depends_on": {
-                "demo-console": {"condition": "service_completed_successfully"}
-            },
+            "depends_on": {"demo-console": dict(AFTER_CONSOLE_SEED)},
             "entrypoint": [
                 "python3",
                 f"{IMAGE_TREE}/scripts/replay_fetch.py",
@@ -838,10 +840,9 @@ def demo_overlay(
     if archive["sources"]:
         services["demo-prune"] = {
             **helper,
-            # A completed dependency, so `up --wait` accepts the seeder's exit 0
             "depends_on": {
                 SIDECAR_SERVICE: {"condition": "service_completed_successfully"},
-                "demo-console": {"condition": "service_completed_successfully"},
+                "demo-console": dict(AFTER_CONSOLE_SEED),
             },
             "entrypoint": demo.pruner_command(
                 archive=dict(archive), tool=f"{IMAGE_TREE}/resources/demo/archive.py"
