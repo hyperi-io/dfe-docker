@@ -834,6 +834,7 @@ class TestDemoOverlay:
         assert services["demo-sources"]["environment"] == {
             "DFE_IN_STACK": "true",
             publish_compose.BREAKGLASS_PASSWORD_KEY: "bg",
+            "DFE_DEMO_SETUP_PASSWORD": "@@DFE_DEMO_SETUP_PASSWORD@@",
         }
         assert services["demo-feed"]["environment"][demo.TRANSFORM_VERSION_KEY] == (
             "v1.1.31@sha256:" + "a" * 64
@@ -849,6 +850,11 @@ class TestDemoOverlay:
         assert services["demo-stream"]["volumes"][0]["volume"] == {"subpath": "feed"}
         assert services["demo-prune"]["entrypoint"][2] == (
             "/opt/dfe-docker/resources/demo/archive.py"
+        )
+        # With no demo-beats, this is what lets `up --wait` accept the seeder's exit
+        assert (
+            services["demo-prune"]["depends_on"]["demo-console"]
+            == publish_compose.AFTER_CONSOLE_SEED
         )
         assert model["volumes"][publish_compose.DEMO_FEED_VOLUME] == {}
         assert "demo-beats" not in services
@@ -979,7 +985,7 @@ class TestDemoOverlay:
             str(demo.STREAM_SECONDS),
         ]
         assert replay["depends_on"] == {
-            "demo-console": {"condition": "service_completed_successfully"},
+            "demo-console": publish_compose.AFTER_CONSOLE_SEED,
             "demo-sources": {"condition": "service_completed_successfully"},
             "dfe-receiver": {"condition": "service_healthy"},
         }
@@ -1028,9 +1034,10 @@ class TestDemoOverlay:
             "replay",
         ]
         assert replay[replay.index("--sources") + 1] == "core-probes,ran-kpis"
-        assert services["demo-beats"]["depends_on"]["demo-console"] == {
-            "condition": "service_completed_successfully"
-        }
+        assert (
+            services["demo-beats"]["depends_on"]["demo-console"]
+            == publish_compose.AFTER_CONSOLE_SEED
+        )
         for absent in ("demo-feed", "demo-stream", "demo-prune"):
             assert absent not in services
         assert "demo-sources" in services["dfe-fetcher"]["depends_on"]
@@ -1089,6 +1096,12 @@ class TestDemoOverlay:
             "theatre",
         ]
         assert (replay["image"], replay["restart"]) == ("i", "unless-stopped")
+        # With no demo-beats or demo-prune, this is what lets `up --wait` accept the seeder's exit
+        # A failed seed must not keep the fetcher down
+        assert publish_compose.AFTER_CONSOLE_SEED["required"] is False
+        assert replay["depends_on"] == {
+            "demo-console": publish_compose.AFTER_CONSOLE_SEED
+        }
         for absent in ("demo-feed", "demo-stream", "demo-prune"):
             assert absent not in services
         assert services["dfe-fetcher"]["depends_on"]["demo-replay"] == {
@@ -1334,6 +1347,49 @@ def _secret_stack() -> dict:
             "dfe-receiver": {"environment": {"LOG_LEVEL": "info"}, "image": "receiver"},
         },
     }
+
+
+def test_the_seeders_setup_password_is_minted_by_secrets_init_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = publish_compose.demo_overlay(
+        archive=ARCHIVE,
+        image="ghcr.io/hyperi-io/dfe-docker@sha256:" + "b" * 64,
+        model=_stack(services=DEMO_STACK),
+        roles=ROLES,
+        stream=["scripts/replay_syslog.py", "tcp", "20"],
+    )
+    secured = publish_compose.secure(
+        image="i",
+        image_command=_image_command,
+        minted={"bg": publish_compose.BREAKGLASS_PASSWORD_KEY},
+        model={
+            "configs": {},
+            "services": {
+                name: {**model["services"][name], "image": "engine"}
+                for name in ("demo-console", "demo-sources", "dlq-init")
+            },
+        },
+    )
+
+    for helper in ("demo-console", "demo-sources"):
+        assert (
+            "DFE_DEMO_SETUP_PASSWORD" not in secured["services"][helper]["environment"]
+        )
+    plan = json.loads(
+        secured["configs"]["secrets-plan.json"]["content"].replace("$$", "$")
+    )
+    # Its own gids, which a test host may not be able to hand a file to
+    monkeypatch.setattr(secrets_init.os, "chown", lambda *_args: None)
+    monkeypatch.setattr(secrets_init.os, "fchown", lambda *_args: None)
+    secrets_init.apply(plan=plan, root=tmp_path)
+    held = {
+        helper: (tmp_path / helper / "env").read_text(encoding="utf-8")
+        for helper in ("demo-console", "demo-sources")
+    }
+    setup = (tmp_path / ".minted" / "DFE_DEMO_SETUP_PASSWORD").read_text()
+    assert len(setup) == 32
+    assert all(f"DFE_DEMO_SETUP_PASSWORD={setup}\n" in env for env in held.values())
 
 
 class TestSecure:

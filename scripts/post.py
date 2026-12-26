@@ -282,7 +282,7 @@ CHANGE_PASSWORD_PATH = "/auth/accounts/reset-password"
 _FORCED_CHANGE_BANNER = "## Changed at login when the engine forced a password change"
 
 # Console assertion. dfe-ui holds no ClickHouse credential of its own -- it reads
-# through the engine's query API -- so exercising that API with the break-glass
+# through the engine's query API -- so exercising that API with the console
 # login is what proves the console can see the data.
 UI_QUERY_SERVICES = ("dfe-engine", "dfe-ui")
 UI_QUERY_DATASOURCE = "clickhouse:default"

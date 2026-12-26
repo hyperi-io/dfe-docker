@@ -13,7 +13,7 @@ CI runs it in each "Published compose" leg once the stack is healthy:
 
   demo_verify.py --pack demo-cyber --file dfe-demo-cyber.yaml
 
-Every call into the stack goes through one `docker compose exec` into dfe-engine, which logs in from the engine's own secrets file and makes the requests there, so no credential reaches this process or the runner's log. SQL runs through the engine's query API, the one dfe-ui's search calls. The checks:
+Every call into the stack goes through one `docker compose exec` into dfe-engine, which logs in there and makes the requests, so no credential reaches the runner's log. It signs in as `demo-setup`, whose password it reads from the seeder's secrets and holds in memory, and as `breakglass` where the engine holds no such account. SQL runs through the engine's query API, the one dfe-ui's search calls. The checks:
 
   landed     every source whose events the pack replays holds rows
   fetchers   each fetcher source whose polls the pack replays holds rows and the others say why they are skipped
@@ -47,13 +47,18 @@ import sys
 import time
 import typing
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 # Repo module bytecode goes to .tmp/pycache, as under make
 sys.pycache_prefix = str(Path(__file__).resolve().parent.parent / ".tmp" / "pycache")
 
-from _common import _print, demo_pack_dir  # noqa: E402
+from _common import (  # noqa: E402
+    SETUP_ACCOUNT,
+    SETUP_PASSWORD_KEY,
+    _print,
+    demo_pack_dir,
+)
 
 
 class VerifyError(Exception):
@@ -62,12 +67,12 @@ class VerifyError(Exception):
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class Request:
-    """One call made inside the engine's container, as `breakglass` or the minted `console` login."""
+    """One call made inside the engine's container, as the seeders' `setup` account, the minted `console` login or nobody."""
 
     method: str
     url: str
     payload: dict | None = None
-    identity: str = "breakglass"
+    identity: str = "setup"
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -146,6 +151,8 @@ class Compose:
     context: str = ""
     console_login: tuple[str, str] | None = None
     login_fault: str = ""
+    # None where the engine holds no `demo-setup`, so break-glass stands in
+    setup_login: tuple[str, str] | None = None
 
     def _compose(self, *args: str) -> list[str]:
         """The docker compose command line for this stack, ending in `args`."""
@@ -169,11 +176,15 @@ class Compose:
     def calls(self, *, requests: Sequence[Request]) -> list[Reply]:
         """Send every request in one exec into the engine and return the answers in order."""
         login = self.console_login
+        setup = self.setup_login
         spec = {
             "breakglass_key": BREAKGLASS_PASSWORD_KEY,
             "breakglass_user": BREAKGLASS_USER,
             "console_login": (
                 {"username": login[0], "password": login[1]} if login else None
+            ),
+            "setup_login": (
+                {"username": setup[0], "password": setup[1]} if setup else None
             ),
             "requests": [
                 {
@@ -242,12 +253,56 @@ class Compose:
                 f"secrets-init login exited {result.returncode} and printed no 'Console login: <name> / <password>' line. "
                 f"Its stderr ends: {result.stderr.strip()[-300:]!r}"
             )
-        return Compose(
-            console_login=login,
-            context=self.context,
-            file=self.file,
-            login_fault=fault,
+        return replace(self, console_login=login, login_fault=fault)
+
+    def with_setup_login(self) -> "Compose":
+        """This stack with the seeders' `demo-setup` login, when the engine takes it.
+
+        It is tried once here, since a refused sign-in on every exec would have the engine throttle them all.
+        """
+        result = self._run(
+            command=self._compose(
+                "run",
+                "--rm",
+                "--no-deps",
+                "-T",
+                "--entrypoint",
+                "sh",
+                SEED_SERVICE,
+                "-c",
+                f'. {SECRETS_FILE} && printf %s "${SETUP_PASSWORD_KEY}"',
+            )
         )
+        password = result.stdout.strip()
+        if result.returncode != 0 or not (password):
+            raise VerifyError(
+                f"{SEED_SERVICE} gave no {SETUP_PASSWORD_KEY}, exit {result.returncode}: "
+                f"{result.stderr.strip()[-300:]!r}"
+            )
+        (reply,) = self.calls(
+            requests=[
+                Request(
+                    identity="",
+                    method="POST",
+                    payload={"password": password, "username": SETUP_ACCOUNT},
+                    url=f"{ENGINE_API}/auth/login",
+                )
+            ]
+        )
+        if reply.status == 200:
+            return replace(self, setup_login=(SETUP_ACCOUNT, password))
+        # Break-glass is an admin on an older engine only, and this raises where it isn't
+        self.calls(
+            requests=[
+                Request(
+                    identity="setup",
+                    method="GET",
+                    payload=None,
+                    url=f"{ENGINE_API}/auth/setup-status",
+                )
+            ]
+        )
+        return self
 
 
 DATABASE = "dfe"
@@ -255,6 +310,8 @@ DEFAULT_TABLE = "main"
 DETECTION_TABLE = "detection"
 DLQ_TABLE = "dlq"
 ENGINE_SERVICE = "dfe-engine"
+# The one-shot holding the password of the account it seeds as
+SEED_SERVICE = "demo-sources"
 KAFKA_SERVICE = "kafka-redpanda"
 ENGINE_API = "http://localhost:8000/api/v1"
 HYPERDX_API = "http://dfe-hyperdx:8000"
@@ -329,6 +386,8 @@ ENGINE_SCRIPT = (
     "def login(username, password):\n"
     "    status, body = call('POST', base + '/auth/login', {'username': username, 'password': password}, '')\n"
     "    token = body.get('access_token', '') if isinstance(body, dict) else ''\n"
+    "    if token and body.get('recovery_session'):\n"
+    "        sys.exit('demo-setup can not sign in, and ' + username + ' opens only a recovery session here, which reads nothing')\n"
     "    if token and body.get('password_change_required') is True:\n"
     "        fresh = secrets.token_hex(16)\n"
     "        status, body = call('POST', base + '/auth/accounts/reset-password', {'current_password': password, 'new_password': fresh}, token)\n"
@@ -343,7 +402,9 @@ ENGINE_SCRIPT = (
     "    if identity not in tokens:\n"
     "        if identity == 'console' and spec.get('console_login'):\n"
     "            tokens[identity] = login(spec['console_login']['username'], spec['console_login']['password'])\n"
-    "        elif identity == 'breakglass':\n"
+    "        elif identity == 'setup' and spec.get('setup_login'):\n"
+    "            tokens[identity] = login(spec['setup_login']['username'], spec['setup_login']['password'])\n"
+    "        elif identity == 'setup':\n"
     "            tokens[identity] = login(spec['breakglass_user'], os.environ[spec['breakglass_key']])\n"
     "        else:\n"
     "            tokens[identity] = ''\n"
@@ -1038,7 +1099,7 @@ def _rows_of(*, reply: Reply) -> list[dict] | None:
 
 
 def _run_sql(
-    *, identity: str = "breakglass", queries: Sequence[str], stack: Stack
+    *, identity: str = "setup", queries: Sequence[str], stack: Stack
 ) -> list[Reply]:
     """Run every query in one exec and return each answer."""
     return stack.calls(
@@ -1069,7 +1130,7 @@ def _source_text(*, root: Path, source: str) -> str:
         raise VerifyError(f"{str(path)!r} is not readable: {error}") from error
 
 
-def _sql_request(*, identity: str = "breakglass", sql: str) -> Request:
+def _sql_request(*, identity: str = "setup", sql: str) -> Request:
     """The engine query API call that runs `sql` against the data database."""
     return Request(
         identity=identity,
@@ -1271,6 +1332,7 @@ def main(*, argv: list[str] | None = None) -> int:
     try:
         pack = load_pack(name=args.pack)
         stack = Compose(context=args.context, file=args.file.resolve())
+        stack = stack.with_setup_login()
         if "search" in only:
             stack = stack.with_minted_login()
         results = verify(only=only, pack=pack, stack=stack, wait_scale=args.wait_scale)

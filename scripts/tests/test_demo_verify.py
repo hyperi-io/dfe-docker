@@ -11,8 +11,14 @@
 The stack here is a function from a request to a reply, so each check runs its real queries against canned answers: nothing in demo_verify is replaced so a check that built the wrong SQL finds no answer for it.
 """
 
+import json
+import os
 import re
+import sys
+import threading
 from collections.abc import Callable, Sequence
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -1000,3 +1006,103 @@ def test_search_runs_every_saved_search_and_names_the_one_that_returns_nothing()
     )
 
     assert [failure.detail.split(" ")[0] for failure in result.failures] == ["demo-t-b"]
+
+
+_SETUP_PASSWORD = "setup-password-value"
+_RECOVERY_PASSWORD = "recovery-password-value"
+# `compose run` prints the seeder's password. `compose exec` runs the engine script here
+_FAKE_DOCKER = f"""#!{sys.executable}
+import os, subprocess, sys
+
+if "run" in sys.argv:
+    sys.stdout.write({_SETUP_PASSWORD!r})
+    sys.exit(0)
+env = {{**os.environ, "DFE_ENGINE_AUTH_BREAKGLASS_PASSWORD": {_RECOVERY_PASSWORD!r}}}
+base = os.environ["FAKE_ENGINE_BASE"]
+sys.exit(subprocess.run([sys.executable, "-c", sys.argv[-1], base], env=env).returncode)
+"""
+
+
+class _Engine(BaseHTTPRequestHandler):
+    """Signs in the accounts the server holds and records who sent each query."""
+
+    def log_message(self, *_args: object) -> None:
+        return
+
+    def do_POST(self) -> None:
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/auth/login":
+            name = body["username"]
+            self.server.logins.append(name)
+            held = self.server.accounts.get(name) == body["password"]
+            reply = {"access_token": f"{name}-token"} if held else {}
+            if held and name == "breakglass" and self.server.recovery:
+                reply["recovery_session"] = True
+            self._reply(status=200 if held else 401, body=reply)
+            return
+        self.server.bearers.append(self.headers["Authorization"])
+        self._reply(status=200, body={"rows": []})
+
+    def do_GET(self) -> None:
+        self._reply(status=200, body={})
+
+    def _reply(self, *, status: int, body: dict) -> None:
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+@pytest.mark.parametrize(
+    ("accounts", "recovery", "signs_in_as", "setup_attempts"),
+    [
+        ({"demo-setup": _SETUP_PASSWORD}, True, "demo-setup", 3),
+        # A name the engine refuses is tried once, never on each exec
+        ({}, False, "breakglass", 1),
+        ({}, True, None, 1),
+    ],
+    ids=[
+        "the-setup-account",
+        "break-glass-where-there-is-none",
+        "neither-on-an-engine-with-recovery-sessions",
+    ],
+)
+def test_the_checks_sign_in_as_the_seeders_account(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    accounts: dict[str, str],
+    recovery: bool,
+    signs_in_as: str | None,
+    setup_attempts: int,
+) -> None:
+    docker = tmp_path / "docker"
+    docker.write_text(_FAKE_DOCKER, encoding="utf-8", newline="\n")
+    docker.chmod(0o755)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Engine)
+    server.accounts = {"breakglass": _RECOVERY_PASSWORD, **accounts}
+    server.recovery = recovery
+    server.bearers, server.logins = [], []
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_ENGINE_BASE", base)
+    monkeypatch.setattr(dv, "ENGINE_API", base)
+    # The script's own shell sources a secrets file a test host does not hold
+    monkeypatch.setattr(dv, "SECRETS_FILE", "/dev/null")
+
+    try:
+        if signs_in_as is None:
+            with pytest.raises(dv.VerifyError, match="opens only a recovery session"):
+                dv.Compose(file=tmp_path / "compose.yaml").with_setup_login()
+        else:
+            stack = dv.Compose(file=tmp_path / "compose.yaml").with_setup_login()
+            stack.calls(requests=[dv._sql_request(sql="SELECT 1")])
+            stack.calls(requests=[dv._sql_request(sql="SELECT 2")])
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    sent = [f"Bearer {signs_in_as}-token"] * 2 if signs_in_as else []
+    assert server.bearers == sent
+    assert server.logins.count("demo-setup") == setup_attempts

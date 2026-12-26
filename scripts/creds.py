@@ -115,7 +115,10 @@ _BREAKGLASS_LABEL = "Break-Glass"
 _NEXT_STEPS = (
     "Log in at the console URL above and finish the setup wizard.",
     "Retire the bootstrap admin from the wizard's last step once your own admin exists.",
-    "Keep the break-glass password somewhere safe, then delete this file.",
+    "Keep the break-glass password somewhere safe, then delete this file. Signing in "
+    "as `breakglass` makes or resets one local admin, then signs out.",
+    "Issue a set of recovery tokens, which do the same, from Security accounts in "
+    "the console's settings.",
 )
 
 
@@ -289,8 +292,12 @@ def summary_lines(*, values: dict[str, str], reveal: bool = True) -> list[str]:
             f"{_BREAKGLASS_PASSWORD_KEY} in {engine_env}"
         )
         lines.append(
-            "                 recovery only -- the engine hashed it into the deploy "
-            "repo on first boot and keeps no plaintext"
+            "                 recovery only -- it makes or resets one local admin, then "
+            "signs out"
+        )
+        lines.append(
+            "                 the engine hashed it into the deploy repo on first boot "
+            "and keeps no plaintext"
         )
     else:
         lines.append(
@@ -317,6 +324,10 @@ def summary_lines(*, values: dict[str, str], reveal: bool = True) -> list[str]:
     lines.append(
         "    3. Keep the break-glass password offline and delete its plaintext -- "
         "the engine keeps only the hash."
+    )
+    lines.append(
+        "    4. Issue a set of recovery tokens from Security accounts in the console's "
+        "settings, for the day the passwords are gone."
     )
     lines.append("")
     return lines
