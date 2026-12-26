@@ -1,0 +1,8 @@
+# Read by `hyperi-ci check` before a push. This repo keeps its own workflows and releases.
+language: none
+
+quality:
+  # The same targets ci.yml runs.
+  local_gates:
+    - name: make check
+      command: [make, check]
