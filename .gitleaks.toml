@@ -4,6 +4,4 @@ useDefault = true
 
 [[allowlists]]
 description = "A made-up cookie secret in the compose check, and Cisco Meraki event names"
-condition = "OR"
-regexTarget = "line"
-regexes = ['''0123456789abcdef0123456789abcdef''', '''"multiple_dhcp_servers_detected", "wpa_deauth"''']
+regexes = ['''^0123456789abcdef0123456789abcdef$''', '''^8021x_eap_(success|failure)$''']
