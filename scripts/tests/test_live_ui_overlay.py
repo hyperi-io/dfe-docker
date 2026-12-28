@@ -6,7 +6,7 @@
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 
-"""The live-ui overlay's start script, run in a fake checkout with stand-in corepack and node."""
+"""The live-ui overlay's start script, run in a fake checkout with stand-in npx and node."""
 
 import os
 import stat
@@ -31,9 +31,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 _APP = Path("apps") / "dfe-core-ui"
 # Notes whether Turbopack's dev cache is still there as `yarn workspace dfe-core-ui dev` starts
-_COREPACK = """\
+_NPX = """\
 #!/bin/sh
-if [ "$4" = "dev" ]; then
+if [ "$6" = "dev" ]; then
   if [ -e apps/dfe-core-ui/.next/dev ]; then echo kept; else echo cleared; fi > started
 fi
 """
@@ -64,7 +64,7 @@ def test_each_start_clears_the_turbopack_dev_cache_before_next_dev(
     build.mkdir()
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    _stand_in(directory=bin_dir, name="corepack", text=_COREPACK)
+    _stand_in(directory=bin_dir, name="npx", text=_NPX)
     _stand_in(directory=bin_dir, name="node", text=_NODE)
 
     result = subprocess.run(
