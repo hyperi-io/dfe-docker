@@ -8,6 +8,9 @@
 
 """`init --upgrade` copies the image's tree over an install and runs the copy."""
 
+import errno
+import fcntl
+import os
 import shutil
 import signal
 import subprocess
@@ -17,6 +20,7 @@ from pathlib import Path
 
 import pytest
 
+import _stack_lock
 import installer
 
 _REPLAY = "demo-generator/dfe-transform-elastic-{}/replay.py"
@@ -45,6 +49,20 @@ _INIT_WITH_A_LATE_WRITER = _INIT_THAT_WAITS.replace(
     f'\'import time; time.sleep({_LATE_WRITE_SECONDS}); open(".env", "w").write("late")\'])\n'
     "Path(sys.argv[1]).touch()\n",
 )
+# The writer's own parent exits at once, so nothing links the writer to the copy
+_INIT_WITH_AN_ORPHANED_WRITER = _INIT_THAT_WAITS.replace(
+    "Path(sys.argv[1]).touch()\n",
+    "import subprocess\n"
+    "late = 'import time; time.sleep("
+    f'{_LATE_WRITE_SECONDS}); open(".env", "w").write("late")\'\n'
+    "parent = 'import subprocess, sys; subprocess.Popen([sys.executable, \"-c\", sys.argv[1]])'\n"
+    "subprocess.run([sys.executable, '-c', parent, late])\n"
+    "Path(sys.argv[1]).touch()\n",
+)
+_INIT_THAT_NAMES_THE_LOCK = _INIT_THAT_EXITS.replace(
+    "sys.exit(",
+    "import os\nPath('seen-lock').write_text(os.environ.get('DFE_STACK_LOCK_HELD', ''))\nsys.exit(",
+)
 _UPGRADE_PROCESS = """\
 import sys
 from pathlib import Path
@@ -71,6 +89,7 @@ def _held(*, root: Path) -> dict[str, str]:
             "" if path.is_dir() else path.read_text(encoding="utf-8")
         )
         for path in root.rglob("*")
+        if path.name != _stack_lock.LOCK_FILENAME
     }
 
 
@@ -182,6 +201,7 @@ def _upgrade_until_init_waits(
     [
         pytest.param(_INIT_THAT_WAITS, id="init-waits"),
         pytest.param(_INIT_WITH_A_LATE_WRITER, id="a-grandchild-writes-late"),
+        pytest.param(_INIT_WITH_AN_ORPHANED_WRITER, id="an-orphan-writes-late"),
     ],
 )
 def test_an_upgrade_stopped_by_sigterm_leaves_the_folder_as_it_was(
@@ -191,18 +211,24 @@ def test_an_upgrade_stopped_by_sigterm_leaves_the_folder_as_it_was(
         init=init, monkeypatch=monkeypatch, tmp_path=tmp_path
     )
     try:
+        with _stack_lock.stack_lock(directory=tmp_path / "folder") as free:
+            assert not free, "the upgrade does not hold the stack lock"
         upgrade.send_signal(signal.SIGTERM)
         code = upgrade.wait(timeout=30)
     finally:
         upgrade.kill()
 
     assert code == 128 + signal.SIGTERM
+    with _stack_lock.stack_lock(directory=tmp_path / "folder") as free:
+        assert free
     time.sleep(_LATE_WRITE_SECONDS * 2)
     assert _held(root=tmp_path / "folder") == before
 
 
 def test_a_killed_upgrade_keeps_what_it_replaced_until_one_finishes(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     upgrade, before = _upgrade_until_init_waits(
         init=_INIT_THAT_WAITS, monkeypatch=monkeypatch, tmp_path=tmp_path
@@ -213,10 +239,138 @@ def test_a_killed_upgrade_keeps_what_it_replaced_until_one_finishes(
     assert _held(root=folder) != before
     monkeypatch.setattr(installer, "REPO_ROOT", new)
     _write(files={"scripts/installer.py": _INIT_THAT_EXITS}, root=new)
+    since = {".env": "mine\n", "env/mine.env": "mine\n"}
+    _write(files=since, root=folder)
 
     assert installer._upgrade(argv=["1"], image="image", target=folder) == 1
 
-    assert _held(root=folder) == before
+    [aside] = folder.glob(".dfe-upgrade-replaced-*")
+    assert aside.stat().st_mode & 0o777 == 0o700
+    assert {name: _held(root=aside).get(name) for name in since} == since
+    assert f"{aside.name}/" in capsys.readouterr().out
+    held = _held(root=folder)
+    assert {k: v for k, v in held.items() if not k.startswith(aside.name)} == before
+
+
+def test_a_kill_while_the_backup_is_removed_leaves_no_part_of_one(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    old, new, folder = tmp_path / "old", tmp_path / "new", tmp_path / "folder"
+    _write(files={"config/a.yaml": "old\n"}, root=old)
+    _write(
+        files={"config/a.yaml": "new\n", "scripts/installer.py": _INIT_THAT_EXITS},
+        root=new,
+    )
+    folder.mkdir()
+    monkeypatch.setattr(installer, "REPO_ROOT", old)
+    installer._copy_tree(target=folder)
+    _write(files={".env": "old\n"}, root=folder)
+    monkeypatch.setattr(installer, "REPO_ROOT", new)
+    remove = shutil.rmtree
+
+    def killed_partway(path: Path, **kwargs: bool) -> None:
+        if kwargs or not Path(path).name.startswith(installer.KEPT_DIR):
+            remove(path, **kwargs)
+            return
+        (Path(path) / ".env").unlink()
+        raise KeyboardInterrupt
+
+    signals = (signal.SIGINT, signal.SIGTERM)
+    handlers = {number: signal.getsignal(number) for number in signals}
+    try:
+        with monkeypatch.context() as patched:
+            patched.setattr(installer.shutil, "rmtree", killed_partway)
+            with pytest.raises(KeyboardInterrupt):
+                installer._upgrade(argv=["0"], image="image", target=folder)
+    finally:
+        # The interrupted run never reached the lines that put these back
+        for number, handler in handlers.items():
+            signal.signal(number, handler)
+    upgraded = {
+        name: text
+        for name, text in _held(root=folder).items()
+        if not name.startswith(installer.KEPT_DIR)
+    }
+
+    assert installer._upgrade(argv=["1"], image="image", target=folder) == 1
+
+    assert _held(root=folder) == upgraded
+
+
+@pytest.mark.parametrize(
+    ("lock", "said"),
+    [
+        pytest.param("free", "", id="free"),
+        pytest.param("absent", "had no", id="no-lock-file-yet"),
+        pytest.param("unsupported", "cannot lock", id="a-filesystem-without-locks"),
+        pytest.param("held", "", id="held-by-another"),
+    ],
+)
+def test_an_upgrade_runs_under_the_stack_lock(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    lock: str,
+    said: str,
+) -> None:
+    old, new, folder = tmp_path / "old", tmp_path / "new", tmp_path / "folder"
+    _write(files={"config/a.yaml": "old\n"}, root=old)
+    _write(
+        files={
+            "config/a.yaml": "new\n",
+            "scripts/installer.py": _INIT_THAT_NAMES_THE_LOCK,
+        },
+        root=new,
+    )
+    folder.mkdir()
+    monkeypatch.setattr(installer, "REPO_ROOT", old)
+    installer._copy_tree(target=folder)
+    if lock != "absent":
+        (folder / _stack_lock.LOCK_FILENAME).touch()
+    before = _held(root=folder)
+    monkeypatch.setattr(installer, "REPO_ROOT", new)
+    monkeypatch.delenv(_stack_lock.HELD_ENV, raising=False)
+
+    if lock == "held":
+        with _stack_lock.stack_lock(directory=folder):
+            with pytest.raises(installer.InstallerError, match="nothing was changed"):
+                installer._upgrade(argv=["0"], image="image", target=folder)
+        assert _held(root=folder) == before
+        return
+    if lock == "unsupported":
+
+        def no_locks(_descriptor: int, _operation: int) -> None:
+            raise OSError(errno.ENOLCK, "No locks available")
+
+        monkeypatch.setattr(fcntl, "flock", no_locks)
+
+    assert installer._upgrade(argv=["0"], image="image", target=folder) == 0
+
+    seen = (folder / "seen-lock").read_text(encoding="utf-8")
+    assert seen == "1"
+    assert _stack_lock.HELD_ENV not in os.environ
+    out = capsys.readouterr().out
+    assert ("warning:" in out) is bool(said)
+    assert said in out
+
+
+@pytest.mark.parametrize(
+    "folder",
+    [
+        installer.KEPT_DIR,
+        f"{installer.KEPT_DIR}.partial",
+        f"{installer.KEPT_DIR}.done",
+        ".dfe-upgrade-replaced-20260101T000000000000Z",
+    ],
+)
+def test_git_ignores_the_copies_an_upgrade_makes_of_secrets(folder: str) -> None:
+    ignored = subprocess.run(
+        ["git", "check-ignore", "--quiet", "--no-index", f"{folder}/held"],
+        check=False,
+        cwd=Path(installer.__file__).parent.parent,
+    )
+
+    assert ignored.returncode == 0
 
 
 def test_a_second_ctrl_c_does_not_cut_the_restore_short(

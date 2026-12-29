@@ -298,6 +298,39 @@ def _name_followed_mix(*, pins: dict[str, str], version: str) -> None:
     scratch.replace(path)
 
 
+def _applied_pin() -> str:
+    """Return the stack .env names, else the one the updater last applied, empty when neither names one."""
+    pinned = _dotenv_values().get(STACK_VERSION_KEY, "").strip()
+    if pinned and pinned not in DISCOVERY_WORDS:
+        return pinned
+    state = DOTENV_FILE.parent / STATE_FILENAME
+    return state.read_text("utf-8").strip() if state.is_file() else ""
+
+
+def _first_record(
+    *, applied: str, dialled: bool, requested: str, version: str
+) -> dict | None:
+    """Return the record for a pin with no unfinished update behind it, None when there is nothing to record."""
+    # A discovery word in .env names no stack, so the updater never takes it as applied
+    if requested in DISCOVERY_WORDS:
+        return None
+    if applied.removeprefix("v") == version.removeprefix("v"):
+        return None
+    # A dial that names an older stack upgrades nothing
+    if dialled and applied and is_downgrade(applied=applied, target=version):
+        return None
+    record = {
+        "attempts": 0,
+        "images": [],
+        "last_try": datetime.now(UTC).isoformat(),
+        "source": applied or None,
+        "target": version,
+    }
+    if dialled:
+        record |= {"before_dial": None, "dialled": version}
+    return record
+
+
 def _record_hand_pin(*, requested: str, version: str, dialled: bool = False) -> None:
     """Put a pin made by hand on record, so the updater does not count it as applied before `make ci` passes on it.
 
@@ -306,43 +339,41 @@ def _record_hand_pin(*, requested: str, version: str, dialled: bool = False) -> 
     if os.environ.get(UPDATE_RUNNING_ENV, "").strip().lower() in _TRUTHY:
         return
     path = DOTENV_FILE.parent / UPDATE_PENDING_NAME
+    record = None
     if path.is_file():
-        target = _pending_target(record=path)
-        if target is None:
+        if _pending_target(record=path) is None:
             return
         record = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-        # The floor only ever rises
-        rises = is_downgrade(applied=version, target=target)
-        if dialled:
-            if not (rises):
-                return
-            record["dialled"] = version
-        elif record.pop("dialled", None) is None and not (rises):
+    # A dial never pinned started nothing, so this pin takes its place
+    undone = record is not None and "before_dial" in record
+    applied = None
+    if undone:
+        record.pop("dialled", None)
+        before = record.pop("before_dial")
+        if before is None:
+            # .env names the dialled version by now, so only the record knows what ran
+            applied, record = record["source"] or "", None
+        else:
+            record["target"] = before
+    if record is None:
+        record = _first_record(
+            applied=_applied_pin() if applied is None else applied,
+            dialled=dialled,
+            requested=requested,
+            version=version,
+        )
+        if record is None:
+            path.unlink(missing_ok=True)
+            return
+    else:
+        # The floor of a stack that was pinned or started only ever rises
+        rises = is_downgrade(applied=version, target=record["target"])
+        if not (rises or undone):
             return
         if rises:
+            if dialled:
+                record |= {"before_dial": record["target"], "dialled": version}
             record["target"] = version
-    else:
-        # A discovery word in .env names no stack, so the updater never takes it as applied
-        if requested in DISCOVERY_WORDS:
-            return
-        applied = _dotenv_values().get(STACK_VERSION_KEY, "").strip()
-        if not (applied) or applied in DISCOVERY_WORDS:
-            state = DOTENV_FILE.parent / STATE_FILENAME
-            applied = state.read_text("utf-8").strip() if state.is_file() else ""
-        if applied.removeprefix("v") == version.removeprefix("v"):
-            return
-        # A dial that names an older stack upgrades nothing
-        if dialled and applied and is_downgrade(applied=applied, target=version):
-            return
-        record = {
-            "attempts": 0,
-            "images": [],
-            "last_try": datetime.now(UTC).isoformat(),
-            "source": applied or None,
-            "target": version,
-        }
-        if dialled:
-            record["dialled"] = version
     scratch = path.with_name(f"{path.name}.tmp")
     scratch.write_text(f"{json.dumps(record)}\n", encoding="utf-8", newline="\n")
     scratch.replace(path)

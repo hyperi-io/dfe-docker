@@ -64,7 +64,7 @@ The same image runs the rest, in the same folder:
 | `apply` | Rewrites the compose settings after an edit to `.env` or after the console adds or deletes a source. Run `docker compose up -d --remove-orphans` after it |
 | `certs` | Mints the console certificate `DFE_PROXY_TLS=true` needs |
 
-An upgrade you stop puts the folder back as it was. One that was killed is finished by running it again, and until then `.dfe-upgrade-kept/` holds the files it replaced.
+Stopping an upgrade puts the folder back as it was. Run a killed upgrade again to finish it: `.dfe-upgrade-kept/` holds the files it replaced, and a second failure saves newer changes in `.dfe-upgrade-replaced-<time>/`. A running `make demo`, `make ci` or upgrade blocks another upgrade.
 
 Edit settings above the `## BEGIN dfe-docker` block in `.env`. `apply` rewrites the block and `--upgrade` replaces `config/`. `docker compose --profile '*' down` stops everything and `-v` deletes the data.
 
