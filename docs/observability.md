@@ -22,7 +22,7 @@ Ingested data is a different question - [troubleshooting.md](troubleshooting.md)
 
 ## The health surface is three paths, with no aliases
 
-The DFE apps serve `/livez`, `/readyz` and `/metrics`, except `dfe-hunt-runner`, which has no listener, and `dfe-hyperdx`, which keeps upstream HyperDX's `/health`. `/healthz` and the `/health/*` paths are retired on them and 404, bar dfe-ui ([below](#the-health-surface-is-three-paths-with-no-aliases)). `make check-compose` rejects a DFE healthcheck aimed at `/healthz`, `/health/live`, `/health/ready` or `/health/startup`, and no other path.
+The DFE apps serve `/livez`, `/readyz` and `/metrics`, except `dfe-hunt-runner`, which has no listener, and `dfe-hyperdx`, which keeps upstream HyperDX's `/health`. `/healthz` and the `/health/*` paths are retired on them and 404, bar dfe-ui, which answers them with its app shell. `make check-compose` rejects a DFE healthcheck aimed at `/healthz`, `/health/live`, `/health/ready` or `/health/startup`, and no other path.
 
 | Service | Host port | Notes |
 |---|---|---|
@@ -67,7 +67,7 @@ Kubernetes has separate probes and ignores `HEALTHCHECK`, so it never chooses.
 
 ## Self-telemetry is mostly pushed
 
-The stack's own telemetry leaves by a different door from the data it ingests, so a broken ingest pipeline can't take the reporting on it down. Services push to the collector, the collector pulls ClickHouse, the host and any broker, and dfe-hyperdx queries what it writes.
+The stack's own telemetry leaves by a different door from the data it ingests, so a broken receiver, broker or loader can't take the reporting on it down. Both end in ClickHouse, so a ClickHouse failure stops both. Services push to the collector, the collector pulls ClickHouse, the host and any broker, and dfe-hyperdx queries what it writes.
 
 ```mermaid
 ---
@@ -171,7 +171,7 @@ queries. This is the same chain Kubernetes runs.
 
 ## What the collector pulls
 
-Some of the collector's inputs are PULLS, because their sources can't push. `host_metrics` reads the docker host's CPUs for the usage readings below. `sql_query` reads ClickHouse's own `system.metrics`, `system.events` and `system.parts` on a 30s interval - the `:9363` Prometheus endpoint is not exposed by the stack's image and these system tables are readable on any provider, managed ClickHouse included. The `prometheus` receiver scrapes the collector's own `service.telemetry` endpoint on 127.0.0.1:8888, which puts queue depth and refused/failed counts (`otelcol_*`) into the same pipeline and dfe-hyperdx's API at `dfe-hyperdx:8000`. `sql_query/usage` is below. On a profile with a broker, `kafka_metrics` also reads brokers, topics and consumer groups every 30s.
+Some of the collector's inputs are PULLS, because their sources can't push. `host_metrics` reads the docker host's CPUs for the usage readings below. `sql_query/clickhouse` reads ClickHouse's own `system.metrics`, `system.events` and `system.parts` on a 30s interval - the `:9363` Prometheus endpoint is not exposed by the stack's image and these system tables are readable on any provider, managed ClickHouse included. The `prometheus` receiver has two scrape targets. One is the collector's own `service.telemetry` endpoint on 127.0.0.1:8888, which puts queue depth and the `refused` and `failed` counts (`otelcol_*`) into the same pipeline. The other is dfe-hyperdx's API at `dfe-hyperdx:8000`. `sql_query/usage` is below. On a profile with a broker, `kafka_metrics` also reads brokers, topics and consumer groups every 30s.
 
 The DFE ClickHouse Health and DFE Pipeline Health dashboards read `sql_query` and `prometheus`. DFE Kafka reads `kafka_metrics`, on a profile with a broker ([configuration](configuration.md)).
 

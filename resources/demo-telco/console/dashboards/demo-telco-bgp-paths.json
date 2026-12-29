@@ -8,7 +8,7 @@
       "config": {
         "configType": "sql",
         "displayType": "table",
-        "name": "Latest AS path changes (24 hours behind real time)",
+        "name": "Latest AS path changes (24 hours behind real time, data from RIPEstat)",
         "source": "bgp-updates",
         "sqlTemplate": "SELECT formatDateTime(seen - INTERVAL 24 HOUR, '%H:%i:%S') AS \"RIS time (UTC)\",\n       prefix AS \"Prefix\",\n       peer AS \"Peer\",\n       arrayStringConcat(previous, ' ') AS \"Previous path\",\n       arrayStringConcat(path, ' ') AS \"New path\"\nFROM (\n  SELECT _timestamp + INTERVAL 24 HOUR AS seen,\n         toString(_json.attrs.target_prefix) AS prefix,\n         concat(splitByChar('-', toString(_json.attrs.source_id))[2], ' (rrc', splitByChar('-', toString(_json.attrs.source_id))[1], ')') AS peer,\n         JSONExtract(toString(_json.attrs.path), 'Array(Nullable(Int64))') AS path,\n         lagInFrame(path, 1, []) OVER (PARTITION BY prefix, peer ORDER BY toInt64(_json.seq) ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS previous\n  FROM dfe.`bgp-updates`\n  WHERE $__timeFilter(_timestamp + INTERVAL 24 HOUR) AND toString(_json.type) = 'A')\nWHERE notEmpty(previous) AND previous != path\nORDER BY seen DESC\nLIMIT 25"
       },

@@ -48,6 +48,7 @@ routes it and merges it; it does not compose version strings itself.
 """
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -55,12 +56,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 
 # Bytecode for the repo modules imported below goes to .tmp/pycache, as it does under make
 sys.pycache_prefix = str(Path(__file__).resolve().parent.parent / ".tmp" / "pycache")
 
+import _stack_lock  # noqa: E402
 from _common import (  # noqa: E402
     COMPOSE_FILE,
     COMPOSE_ONE_SHOTS_FILE,
@@ -221,6 +224,16 @@ def _pending_target(*, record: Path) -> str | None:
     return target if isinstance(target, str) else None
 
 
+def _dialled_pin(*, record: Path) -> str | None:
+    """Return the version `make dial` named and `make stack` has yet to pin, None when there is none."""
+    try:
+        return json.loads(record.read_text(encoding="utf-8", errors="replace")).get(
+            "dialled"
+        )
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
 def _settle_refusal(*, target: str | None) -> str:
     """Return why this start does not settle an update to `target`, empty when it does."""
     pins = _dotenv_values()
@@ -254,7 +267,12 @@ def _clear_pending_update() -> int:
     record = DOTENV_FILE.parent / UPDATE_PENDING_NAME
     if not (record.exists()):
         return 0
-    reason = _settle_refusal(target=_pending_target(record=record))
+    dialled = _dialled_pin(record=record)
+    reason = (
+        f"`make dial` named {dialled} and `make stack` has not pinned it"
+        if dialled
+        else _settle_refusal(target=_pending_target(record=record))
+    )
     if reason:
         _print(msg=f"the unfinished update record stays: {reason}")
         return 0
@@ -280,35 +298,82 @@ def _name_followed_mix(*, pins: dict[str, str], version: str) -> None:
     scratch.replace(path)
 
 
-def _record_hand_pin(*, requested: str, version: str) -> None:
-    """Put a pin made by hand on record, so the updater does not count it as applied before `make ci` passes on it."""
+def _applied_pin() -> str:
+    """Return the stack .env names, else the one the updater last applied, empty when neither names one."""
+    pinned = _dotenv_values().get(STACK_VERSION_KEY, "").strip()
+    if pinned and pinned not in DISCOVERY_WORDS:
+        return pinned
+    state = DOTENV_FILE.parent / STATE_FILENAME
+    return state.read_text("utf-8").strip() if state.is_file() else ""
+
+
+def _first_record(
+    *, applied: str, dialled: bool, requested: str, version: str
+) -> dict | None:
+    """Return the record for a pin with no unfinished update behind it, None when there is nothing to record."""
+    # A discovery word in .env names no stack, so the updater never takes it as applied
+    if requested in DISCOVERY_WORDS:
+        return None
+    if applied.removeprefix("v") == version.removeprefix("v"):
+        return None
+    # A dial that names an older stack upgrades nothing
+    if dialled and applied and is_downgrade(applied=applied, target=version):
+        return None
+    record = {
+        "attempts": 0,
+        "images": [],
+        "last_try": datetime.now(UTC).isoformat(),
+        "source": applied or None,
+        "target": version,
+    }
+    if dialled:
+        record |= {"before_dial": None, "dialled": version}
+    return record
+
+
+def _record_hand_pin(*, requested: str, version: str, dialled: bool = False) -> None:
+    """Put a pin made by hand on record, so the updater does not count it as applied before `make ci` passes on it.
+
+    `dialled` marks a version `make dial` names before its images are pinned, which no start settles.
+    """
     if os.environ.get(UPDATE_RUNNING_ENV, "").strip().lower() in _TRUTHY:
         return
     path = DOTENV_FILE.parent / UPDATE_PENDING_NAME
+    record = None
     if path.is_file():
-        target = _pending_target(record=path)
-        # The floor only ever rises
-        if target is None or not (is_downgrade(applied=version, target=target)):
+        if _pending_target(record=path) is None:
             return
         record = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-        record["target"] = version
+    # A dial never pinned started nothing, so this pin takes its place
+    undone = record is not None and "before_dial" in record
+    applied = None
+    if undone:
+        record.pop("dialled", None)
+        before = record.pop("before_dial")
+        if before is None:
+            # .env names the dialled version by now, so only the record knows what ran
+            applied, record = record["source"] or "", None
+        else:
+            record["target"] = before
+    if record is None:
+        record = _first_record(
+            applied=_applied_pin() if applied is None else applied,
+            dialled=dialled,
+            requested=requested,
+            version=version,
+        )
+        if record is None:
+            path.unlink(missing_ok=True)
+            return
     else:
-        # A discovery word in .env names no stack, so the updater never takes it as applied
-        if requested in DISCOVERY_WORDS:
+        # The floor of a stack that was pinned or started only ever rises
+        rises = is_downgrade(applied=version, target=record["target"])
+        if not (rises or undone):
             return
-        applied = _dotenv_values().get(STACK_VERSION_KEY, "").strip()
-        if not (applied) or applied in DISCOVERY_WORDS:
-            state = DOTENV_FILE.parent / STATE_FILENAME
-            applied = state.read_text("utf-8").strip() if state.is_file() else ""
-        if applied.removeprefix("v") == version.removeprefix("v"):
-            return
-        record = {
-            "attempts": 0,
-            "images": [],
-            "last_try": datetime.now(UTC).isoformat(),
-            "source": applied or None,
-            "target": version,
-        }
+        if rises:
+            if dialled:
+                record |= {"before_dial": record["target"], "dialled": version}
+            record["target"] = version
     scratch = path.with_name(f"{path.name}.tmp")
     scratch.write_text(f"{json.dumps(record)}\n", encoding="utf-8", newline="\n")
     scratch.replace(path)
@@ -568,6 +633,23 @@ def _pin_value(*, key: str, pins: dict[str, str]) -> str:
     return pins[key].partition("=")[2].strip()
 
 
+@contextlib.contextmanager
+def _pin_lock() -> Iterator[None]:
+    """Hold the stack lock while .env's pins change, unless the lock's holder started this run."""
+    # An updater from an older release says it holds the lock with UPDATE_RUNNING alone
+    updating = os.environ.get(UPDATE_RUNNING_ENV, "").strip().lower() in _TRUTHY
+    if updating or os.environ.get(_stack_lock.HELD_ENV):
+        yield
+        return
+    with _stack_lock.stack_lock(directory=DOTENV_FILE.parent) as held:
+        if not held:
+            raise StackError(
+                "a proof, an update, `make demo` or `make ci` holds "
+                f"{_stack_lock.LOCK_FILENAME}, so nothing was pinned"
+            )
+        yield
+
+
 def _stack_version(*, requested: str) -> str:
     """Return the stack version a request names, the newest published one for a discovery word."""
     if requested in DISCOVERY_WORDS:
@@ -681,22 +763,26 @@ def main() -> int:
         pins |= followed
         _refuse_undigested(pins)
         _refuse_unpinned(pins=pins, version=version)
-        _ensure_env()
-        # Record WHICH stack these pins came from, alongside them. `make modes`
-        # reports this key and `VERSION ?= $(DFE_STACK_VERSION)` defaults from
-        # it, so a stale value makes both describe a stack the box is not on.
-        # A discovered set records the WORD, so a re-run refreshes rather than
-        # freezing on the stack that happened to be newest at the time.
-        resolved = f"  # resolved {version}" + (" + newest DFE images" if repin else "")
-        marker = {STACK_VERSION_KEY: f"{STACK_VERSION_KEY}={requested}"}
-        merged = _merge_into_env(
-            DOTENV_FILE.read_text(encoding="utf-8", errors="replace"), pins | marker
-        )
-        # Before the pin, so a killed run is on record too
-        _record_hand_pin(requested=requested, version=version)
-        if followed:
-            _name_followed_mix(pins=followed, version=version)
-        write_dotenv(path=DOTENV_FILE, text=merged)
+        with _pin_lock():
+            _ensure_env()
+            # Record WHICH stack these pins came from, alongside them. `make modes`
+            # reports this key and `VERSION ?= $(DFE_STACK_VERSION)` defaults from
+            # it, so a stale value makes both describe a stack the box is not on.
+            # A discovered set records the WORD, so a re-run refreshes rather than
+            # freezing on the stack that happened to be newest at the time.
+            resolved = f"  # resolved {version}" + (
+                " + newest DFE images" if repin else ""
+            )
+            marker = {STACK_VERSION_KEY: f"{STACK_VERSION_KEY}={requested}"}
+            merged = _merge_into_env(
+                DOTENV_FILE.read_text(encoding="utf-8", errors="replace"),
+                pins | marker,
+            )
+            # Before the pin, so a killed run is on record too
+            _record_hand_pin(requested=requested, version=version)
+            if followed:
+                _name_followed_mix(pins=followed, version=version)
+            write_dotenv(path=DOTENV_FILE, text=merged)
         _print(
             msg=(
                 f"Pinned {len(pins)} image version(s) for stack {version} into "

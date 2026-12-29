@@ -24,9 +24,7 @@ exist, and how a profile decides which of them run.
 |---|---|
 | Docker and Docker Compose v2 | everything |
 | Python 3 | the helper scripts under `scripts/` |
-| uv | `make sources`, `make rules`, `make hunts`, `make events`, `make orgs`, `make accounts`, `make test-e2e`, `make test-resilience`, `make test-flows`, `make check-locks` and `make proof`, and `check-python` and `check-tests` fetch their tools with `uvx`. It installs the PyYAML and Playwright those scripts declare inline, hash-checked against the `<script>.lock` beside each |
-| ruff | `make check-python` only |
-| pytest and Python 3.15 | `make check-tests` only (`uvx` fetches both if you have it) |
+| uv | `make sources`, `make rules`, `make hunts`, `make events`, `make orgs`, `make accounts`, `make test-e2e`, `make test-resilience`, `make test-flows`, `make check-locks` and `make proof`. It installs the PyYAML and Playwright those scripts declare inline, hash-checked against the `<script>.lock` beside each. `make check-python` and `make check-tests` fetch their tools with its `uvx` |
 | git, to clone the public hyperi-io repos (or `DFE_SRC_ROOT` checkouts) | `make dev` |
 
 ## First run
@@ -36,7 +34,7 @@ make up                    # init, pin the newest stable stack, start, self test
 make up PROFILE=slim VERSION=X.Y.Z   # a profile and a stack of your choosing
 ```
 
-`make up` runs `scripts/quickstart.py`, which makes `.env` when it is missing, writes `PROFILE=` to it as `DFE_PROFILE` and pins `VERSION=` (when none is given and the `.env` holds no pins, the newest published release stack, or the newest pre-release where there is no release). `DEFAULT_PROFILE` in the Makefile is the profile when none is set. These are its steps and each works on its own and `make help` lists every target:
+`make up` runs `scripts/quickstart.py`, which makes `.env` when it is missing, writes `PROFILE=` to it as `DFE_PROFILE` and pins `VERSION=` (when none is given and the `.env` holds no pins, the `DFE_STACK_VERSION` it records, else the newest published release stack, or the newest pre-release where there is no release). `DEFAULT_PROFILE` in the Makefile is the profile when none is set. These are its steps and each works on its own and `make help` lists every target:
 
 ```bash
 make init                  # generate .env and env/<service>.env
@@ -182,7 +180,7 @@ exception: they emit an artefact of the PINNED release and stay on the registry
 pin while a local build runs beside them, because moving them onto `:local` would
 make a core-only profile compile the Rust components to emit a few files.
 
-Four of them can start without their component (`IMPLICIT_CONSUMERS`, same file):
+Four of the services that share an image can start without their component (`IMPLICIT_CONSUMERS`, same file):
 `dlq-init`, which a `depends_on` starts under the archiver, fetcher, loader, receiver and Elastic transform, `bearer-tokens-init`, which the receiver starts, and
 `dfe-dashboards` and `hyperdx-documentdb-tls`, which start with dfe-hyperdx whether or not the engine runs.
 `make dev` builds the archiver or the engine for them even on a profile that runs neither, so every DFE image its stack starts comes from source.

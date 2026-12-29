@@ -27,7 +27,7 @@ make demo-stop                 # removes the demo, as do `make down`, `up`, `ci`
 
 The demo is one set of pieces, listed in [`resources/demo/demo.json`](../resources/demo/demo.json). `make demo` installs all of it and `make demo-stop` removes all of it but the last two rows. It removes only what its own record says it created, and `make demo` stops before creating anything where a name it needs is already taken. A source, rule or hunt that is no longer as the demo made it is left and named. So is a dashboard or saved search that was saved again or given an alert, though `make demo-stop` doesn't fail for it. Delete or rename it before the next `make demo`.
 
-`make demo-stop` fails when it has to leave something, and names it. Fix what it names and run it again. `make down` carries on regardless. A container under the stream's or pruner's name is removed only if this checkout started it.
+Anything else `make demo-stop` has to leave makes it fail, and it names each one. Fix what it names and run it again. `make down` carries on regardless. A container under the stream's or pruner's name is removed only if this checkout started it.
 
 dfe-receiver's syslog listener stays on after `make demo-stop`, on port 514 of the stack's network, and on a host port only where you publish one. A re-run never duplicates a piece. A piece that fails to install takes the rest out again, bar a fetcher, which is skipped. `make up` installs none of it.
 
@@ -43,7 +43,7 @@ dfe-receiver's syslog listener stays on after `make demo-stop`, on port 514 of t
 
 ## What a run does
 
-Each device loops over the sample lines in [`resources/demo/events/<source>/`](../resources/demo/events/), which `python3 resources/demo/events/generate.py` regenerates. The run turns on dfe-receiver's syslog listener (UDP and TCP on port 514) and recreates what that changes. It returns once every device table has rows loaded since the stream started and the archive holds a file created since then, and leaves the stream running:
+Each device loops over the sample lines in [`resources/demo/events/<source>/`](../resources/demo/events/), which `python3 resources/demo/events/generate.py` regenerates. The run turns on dfe-receiver's syslog listener (UDP and TCP on port 514) and recreates what that changes. It returns once every device table has rows loaded since the stream started and the archive holds a file written since then, and leaves the stream running:
 
 ```console
 demo -   console demo-cisco-asa: https://localhost:8090/dashboards/<id>
@@ -54,11 +54,11 @@ demo -   dfe.demo-syslog: +0 rows
 demo -   dfe.main: +0 rows
 demo -   dfe.component-releases: 0 rows
 demo -   dfe.feodo-c2: 0 rows
+demo - WARNING no rows in 'dfe.component-releases' yet. A fetcher's first poll waits 900s and none land when the stack has no egress to its upstream
+demo - WARNING no rows in 'dfe.feodo-c2' yet. A fetcher's first poll waits 300s and none land when the stack has no egress to its upstream
 demo -   dfe-archiver archive of demo-syslog: N files
 demo -     demo-syslog_land/default/2026/11/03/01-0001-<id>.jsonl.zst  77645 bytes
 demo -     first line of the newest: {"message":"%ASA-6-302014: Teardown TCP connection ...
-demo - WARNING no rows in 'dfe.component-releases' yet. A fetcher's first poll waits 900s and none land when the stack has no egress to its upstream
-demo - WARNING no rows in 'dfe.feodo-c2' yet. A fetcher's first poll waits 300s and none land when the stack has no egress to its upstream
 demo - PASS every vendor table gained rows and the archiver wrote files, ready to query in the console's Search. The stream runs until `make demo-stop` or a receiver restart
 ```
 

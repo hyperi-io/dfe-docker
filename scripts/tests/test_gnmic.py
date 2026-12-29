@@ -93,6 +93,13 @@ def test_the_gnmic_service_is_pinned_by_digest_and_opt_in() -> None:
     assert 'profiles: ["gnmic"]' in body
 
 
+def test_the_emulator_pin_names_the_tag_renovate_reads_it_through() -> None:
+    """Renovate looks up `latest` for a pin with no tag, which lemming does not publish."""
+    compose = (REPO_ROOT / "tests" / "gnmi" / "compose.yml").read_text(encoding="utf-8")
+
+    assert re.search(r"/lemming:ga@sha256:[0-9a-f]{64}\}$", compose, re.MULTILINE)
+
+
 @pytest.mark.parametrize(
     "path",
     [

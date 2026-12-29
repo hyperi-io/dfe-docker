@@ -33,6 +33,7 @@ from pathlib import Path
 # Bytecode for the repo modules imported below goes to .tmp/pycache, as it does under make
 sys.pycache_prefix = str(Path(__file__).resolve().parent.parent / ".tmp" / "pycache")
 
+import stack  # noqa: E402
 from _common import (  # noqa: E402
     DEPLOYMENT_DIAL,
     DEPLOYMENT_DIAL_TEMPLATE,
@@ -185,12 +186,21 @@ def main() -> int:
             )
             return 1
 
-    for path, updates in targets:
-        _merge_env(path=path, updates=updates)
-        _print(
-            msg=f"merged {len(updates)} dial key(s) into {_rel_path(path=path)}: "
-            + ", ".join(sorted(updates))
-        )
+    version = dict(targets).get(DOTENV_FILE, {}).get(stack.STACK_VERSION_KEY)
+    try:
+        with stack._pin_lock():
+            # Before the write, so a killed run is on record too
+            if version is not None:
+                stack._record_hand_pin(requested=version, version=version, dialled=True)
+            for path, updates in targets:
+                _merge_env(path=path, updates=updates)
+                _print(
+                    msg=f"merged {len(updates)} dial key(s) into {_rel_path(path=path)}: "
+                    + ", ".join(sorted(updates))
+                )
+    except stack.StackError as error:
+        _print(msg=f"error: {error}")
+        return 1
     return 0
 
 

@@ -24,14 +24,13 @@ Each directory here gets one common source into a local DFE and shows you the ro
 
 ## Before any of them
 
-`slim` runs no fetcher and no transform, so the Beats, AWS and Entra examples and `make demo` need the `single` profile. The rest work on any profile. [evaluating.md](../docs/evaluating.md) covers what each of these does, and `make up` ends with the self test, where `PASS` means data moves.
+`slim` runs no fetcher and no transform, so the Beats, AWS and Entra examples and `make demo` need the `single` profile. The rest work on any profile. [evaluating.md](../docs/evaluating.md) covers what `make up` does. It runs the self test, where `PASS` means data moves, then prints the login.
 
 ```bash
-make init
-make stack VERSION=X.Y.Z
-echo 'DFE_PROFILE=single' >> .env
-make up
+make up PROFILE=single
 ```
+
+`VERSION=X.Y.Z` picks a given stack.
 
 Every example defines its source with the `dfe` CLI inside the engine container. Wrap it once per shell and log in as `admin`. It answers `You are now logged in as admin`, and the login lasts until the engine container is recreated. The CLI would otherwise read the engine's `DFE_ENGINE_PROFILE` as the name of a saved login, so the wrapper clears it.
 
@@ -54,7 +53,7 @@ A source deploy or a listener switch prints the command that applies it, such as
 
 ## From other machines
 
-A receiver listener is reachable only from the stack's own network until you publish its port. A published port takes data from any address that can reach the host, and most listeners ask for no credential. So before you publish one, allow only your senders' addresses and the stack network's own subnet. This reads the subnet, which can change after `make down`:
+HTTP ingest on 8080 is published on every address by default and takes only bearer tokens once `make post` has made the [ingest credential](../docs/seeding.md#sending-events-and-the-ingest-credential). Every other receiver listener stays on the stack's own network until you publish its port. A published port takes data from any address that can reach the host, and most listeners ask for no credential. So before you publish one, allow only your senders' addresses and the stack network's own subnet. This reads the subnet, which can change after `make down`:
 
 ```bash
 docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}} {{end}}' \
@@ -91,4 +90,4 @@ make down    # stop everything, keep the data
 make clean   # stop everything and delete the volumes
 ```
 
-Both run `make demo-stop` first, which removes only what `make demo` itself created.
+Both first remove what `make demo` itself created, as `make demo-stop` does, and carry on if part of it stays.

@@ -25,7 +25,7 @@ Each target adds these to a running stack.
 | `make orgs` | The org `acme` (Acme Corp), named as the deployment's own (`resources/seed/organisation.yaml`) unless the engine names one already, so the setup wizard skips its organisation step. The seeded AWS fetchers stamp their records with it and the seeded hunt reads it |
 | `make accounts` | That org, then the admin account `ops` in `dfe-admins` |
 
-The one dfe-fetcher takes a single `aws` source until hyperi-io/dfe-fetcher#289, so `aws-cloudtrail` is created and the other two AWS sources are skipped with the engine's reason. So on a fresh stack whose profile runs dfe-fetcher, `dfe.aws-guardduty` isn't created: `make hunts` leaves the hunt out and `make events` skips the two findings with the engine's reason.
+The one dfe-fetcher takes a single `aws` source until hyperi-io/dfe-fetcher#289, so `aws-cloudtrail` is created and the other two AWS sources are skipped with the engine's reason. So on a fresh stack `dfe.aws-guardduty` isn't created: `make hunts` leaves the hunt out and `make events` skips the two findings with the engine's reason.
 
 ## Sending events and the ingest credential
 

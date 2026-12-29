@@ -24,8 +24,7 @@ docker inspect --format '{{.HostConfig.NanoCpus}}' dfe-archiver   # 1500000000 =
 
 Put `DFE_SERVICE_CPUS` back to 2.0 or above and recreate the service. To confirm the diagnosis without touching the ceiling, set `TOKIO_WORKER_THREADS=4` in `env/<service>.env` and recreate. If it answers, it was starvation and not a shortage of CPU.
 
-`make check-compose` blocks a sub-2.0 ceiling on any service whose healthcheck asks
-`/livez` or `/readyz`, so this should only reach you via a hand-edited override.
+`make check-compose` rejects a ceiling under 2.0 on any service whose healthcheck asks `/livez` or `/readyz`. `make up` and `make ci` don't run it, so run it after changing `DFE_SERVICE_CPUS`.
 
 ## The self test fails on the console login
 
@@ -100,7 +99,7 @@ The stack is unpinned. Image versions come from the DFE stack SSoT, not from def
 make stack VERSION=X.Y.Z
 ```
 
-`make check-hardfail` asserts this property holds. It runs compose with nothing set and needs it to fail for the right reason, then reads every `image:` directly and needs it to resolve to a digest, because compose aborts on the first missing variable and that run alone would miss a second.
+`make check-hardfail` asserts this property holds. It runs compose with nothing set and needs it to fail for the right reason, then reads the image references in the compose files, Dockerfiles, `Makefile`, Python constants and the pages' shell blocks and needs each pinned to a digest or a mandatory `${VAR:?}`, because compose aborts on the first missing variable and that run alone would miss a second.
 
 ## `PyYAML is not installed in this interpreter`
 

@@ -30,6 +30,7 @@ Exit codes:
 
 import argparse
 import contextlib
+import filecmp
 import json
 import os
 import re
@@ -41,12 +42,14 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Iterator, Mapping, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from types import FrameType
 
 # Bytecode goes to .tmp/pycache, as it does under make
 sys.pycache_prefix = str(Path(__file__).resolve().parent.parent / ".tmp" / "pycache")
 
+import _stack_lock  # noqa: E402
 import demo  # noqa: E402
 import resolve_profile  # noqa: E402
 import stack  # noqa: E402
@@ -83,14 +86,16 @@ PARKED_PROFILE = "off"
 OVERLAY = Path(".tmp") / "docker-compose.image.yml"
 # The files the last copy of the tree installed, one to a line
 INSTALLED_LIST = Path(".tmp") / "installed-files"
+# Where an upgrade keeps the files it may replace until it finishes
+KEPT_DIR = ".dfe-upgrade-kept"
+# What a restore from an earlier run's backup replaces goes to a folder of this name and the time
+REPLACED_PREFIX = ".dfe-upgrade-replaced-"
 # What init writes beside the tree, so a failed upgrade puts it back too
 _WRITTEN_BY_INIT = (
     Path(".env"),
+    Path(".tmp"),
     Path("env"),
     Path("access-summary.md"),
-    PROFILE_MK.relative_to(REPO_ROOT),
-    OVERLAY,
-    INSTALLED_LIST,
     Path(stack.UPDATE_PENDING_NAME),
 )
 # The COMPOSE_FILE separator, also set in .env for Windows
@@ -544,12 +549,20 @@ def _run_copy(*, argv: Sequence[str], image: str, target: Path) -> int:
     """Run the folder's own copy of this script, returning its exit code."""
     home = tempfile.mkdtemp(prefix="dfe-home-")
     try:
-        return subprocess.run(
+        with subprocess.Popen(
             [sys.executable, str(target / "scripts" / Path(__file__).name), *argv],
-            check=False,
             cwd=target,
             env={**os.environ, "HOME": home, PHASE_KEY: WORK_PHASE, IMAGE_KEY: image},
-        ).returncode
+            # A session of its own, so one kill reaches all it starts and a prompt can still read the terminal
+            start_new_session=True,
+        ) as child:
+            try:
+                return child.wait()
+            except BaseException:
+                # make, compose and stack.py outlive a killed parent and write over a restore
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(child.pid, signal.SIGKILL)
+                raise
     finally:
         shutil.rmtree(home, ignore_errors=True)
 
@@ -609,33 +622,98 @@ def _tree_files(*, root: Path) -> list[Path]:
 
 
 def _upgrade(*, argv: Sequence[str], image: str, target: Path) -> int:
-    """Copy the tree in and run it, putting the folder back as it was unless both succeed."""
-    with tempfile.TemporaryDirectory(prefix="dfe-upgrade-") as kept:
-        touched = _upgrade_paths(target=target)
-        saved = [name for name in touched if (target / name).is_file()]
-        stood = {parent for name in touched for parent in (target / name).parents}
-        stood = {parent for parent in stood if parent.is_dir()}
-        for name in saved:
-            (Path(kept) / name).parent.mkdir(exist_ok=True, parents=True)
-            shutil.copy2(target / name, Path(kept) / name)
-        code = 1
-        # `docker stop` sends SIGTERM, which skips `finally` unless it raises
-        previous = signal.signal(signal.SIGTERM, _exit_on_signal)
+    """Run the upgrade under the folder's stack lock, refused while something else holds it."""
+    name = _stack_lock.LOCK_FILENAME
+    unmade = not ((target / name).exists())
+    with contextlib.ExitStack() as holding:
         try:
-            _copy_tree(target=target)
-            code = _run_copy(argv=argv, image=image, target=target)
-        finally:
-            if code != 0:
-                # init mints new files under env/, which only a second look finds
-                for name in {*touched, *_upgrade_paths(target=target)} - set(saved):
-                    if (target / name).is_file():
-                        (target / name).unlink()
-                        _prune_emptied(keep=stood, path=target / name, target=target)
-                for name in saved:
-                    (target / name).parent.mkdir(exist_ok=True, parents=True)
-                    shutil.copy2(Path(kept) / name, target / name)
-                _say(msg="the upgrade did not finish, so the folder is as it was")
-            signal.signal(signal.SIGTERM, previous)
+            held = holding.enter_context(_stack_lock.stack_lock(directory=target))
+        except OSError as error:
+            _say(
+                msg=f"warning: cannot lock {name} ({error.strerror}), so run nothing else on this folder until the upgrade ends"
+            )
+            # The copy would fail on the same call, so it is told the lock is held
+            os.environ[_stack_lock.HELD_ENV] = "1"
+            holding.callback(os.environ.pop, _stack_lock.HELD_ENV, None)
+        else:
+            if not (held):
+                raise InstallerError(
+                    f"another upgrade, `make demo`, `make ci`, a proof or an update holds {name}, so nothing was changed"
+                )
+            if unmade:
+                _say(
+                    msg=f"warning: this folder had no {name}, so run nothing else on it until the upgrade ends"
+                )
+        return _replace_tree(argv=argv, image=image, target=target)
+
+
+def _replace_tree(*, argv: Sequence[str], image: str, target: Path) -> int:
+    """Copy the tree in and run it, putting the folder back as it was unless both succeed."""
+    touched = _upgrade_paths(target=target)
+    # In the folder, so a killed run leaves them for the next one to restore from
+    kept = target / KEPT_DIR
+    partial = kept.with_name(f"{kept.name}.partial")
+    done = kept.with_name(f"{kept.name}.done")
+    # What a kill left half made or half removed
+    for leftover in (partial, done):
+        shutil.rmtree(leftover, ignore_errors=True)
+    earlier = kept.is_dir()
+    if not (earlier):
+        partial.mkdir(mode=0o700)
+        for name in touched:
+            # The directories that stood are kept too, so a restore prunes only new ones
+            for parent in name.parents:
+                if (target / parent).is_dir():
+                    (partial / parent).mkdir(exist_ok=True, parents=True)
+            if (target / name).is_file():
+                (partial / name).parent.mkdir(exist_ok=True, parents=True)
+                shutil.copy2(target / name, partial / name)
+        partial.rename(kept)
+    saved = _tree_files(root=kept)
+    stood = {
+        target / path.relative_to(kept) for path in kept.rglob("*") if path.is_dir()
+    }
+    # An earlier run's backup may be older than what the folder holds now
+    aside = (
+        _set_aside(kept=kept, names={*touched, *saved}, target=target)
+        if earlier
+        else None
+    )
+    code = 1
+    # `docker stop` sends SIGTERM, which skips `finally` unless it raises
+    on_term = signal.signal(signal.SIGTERM, _exit_on_signal)
+    on_int = signal.getsignal(signal.SIGINT)
+    try:
+        _copy_tree(target=target)
+        code = _run_copy(argv=argv, image=image, target=target)
+    finally:
+        # A second Ctrl-C would leave the folder half restored
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        if code != 0:
+            # init mints new files under env/, which only a second look finds
+            for name in {*touched, *_upgrade_paths(target=target)} - set(saved):
+                if (target / name).is_file():
+                    (target / name).unlink()
+                    _prune_emptied(keep=stood, path=target / name, target=target)
+            for name in saved:
+                (target / name).parent.mkdir(exist_ok=True, parents=True)
+                shutil.copy2(kept / name, target / name)
+            _say(
+                msg="the upgrade did not finish, so the folder is as it was"
+                + (
+                    f" before the earlier one. What it held when this one started is in {aside.name}/"
+                    if aside
+                    else ""
+                )
+            )
+        elif aside:
+            shutil.rmtree(aside)
+        # A kill part way through a removal must not leave part of a backup under its name
+        kept.rename(done)
+        shutil.rmtree(done)
+        signal.signal(signal.SIGINT, on_int)
+        signal.signal(signal.SIGTERM, on_term)
     return code
 
 
@@ -648,6 +726,27 @@ def _upgrade_paths(*, target: Path) -> list[Path]:
         else:
             paths.add(name)
     return sorted(paths)
+
+
+def _set_aside(*, kept: Path, names: set[Path], target: Path) -> Path | None:
+    """Copy each file of `names` that a restore from `kept` would replace or remove into a dated folder, None when none differs."""
+    differing = [
+        name
+        for name in sorted(names)
+        if (target / name).is_file()
+        and not (
+            (kept / name).is_file()
+            and filecmp.cmp(target / name, kept / name, shallow=False)
+        )
+    ]
+    if not (differing):
+        return None
+    aside = target / f"{REPLACED_PREFIX}{datetime.now(UTC):%Y%m%dT%H%M%S%fZ}"
+    aside.mkdir(mode=0o700)
+    for name in differing:
+        (aside / name).parent.mkdir(exist_ok=True, parents=True)
+        shutil.copy2(target / name, aside / name)
+    return aside
 
 
 def _socket_groups() -> list[int]:

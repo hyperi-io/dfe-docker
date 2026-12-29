@@ -133,11 +133,11 @@ Filebeat sends to one output at a time, so the choice is where that output point
 - To swap, replace the Elastic output in your own `filebeat.yml` with the `output.logstash` block from [filebeat.yml](filebeat.yml), naming your receiver's address. Your inputs stay as they are.
 - To run alongside, leave the Filebeat that feeds Elastic untouched and start a second one with this config, reading the same files. Each keeps its own registry, so both read every line.
 
-An Elastic Agent integration stamps `data_stream.dataset` itself. A plain Filebeat input or module does not, which is what the `add_fields` processor in [filebeat.yml](filebeat.yml) is for.
+An Elastic Agent integration stamps `data_stream.dataset` itself. A plain Filebeat input or module doesn't, which is what the `add_fields` processor in [filebeat.yml](filebeat.yml) is for.
 
-Shipping from other machines needs `DFE_RECEIVER_BEATS_PORT=5044` in `.env`, `make apply SERVICES=dfe-receiver`, and the name they dial added to the receiver certificate's `subjectAltName`.
+Shipping from other machines needs the name they dial in the receiver certificate's `subjectAltName` and `DFE_RECEIVER_BEATS_PORT=5044` in `.env`. Replace the `DFE_BEATS_TLS_` lines in `env/receiver.env` with the new certificate's, then run `make apply SERVICES=dfe-receiver`.
 
-To tear it down, remove Filebeat and the source, and put the listener back to its defaults. The table and its rows stay until `make clean`.
+To tear it down, remove Filebeat and the source, and put the listener back to its defaults. The table stays until `make clean` and its rows until they pass the retention period.
 
 ```bash
 docker rm -f evaluate-filebeat

@@ -14,6 +14,9 @@ so a second `stack_lock` here stands in for the other program.
 
 import os
 import stat
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -50,6 +53,46 @@ def test_a_lock_file_another_user_made_read_only_can_still_be_taken(
     lock_file.chmod(stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
     with _stack_lock.stack_lock(directory=tmp_path) as held:
         assert held
+
+
+def test_a_killed_wrapper_leaves_the_lock_with_the_command_it_ran(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "scripts").mkdir()
+    wrapper = tmp_path / "scripts" / "_stack_lock.py"
+    wrapper.write_text(
+        Path(_stack_lock.__file__).read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    ready, stop = tmp_path / "ready", tmp_path / "stop"
+    command = (
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        "Path(sys.argv[1]).touch()\n"
+        "while not Path(sys.argv[2]).exists(): time.sleep(0.05)\n"
+    )
+    running = subprocess.Popen(
+        [sys.executable, wrapper, sys.executable, "-c", command, ready, stop]
+    )
+    try:
+        deadline = time.monotonic() + 30
+        while not ready.exists():
+            assert time.monotonic() < deadline, "the command never started"
+            time.sleep(0.05)
+        running.kill()
+        running.wait(timeout=30)
+        with _stack_lock.stack_lock(directory=tmp_path) as held:
+            assert not held
+    finally:
+        stop.touch()
+        running.kill()
+
+    deadline = time.monotonic() + 30
+    while True:
+        with _stack_lock.stack_lock(directory=tmp_path) as held:
+            if held:
+                return
+        assert time.monotonic() < deadline, "the command ended and kept the lock"
+        time.sleep(0.05)
 
 
 def test_children_do_not_inherit_the_lock(

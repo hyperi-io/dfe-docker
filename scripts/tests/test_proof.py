@@ -18,6 +18,7 @@ not own .env, and tests the dfe-engine version the stack pins.
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -26,6 +27,20 @@ import _common
 import _stack_lock
 import proof
 from tool_gate import need_tools
+
+_RUN_STEP = proof.run_step
+# Exits 0 when the process holds a descriptor on the file it is given
+_HOLDS = """
+import os, sys
+wanted = os.stat(sys.argv[1]).st_ino
+for number in range(3, 256):
+    try:
+        if os.fstat(number).st_ino == wanted:
+            sys.exit(0)
+    except OSError:
+        pass
+sys.exit(1)
+"""
 
 
 @pytest.fixture
@@ -297,6 +312,20 @@ def test_every_step_runs_under_the_stack_lock_and_it_is_released_after(
     assert held_during == [True, True]
     with _stack_lock.stack_lock(directory=tmp_path) as free:
         assert free
+
+
+def test_a_step_holds_the_stack_lock_itself(
+    steps: dict, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    lock = str(tmp_path / _stack_lock.LOCK_FILENAME)
+
+    def one_real_step() -> int:
+        argv = [sys.executable, "-c", _HOLDS, lock]
+        return 0 if _RUN_STEP("probe", argv, dict(os.environ)) else 1
+
+    monkeypatch.setattr(proof, "run_proof", one_real_step)
+
+    assert proof.main() == 0
 
 
 @pytest.mark.parametrize(

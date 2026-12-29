@@ -20,7 +20,7 @@ come out the other. Everything else can wait.
 
 - Docker Engine and Docker Compose at the `min_engine` and `min_compose` a release's `quickstart.json` names for the one-line installs. The rest need only the oldest Compose that reads every feature in `COMPOSE_FEATURES` (`scripts/quickstart_json.py`)
 - make, git and Python 3 (standard library only), for a clone. Nothing under "With only Docker" needs them
-- Network access to `ghcr.io/hyperi-io`, where the images are public and pull with no login
+- Network access to `ghcr.io`, Docker Hub and `gcr.io`, with no login for any. `KAFKA_BACKEND=apache` and the `auth` profile also pull from `quay.io`. `make demo` in a clone also fetches from `github.com/hyperi-io`
 - About 2.5 GB of RAM free: that is the default stack at idle. Its memory limits are ceilings, not reservations, see [configuration](configuration.md)
 - 8 GiB of memory for Docker to run the demo, which CI holds the published demo to. Docker Desktop's default is half the host's memory, so a 16 GB laptop has it. On Windows with WSL 2, WSL sets it, to half as well. `memory=` under `[wsl2]` in `%UserProfile%\.wslconfig` changes it
 
@@ -60,11 +60,11 @@ The same image runs the rest, in the same folder:
 | Command | What it does |
 |---|---|
 | `login` | Prints the access summary. With `docker run -t` it prints the admin password as well |
-| `init --upgrade` | Copies the tree again and re-pins the stack, keeping every secret and setting. `--stack X.Y.Z` names the stack. Run the folder's own `demo-stop` first if its demo came from v1.0.19 or older, as [deploying.md](deploying.md#what-an-upgrade-keeps) says. Plain `init` rejects a folder that holds an install |
+| `init --upgrade` | Copies the tree again and re-pins the stack, keeping every secret and setting. `--stack X.Y.Z` names the stack. Run the folder's own `demo-stop` first if its demo is installed, as [deploying.md](deploying.md#what-an-upgrade-keeps) says. Plain `init` rejects a folder that holds an install |
 | `apply` | Rewrites the compose settings after an edit to `.env` or after the console adds or deletes a source. Run `docker compose up -d --remove-orphans` after it |
 | `certs` | Mints the console certificate `DFE_PROXY_TLS=true` needs |
 
-An upgrade you stop puts the folder back as it was. One that was killed is finished by running it again.
+Stopping an upgrade puts the folder back as it was. Run a killed upgrade again to finish it: `.dfe-upgrade-kept/` holds the files it replaced, and a second failure saves newer changes in `.dfe-upgrade-replaced-<time>/`. A running `make demo`, `make ci` or upgrade blocks another upgrade.
 
 Edit settings above the `## BEGIN dfe-docker` block in `.env`. `apply` rewrites the block and `--upgrade` replaces `config/`. `docker compose --profile '*' down` stops everything and `-v` deletes the data.
 
@@ -90,7 +90,7 @@ The volume keeps the login, so a later `up` with neither variable set leaves it 
 
 ## Raising the broker's memory
 
-A published file fixes the broker's memory limit at `8G`. It is a ceiling and not a reservation: the broker's own allocation stays at `1G`. The broker gets the limit less the host's `vm.min_free_kbytes` reserve, so it starts with its full `1G` on a host that reserves up to 7G. A host reserving more leaves it less, and under 512M the broker refuses to start. Its log names the figure as `DFE_BROKER_MEMORY`. Put that figure in `memory` in a file called `broker-memory.yaml` and add the file after the published one on every `up`, or the broker is recreated at `8G`:
+A published file fixes the broker's memory limit at `8G`. It is a ceiling and not a reservation: the broker's own allocation stays at `1G`. The broker gets the limit less the host's `vm.min_free_kbytes` reserve, so it starts with its full `1G` on a host that reserves up to 7G. A host reserving more leaves it less, and under 512M the broker refuses to start. Its log names the `DFE_BROKER_MEMORY` that restores the full `1G`. Put that figure in `memory` in a file called `broker-memory.yaml` and add the file after the published one on every `up`, or the broker is recreated at `8G`:
 
 ```yaml
 services:
@@ -141,8 +141,6 @@ printf 'Authorization: Bearer %s\n' "$(cat .tmp/ingest-token)" |
 ```
 
 A stack has no ingest credential until `make post`, `make events` or `make test-source` makes one, so one from the published files takes the same request without the `Authorization` header. `DFE_POST_ENABLED=false` doesn't remove a credential already made.
-
-`make post` reads the resolved profile and skips on one with no receiver, so if you are not sure which you have, run that instead.
 
 Then look for it. The ClickHouse container holds the password, so it stays off your command line:
 

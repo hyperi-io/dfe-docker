@@ -22,7 +22,7 @@ run it before any compose command -- [deploying.md](deploying.md).
 
 The sections follow [.env.example](../.env.example): stack-wide settings first, then one per component in `docker-compose.yml` order.
 
-`DFE_DATA_ROOT` moves the data volumes onto a host directory, see [secrets and storage](secrets-and-storage.md).
+`DFE_DATA_ROOT` puts the large data volumes under a host directory. Switching an existing stack doesn't migrate its data, see [secrets and storage](secrets-and-storage.md).
 
 ### Image Registry
 
@@ -169,7 +169,7 @@ Compose maps them onto scalo's `version_check.enabled` and `version_check.send_i
 | Variable                                         | Use                                                                                  | Default                                                             |
 |--------------------------------------------------|--------------------------------------------------------------------------------------|---------------------------------------------------------------------|
 | `DFE_SRC_ROOT`                                   | Directory holding your local `dfe-*` checkouts. Set, the build (and `LIVE_UI=1`'s `next dev`) uses those instead of the git cache | unset (git cache)                                 |
-| `DFE_SRC_REMOTE`                                 | Git base URL the managed cache clones component repos from. The demo uses it when the dfe-docker image doesn't hold the replay script for the stack's pin. The published demo file passes it to demo-feed, so credentials in it show in `docker compose config` | `https://github.com/hyperi-io`                                      |
+| `DFE_SRC_REMOTE`                                 | Git base URL the managed cache clones component repos from. Outside a `make dev` stack with `DFE_SRC_ROOT`, the demo also clones the replay script from it: always in a git clone, and in the dfe-docker image when the image doesn't hold the one for the stack's pin. The published demo file passes it to demo-feed, so credentials in it show in `docker compose config` | `https://github.com/hyperi-io`                                      |
 | `DFE_SRC_REF`                                    | Branch, tag or commit the managed cache builds                                       | `main`                                                              |
 | `DFE_SRC_CACHE`                                  | Location of the managed source cache                                                 | `~/.cache/dfe-docker/src`                                           |
 
@@ -204,7 +204,7 @@ Compose maps them onto scalo's `version_check.enabled` and `version_check.send_i
 | `CLICKHOUSE_SECURE`                              | TLS to an external `CLICKHOUSE_HOST` for dfe-engine, dfe-hunt-runner and the connection the engine hands dfe-hyperdx (`https://`), on `true`, `1` or `yes`. The collector and the loader do not read it | `false`                                                             |
 | `CLICKHOUSE_KEEP_FREE_SPACE_BYTES`               | Free disk the bundled ClickHouse keeps. Below it an insert fails with `NOT_ENOUGH_SPACE` rather than fill the disk it shares with the broker. The server stays up. 5 GiB fits a laptop. A host with a large data disk raises it, for example to 21474836480 (20 GiB) | `5368709120` |
 | `CLICKHOUSE_USERNAME`                            | ClickHouse admin username, which only dfe-engine connects as                         | `default`                                                           |
-| `CLICKHOUSE_PASSWORD`                            | ClickHouse admin password, which only dfe-engine connects with                       | generated                                                           |
+| `CLICKHOUSE_PASSWORD`                            | ClickHouse admin password. No other DFE app connects with it                         | generated                                                           |
 | `CLICKHOUSE_KEEPER_PASSWORD`                     | The bundled ClickHouse's embedded Keeper identity, which every znode is created under and which is fixed for the life of the `clickhouse-data` volume. Compose will not start without it | generated                                                           |
 
 ### Kafka
@@ -413,7 +413,7 @@ The collector runs with `create_schema=false`, so it waits on the engine, which 
 
 ### dfe-hyperdx
 
-Every profile declares `hyperdx: true` and `DFE_HYPERDX_ENABLED=false` turns it off, and the console then offers no observability views. It starts `dfe-hyperdx` (API + App), the `dfe-hyperdx-proxy` that fronts both origins, a one-shot `dfe-dashboards` that copies the engine's shipped dashboards into a volume, plus `hyperdx-documentdb`, sharing the always-on ClickHouse. `dfe-dashboards` runs the engine image's dashboards module as root, never `dfe-engine run`, so it needs no config, secrets or database.
+Every profile declares `hyperdx: true`. `DFE_HYPERDX_ENABLED=false` turns it off and the console then offers no observability views. The toggle starts `dfe-hyperdx` (API + App), the `dfe-hyperdx-proxy` that fronts both origins, a one-shot `dfe-dashboards` that copies the engine's shipped dashboards into a volume, plus `hyperdx-documentdb`, and uses the stack's ClickHouse, bundled or external. `dfe-dashboards` runs the engine image's dashboards module as root, never `dfe-engine run`, so it needs no config, secrets or database.
 
 `hyperdx-documentdb` is PostgreSQL with the DocumentDB extensions and the Mongo-wire gateway dfe-hyperdx talks to, in one container, with its usage telemetry to a third party switched off. The gateway serves TLS only, on a certificate the one-shot `hyperdx-documentdb-tls` mints into a volume on first start and renews once it has 30 days left. It runs as root, since a fresh volume lands root-owned, and leaves the pair to uid 1000, which both documentdb-local and dfe-hyperdx run as. dfe-hyperdx gets only the CA that signed it, verifies the gateway against it and logs in with SCRAM-SHA-256.
 

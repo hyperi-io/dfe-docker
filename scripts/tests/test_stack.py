@@ -30,6 +30,7 @@ import pytest
 
 import _common
 import _registry
+import render_dial
 import stack
 from _common import COMPOSE_FILE, COMPOSE_ONE_SHOTS_FILE
 
@@ -956,6 +957,152 @@ def test_a_pin_by_hand_is_on_record_until_it_starts(
         return
     pending = json.loads(path.read_text(encoding="utf-8"))
     assert (pending["source"], pending["target"]) == expected
+
+
+@pytest.mark.parametrize(
+    ("dials", "record", "pinned", "expected"),
+    [
+        pytest.param(
+            ("2.2.0-rc.12",), None, "", ("2.1.0", "2.2.0-rc.12"), id="not-pinned"
+        ),
+        pytest.param(("2.2.0-rc.12",), None, "2.2.0-rc.12", None, id="pinned"),
+        pytest.param(("2.0.0",), None, "", None, id="an-older-stack"),
+        pytest.param(
+            ("2.2.0-rc.12",),
+            ("2.0.0", "2.1.0"),
+            "",
+            ("2.0.0", "2.2.0-rc.12"),
+            id="over-an-unfinished-update",
+        ),
+        pytest.param(
+            ("2.2.0-rc.12",),
+            ("2.0.0", "2.1.0"),
+            "2.2.0-rc.12",
+            None,
+            id="over-an-unfinished-update-then-pinned",
+        ),
+        pytest.param(
+            ("2.30.0", "2.2.0-rc.12"),
+            None,
+            "2.2.0-rc.12",
+            None,
+            id="corrected-by-dial",
+        ),
+        pytest.param(("2.30.0",), None, "2.2.0-rc.12", None, id="corrected-by-the-pin"),
+        pytest.param(
+            ("2.30.0", "2.2.0"), None, "", ("2.1.0", "2.2.0"), id="corrected-not-pinned"
+        ),
+        pytest.param(("2.30.0", "2.1.0"), None, "", None, id="dialled-back"),
+        pytest.param(
+            ("2.30.0", "2.0.5"),
+            ("2.0.0", "2.1.0"),
+            "",
+            ("2.0.0", "2.1.0"),
+            id="dialled-below-an-unfinished-update",
+        ),
+        pytest.param(
+            ("2.30.0", "2.2.0-rc.12"),
+            ("2.0.0", "2.1.0"),
+            "2.2.0-rc.12",
+            None,
+            id="corrected-over-an-unfinished-update",
+        ),
+        pytest.param(
+            ("2.30.0",),
+            ("2.0.0", "2.2.0-rc.13"),
+            "2.2.0-rc.12",
+            ("2.0.0", "2.2.0-rc.13"),
+            id="a-started-stack-stays-the-floor",
+        ),
+    ],
+)
+def test_a_dialled_version_settles_only_once_its_images_are_pinned(
+    anonymous_oras: Path,
+    dotenv: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    dials: tuple[str, ...],
+    record: tuple[str, str] | None,
+    pinned: str,
+    expected: tuple[str, str] | None,
+) -> None:
+    dotenv.write_text("DFE_STACK_VERSION=2.1.0\n", encoding="utf-8")
+    path = dotenv.parent / stack.UPDATE_PENDING_NAME
+    if record is not None:
+        raw = {"attempts": 1, "images": [], "last_try": "2026-01-02T00:00:00+00:00"}
+        raw |= {"source": record[0], "target": record[1]}
+        path.write_text(json.dumps(raw), encoding="utf-8")
+    dial = dotenv.parent / "deployment.yaml"
+    monkeypatch.setattr(render_dial, "DEPLOYMENT_DIAL", dial)
+    monkeypatch.setattr(render_dial, "DOTENV_FILE", dotenv)
+    for key in [key for key in os.environ if key.startswith("DFE_")]:
+        monkeypatch.delenv(key)
+
+    for version in dials:
+        dial.write_text(
+            f"platform: docker-vm\nversion:\n  pin: {version}\n", encoding="utf-8"
+        )
+        assert render_dial.main() == 0
+    if pinned:
+        monkeypatch.setattr(sys, "argv", ["stack.py", pinned])
+        assert stack.main() == 0
+    monkeypatch.setattr(sys, "argv", ["stack.py", "--settled"])
+    assert stack.main() == 0
+
+    if expected is None:
+        assert not path.exists()
+        return
+    pending = json.loads(path.read_text(encoding="utf-8"))
+    assert (pending["source"], pending["target"]) == expected
+
+
+def test_the_dial_moves_no_version_under_a_held_stack_lock(
+    anonymous_oras: Path, dotenv: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dotenv.write_text("DFE_STACK_VERSION=2.1.0\n", encoding="utf-8")
+    dial = dotenv.parent / "deployment.yaml"
+    dial.write_text(
+        "platform: docker-vm\nversion:\n  pin: 2.2.0-rc.12\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(render_dial, "DEPLOYMENT_DIAL", dial)
+    monkeypatch.setattr(render_dial, "DOTENV_FILE", dotenv)
+    for key in [key for key in os.environ if key.startswith("DFE_")]:
+        monkeypatch.delenv(key)
+
+    with stack._stack_lock.stack_lock(directory=dotenv.parent) as held:
+        assert held
+        monkeypatch.delenv(stack._stack_lock.HELD_ENV, raising=False)
+        assert render_dial.main() == 1
+
+    assert dotenv.read_text(encoding="utf-8") == "DFE_STACK_VERSION=2.1.0\n"
+
+
+@pytest.mark.parametrize(
+    ("env", "code"),
+    [
+        pytest.param({}, 1, id="by-hand"),
+        pytest.param({stack._stack_lock.HELD_ENV: "1"}, 0, id="the-holders-own"),
+        pytest.param({stack.UPDATE_RUNNING_ENV: "1"}, 0, id="an-older-updater"),
+    ],
+)
+def test_no_pin_moves_under_a_held_stack_lock(
+    anonymous_oras: Path,
+    dotenv: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    env: dict[str, str],
+    code: int,
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["stack.py", "latest"])
+    before = dotenv.read_text(encoding="utf-8")
+
+    with stack._stack_lock.stack_lock(directory=dotenv.parent) as held:
+        assert held
+        for name in (stack._stack_lock.HELD_ENV, stack.UPDATE_RUNNING_ENV):
+            monkeypatch.delenv(name, raising=False)
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        assert stack.main() == code
+
+    assert (dotenv.read_text(encoding="utf-8") == before) is bool(code)
 
 
 def test_the_kafka_broker_and_its_volume_step_run_one_image():

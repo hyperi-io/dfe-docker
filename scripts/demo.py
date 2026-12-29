@@ -652,6 +652,8 @@ def _drop_foreign_names() -> None:
     """
     created = _recorded()
     named = [f"{KINDS[kind].noun} {n!r}" for kind in NAMED_KINDS for n in created[kind]]
+    # A deleted source's files still wait to be purged by its name
+    named += [f"source {n!r}" for n in created["purge"]]
     if not (named):
         return
     record = _read_record()
@@ -2016,13 +2018,15 @@ def _remove_recorded(*, base: str, token: str) -> bool:
     return not (any(line.startswith("WARNING") for line in lines))
 
 
-def _clean_up_deleted(*, args: argparse.Namespace, base: str, token: str) -> bool:
+def _clean_up_deleted(
+    *, args: argparse.Namespace, base: str, environ: dict[str, str], token: str
+) -> bool:
     """Remove the cursors and archived files of each deleted source, and say whether all went. A source whose cleanup failed stays recorded."""
     if not (_recorded()["purge"]):
         return True
     cursors = _cursor_storage()
     try:
-        _apply(dev=args.dev, environ=dict(os.environ), services=[])
+        _apply(dev=args.dev, environ=environ, services=[])
     except DemoError as error:
         _print(msg=f"WARNING {error}")
         return False
@@ -2043,6 +2047,14 @@ def _clean_up_deleted(*, args: argparse.Namespace, base: str, token: str) -> boo
         if status == 200:
             _print(msg=f"WARNING source {name!r} exists again, so its files are left")
             _forget(item=name, kind="purge")
+            cleaned = False
+            continue
+        # Only a plain "no such source" shows the files are still the demo's
+        if status != 404:
+            _print(
+                msg=f"WARNING source {name!r} could not be looked up (HTTP {status}), "
+                f"so its files are left"
+            )
             cleaned = False
             continue
         if cursors is not None:
@@ -2108,6 +2120,8 @@ def _remove_made(*, args: argparse.Namespace) -> int:
         _print(msg=nothing)
         return 0
     removed = False
+    # As in the install, `make apply` gets the environment from before the .env merge
+    environ = dict(os.environ)
     try:
         _load_env_file(
             component=ENGINE_COMPONENT, keys=(ADMIN_NAME_KEY, ADMIN_PASSWORD_KEY)
@@ -2119,7 +2133,8 @@ def _remove_made(*, args: argparse.Namespace) -> int:
             removed = _remove_recorded(base=base, token=token)
         except DemoError as error:
             _print(msg=f"WARNING not all of the demo was removed, because {error}")
-        removed = _clean_up_deleted(args=args, base=base, token=token) and removed
+        cleaned = _clean_up_deleted(args=args, base=base, environ=environ, token=token)
+        removed = cleaned and removed
     except (*ENGINE_FAULTS, DemoError, SeedError) as error:
         _print(msg=f"WARNING not all of the demo was removed, because {error}")
     left = [repr(n) for items in _recorded().values() for n in items]
