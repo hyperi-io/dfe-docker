@@ -44,6 +44,7 @@ from _common import (  # noqa: E402
     ENGINE_COMPONENT,
     ENV_DIR,
     ENV_TEMPLATE_DIR,
+    SETUP_PASSWORD_KEY,
     _print,
     _rel_path,
     write_dotenv,
@@ -108,7 +109,9 @@ GENERATED_SECRETS = {
         "NEXTAUTH_SECRET": _LEN_KEY,
     },
 }
-_SECRET_LENGTHS = collections.ChainMap(*GENERATED_SECRETS.values())
+# Minted by a published demo's secrets-init alone, so no install's env files hold it
+PUBLISHED_SECRETS = {SETUP_PASSWORD_KEY: _LEN_CREDENTIAL}
+_SECRET_LENGTHS = collections.ChainMap(*GENERATED_SECRETS.values(), PUBLISHED_SECRETS)
 
 # Matches a dotenv assignment: live (`KEY=value`) or a single-hash commented-out
 # setting (`# KEY=value`).

@@ -8,10 +8,14 @@
 
 """The checks on `make demo` that need no stack: its committed Sources and events and the pure steps between the engine, the pins and docker."""
 
+import contextlib
 import functools
 import importlib.util
 import json
 import re
+import threading
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TypedDict
 
@@ -20,7 +24,7 @@ import yaml
 
 import demo
 import demo_seed
-from _common import SOURCE_NAME
+from _common import SETUP_PASSWORD_KEY, SOURCE_NAME
 
 pytestmark = pytest.mark.usefixtures("engine_python_here")
 
@@ -1837,13 +1841,240 @@ class TestDemoSeed:
         assert demo_seed.main(argv=argv) == 1
 
     @pytest.mark.parametrize("password", ["", "  "], ids=["unset", "blank"])
-    def test_needs_the_break_glass_password_to_log_in(
+    def test_needs_the_setup_password_to_log_in(
         self, monkeypatch: pytest.MonkeyPatch, password: str
     ) -> None:
-        monkeypatch.setenv(demo_seed.BREAKGLASS_PASSWORD_KEY, password)
+        monkeypatch.setenv(SETUP_PASSWORD_KEY, password)
 
         with pytest.raises(demo.DemoError, match="is unset"):
             demo_seed._session(base="http://dfe-engine:8000/api/v1")
+
+
+_SETUP_PASSWORD = "setup-password-value"
+_RECOVERY_PASSWORD = "recovery-password-value"
+
+
+class _FakeEngine(ThreadingHTTPServer):
+    """The engine's sign-in, setup-status and recovery routes, answering from what one start would find."""
+
+    def __init__(
+        self,
+        *,
+        accounts: dict[str, str],
+        admin_pending: bool = True,
+        recovery: bool = True,
+        setup_refusal: tuple[int, str] | None = None,
+        breakglass_refusal: int | None = None,
+        make_status: int = 200,
+    ) -> None:
+        super().__init__(("127.0.0.1", 0), _FakeEngineHandler)
+        self.accounts = {"breakglass": _RECOVERY_PASSWORD, **accounts}
+        self.admin_pending = admin_pending
+        self.recovery = recovery
+        self.setup_refusal = setup_refusal
+        self.breakglass_refusal = breakglass_refusal
+        self.make_status = make_status
+        self.seen: list[str] = []
+
+    def answer(self, *, path: str, body: dict, bearer: str) -> tuple[int, dict]:
+        if path == "/auth/setup-status":
+            self.seen.append("setup-status")
+            pending = ["first_user"] if self.admin_pending else []
+            return 200, {"initial_setup": {"pending_steps": pending}}
+        if path == "/auth/recovery/admin":
+            self.seen.append(f"make {body['username']}")
+            if not (self.recovery):
+                return 404, {"code": "not_found"}
+            if bearer != "Bearer breakglass-token":
+                return 403, {"code": "recovery_session_required"}
+            if self.make_status == 200:
+                self.accounts[body["username"]] = body["password"]
+            return self.make_status, {"code": "protected_account"}
+        name = body["username"]
+        self.seen.append(f"login {name}")
+        if name == "breakglass" and self.breakglass_refusal:
+            return self.breakglass_refusal, {"code": "breakglass_disabled"}
+        if name == "demo-setup" and self.setup_refusal:
+            status, detail = self.setup_refusal
+            return status, {"code": "unauthorized", "detail": detail}
+        if self.accounts.get(name) != body["password"]:
+            return 401, {"detail": "Invalid username or password"}
+        reply = {"access_token": f"{name}-token"}
+        if name == "breakglass" and self.recovery:
+            reply["recovery_session"] = True
+        return 200, reply
+
+
+class _FakeEngineHandler(BaseHTTPRequestHandler):
+    server: _FakeEngine
+
+    def log_message(self, *_args: object) -> None:
+        return
+
+    def do_GET(self) -> None:
+        self._reply(body={})
+
+    def do_POST(self) -> None:
+        length = int(self.headers["Content-Length"])
+        self._reply(body=json.loads(self.rfile.read(length)))
+
+    def _reply(self, *, body: dict) -> None:
+        status, answer = self.server.answer(
+            path=self.path, body=body, bearer=self.headers.get("Authorization", "")
+        )
+        data = json.dumps(answer).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+@contextlib.contextmanager
+def _engine(*, engine: _FakeEngine) -> Iterator[str]:
+    """Serve `engine` and give its API base."""
+    threading.Thread(target=engine.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{engine.server_address[1]}"
+    finally:
+        engine.shutdown()
+        engine.server_close()
+
+
+@pytest.fixture
+def minted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The two passwords a seeding container holds."""
+    monkeypatch.setenv(SETUP_PASSWORD_KEY, _SETUP_PASSWORD)
+    monkeypatch.setenv(demo_seed.BREAKGLASS_PASSWORD_KEY, _RECOVERY_PASSWORD)
+
+
+class SignInCase(TypedDict):
+    """What a start finds, the token it seeds with (None for leave it) and the calls it makes."""
+
+    engine: dict
+    token: str | None
+    calls: list[str]
+
+
+_HELD = {"demo-setup": _SETUP_PASSWORD}
+_SIGN_IN_CASES: dict[str, SignInCase] = {
+    "a later start signs in and touches nothing": SignInCase(
+        engine={"accounts": _HELD, "admin_pending": False},
+        token="demo-setup-token",
+        calls=["login demo-setup"],
+    ),
+    "a first start makes the account once": SignInCase(
+        engine={"accounts": {}},
+        token="demo-setup-token",
+        calls=[
+            "login demo-setup",
+            "login breakglass",
+            "setup-status",
+            "make demo-setup",
+            "login demo-setup",
+        ],
+    ),
+    "an engine with no recovery session seeds as break-glass": SignInCase(
+        engine={"accounts": {}, "admin_pending": False, "recovery": False},
+        token="breakglass-token",
+        calls=["login demo-setup", "login breakglass"],
+    ),
+    "so does one that has throttled the unknown name": SignInCase(
+        engine={
+            "accounts": {},
+            "recovery": False,
+            "setup_refusal": (429, "Too many failed sign-ins"),
+        },
+        token="breakglass-token",
+        calls=["login demo-setup", "login breakglass"],
+    ),
+    "a disabled account is left alone": SignInCase(
+        engine={"accounts": _HELD, "setup_refusal": (401, "Account disabled")},
+        token=None,
+        calls=["login demo-setup"],
+    ),
+    "a blocked account is left alone": SignInCase(
+        engine={"accounts": _HELD, "setup_refusal": (401, "Account blocked")},
+        token=None,
+        calls=["login demo-setup"],
+    ),
+    "a changed password is never reset": SignInCase(
+        engine={
+            "accounts": {"demo-setup": "chosen-by-a-person"},
+            "admin_pending": False,
+        },
+        token=None,
+        calls=["login demo-setup", "login breakglass", "setup-status"],
+    ),
+}
+
+
+class SignInRefusalCase(TypedDict):
+    """What a start finds and the refusal it stops on."""
+
+    engine: dict
+    message: str
+
+
+_SIGN_IN_REFUSALS: dict[str, SignInRefusalCase] = {
+    "throttled on an engine with recovery sessions": SignInRefusalCase(
+        engine={"accounts": {}, "setup_refusal": (429, "Too many failed sign-ins")},
+        message="throttled",
+    ),
+    "break-glass turned off": SignInRefusalCase(
+        engine={"accounts": {}, "breakglass_refusal": 403},
+        message="login as 'breakglass' returned HTTP 403",
+    ),
+    "the account route refuses": SignInRefusalCase(
+        engine={"accounts": {}, "make_status": 409},
+        message="making 'demo-setup' returned HTTP 409",
+    ),
+    "an unexpected answer": SignInRefusalCase(
+        engine={"accounts": {}, "setup_refusal": (503, "starting")},
+        message="login as 'demo-setup' returned HTTP 503",
+    ),
+}
+
+
+@pytest.mark.usefixtures("minted")
+class TestDemoSignIn:
+    @pytest.mark.parametrize("case", _SIGN_IN_CASES.values(), ids=_SIGN_IN_CASES)
+    def test_signs_in_as_the_setup_account_and_makes_it_once(
+        self, case: SignInCase
+    ) -> None:
+        engine = _FakeEngine(**case["engine"])
+
+        with _engine(engine=engine) as base:
+            session = demo_seed._session(base=base)
+
+        assert (None if session is None else session.token) == case["token"]
+        assert engine.seen == case["calls"]
+
+    @pytest.mark.parametrize("case", _SIGN_IN_REFUSALS.values(), ids=_SIGN_IN_REFUSALS)
+    def test_stops_on_a_refusal_without_saying_a_password(
+        self, case: SignInRefusalCase
+    ) -> None:
+        engine = _FakeEngine(**case["engine"])
+
+        with _engine(engine=engine) as base, pytest.raises(demo.DemoError) as refused:
+            demo_seed._session(base=base)
+
+        assert case["message"] in str(refused.value)
+        assert _SETUP_PASSWORD not in str(refused.value)
+        assert _RECOVERY_PASSWORD not in str(refused.value)
+
+    @pytest.mark.parametrize("command", ["sources", "console"])
+    def test_a_disabled_account_exits_0_and_seeds_nothing(
+        self, monkeypatch: pytest.MonkeyPatch, command: str
+    ) -> None:
+        engine = _FakeEngine(accounts=_HELD, setup_refusal=(401, "Account disabled"))
+        monkeypatch.setenv("DFE_IN_STACK", "true")
+
+        with _engine(engine=engine) as base:
+            monkeypatch.setattr(demo_seed, "ENGINE_NETWORK_BASE", base)
+            assert demo_seed.main(argv=[command]) == 0
+
+        assert engine.seen == ["login demo-setup"]
 
 
 # The telco pack generator, loaded from beside its events

@@ -13,7 +13,7 @@ The compose files scripts/publish_compose.py writes carry no secret. Their secre
 
   {"consumers": {"<service>": {"gid": 61001, "env": {"NAME": "...@@KEY@@..."}, "files": {"NAME": "@@KEY@@"}}}}
 
-Each @@KEY@@ is a GENERATED_SECRETS key. Its value is minted by init.py's own rule the first time and kept in <root>/.minted/KEY, so a restart reuses it and only `down -v` mints afresh. Each service then gets <root>/<service>/, readable by root and the group the plan names: `env` holds the KEY=value lines its shell wrapper sources. Each `files` name is a file holding the value alone. Every run rewrites those from the minted values.
+Each @@KEY@@ is a GENERATED_SECRETS or PUBLISHED_SECRETS key. Its value is minted by init.py's own rule the first time and kept in <root>/.minted/KEY, so a restart reuses it and only `down -v` mints afresh. Each service then gets <root>/<service>/, readable by root and the group the plan names: `env` holds the KEY=value lines its shell wrapper sources. Each `files` name is a file holding the value alone. Every run rewrites those from the minted values.
 
 The admin login is the one pair a person may choose. DFE_ADMIN_NAME and DFE_ADMIN_PASSWORD, when set and not empty, replace the stored name and password on that run, after the password is checked against what the engine accepts. Unset, the stored values stay. A first run mints the password and names the admin `admin`.
 

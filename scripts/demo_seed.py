@@ -16,7 +16,7 @@ The demo compose file scripts/publish_compose.py writes runs this from the dfe-d
   feed     take the replay script at the tag DFE_TRANSFORM_ELASTIC_VERSION pins, fetching it when the image holds another, and stage it under --feed with the pack's events in place of its fixtures, which the stream replays.
   console  create the pack's dashboards and saved searches, waiting up to CONSOLE_TIMEOUT_SECONDS for dfe-hyperdx to hold the sources they read.
 
-sources and console log in as the break-glass account, because the bootstrap admin keeps its issued password until the person running the demo replaces it. The stack is the demo's own, so every source they touch is one sources created.
+sources and console sign in as `demo-setup`, an admin of the demo's own, because the bootstrap admin keeps its issued password until the person running the demo replaces it. While the engine still asks for a first admin and `demo-setup` can't sign in, the break-glass sign-in makes it through POST /auth/recovery/admin. Once it exists nothing here resets it: a disabled, blocked or re-passworded `demo-setup` leaves the stack as it is, seeds nothing and exits 0. The stack is the demo's own, so every source they touch is one sources created.
 
 Exit codes:
   0  done
@@ -38,17 +38,22 @@ import replay_fetch  # noqa: E402
 from _common import (  # noqa: E402
     FETCHER_SERVICE,
     IN_STACK_KEY,
+    SETUP_ACCOUNT,
+    SETUP_PASSWORD_KEY,
     _print,
     demo_pack_dir,
     demo_pack_names,
     in_stack,
 )
+from _pipeline import problem_code  # noqa: E402
 from _reauth import Session  # noqa: E402
-from post import ENGINE_NETWORK_BASE, _request_token  # noqa: E402
+from post import ENGINE_NETWORK_BASE, _api_post_json  # noqa: E402
 from seed import ENGINE_FAULTS, SeedError  # noqa: E402
 
 BREAKGLASS_USERNAME = "breakglass"
 BREAKGLASS_PASSWORD_KEY = "DFE_ENGINE_AUTH_BREAKGLASS_PASSWORD"
+# The engine's detail for a name it doesn't hold or a password it refuses. A disabled or blocked account is told apart once its password is right
+BAD_CREDENTIALS = "Invalid username or password"
 # dfe-hyperdx holds a source once the engine deploys it
 CONSOLE_TIMEOUT_SECONDS = 600.0
 CONSOLE_INTERVAL_SECONDS = 10.0
@@ -70,24 +75,83 @@ def _loaded(*, root: Path) -> demo.Demo | None:
     return loaded
 
 
-def _session(*, base: str) -> Session:
-    """A session for the break-glass account, the demo's one admin that needs no password change."""
-    password = os.environ.get(BREAKGLASS_PASSWORD_KEY, "").strip()
+def _password(*, key: str) -> str:
+    """The password secrets-init minted under `key`, refused when the container holds none."""
+    password = os.environ.get(key, "").strip()
     if not (password):
-        raise demo.DemoError(
-            f"{BREAKGLASS_PASSWORD_KEY!r} is unset, so the demo cannot log in"
-        )
-    token, status, _ = _request_token(
-        base=base, password=password, username=BREAKGLASS_USERNAME
+        raise demo.DemoError(f"{key!r} is unset, so the demo cannot log in")
+    return password
+
+
+def _sign_in(*, base: str, password: str, username: str) -> tuple[int, dict]:
+    """One sign-in: its status and the reply, empty when the body is not an object."""
+    status, answer = _api_post_json(
+        f"{base}/auth/login", {"password": password, "username": username}
     )
-    if (status != 200) or (not (token)):
-        raise demo.DemoError(f"login as {BREAKGLASS_USERNAME!r} returned HTTP {status}")
-    return Session(password=password, token=token)
+    return status, answer if isinstance(answer, dict) else {}
+
+
+def _session(*, base: str) -> Session | None:
+    """A session for `demo-setup`, made on first use, or None when the stack must be left as it is."""
+    password = _password(key=SETUP_PASSWORD_KEY)
+    status, answer = _sign_in(base=base, password=password, username=SETUP_ACCOUNT)
+    if status == 200:
+        return Session(password=password, token=answer["access_token"])
+    if status == 401 and answer.get("detail") != BAD_CREDENTIALS:
+        _print(
+            msg=f"{SETUP_ACCOUNT!r} can't sign in ({answer.get('detail')}), so nothing was seeded. What an earlier start seeded stays"
+        )
+        return None
+    if status not in (401, 429):
+        raise demo.DemoError(
+            f"login as {SETUP_ACCOUNT!r} returned {problem_code(answer=answer, status=status)}"
+        )
+    refused = status
+    recovery = _password(key=BREAKGLASS_PASSWORD_KEY)
+    status, answer = _sign_in(
+        base=base, password=recovery, username=BREAKGLASS_USERNAME
+    )
+    if status != 200:
+        raise demo.DemoError(
+            f"login as {BREAKGLASS_USERNAME!r} returned {problem_code(answer=answer, status=status)}"
+        )
+    if not (answer.get("recovery_session")):
+        # SHORTCUT: an engine before stack 2.2.7 has no recovery session and break-glass is its admin. This branch goes once no published file pins an older stack
+        return Session(password=recovery, token=answer["access_token"])
+    if refused == 429:
+        raise demo.DemoError(
+            f"sign-ins for {SETUP_ACCOUNT!r} are throttled after failed attempts, so run this again later"
+        )
+    # Any admin of the deployment's own means this is not the first start, and the route below would reset the account
+    if not (demo._first_user_pending(base=base, token="")):
+        _print(
+            msg=f"{SETUP_ACCOUNT!r} can't sign in and the engine already has an admin, so nothing was seeded or reset. What an earlier start seeded stays"
+        )
+        return None
+    status, made = _api_post_json(
+        f"{base}/auth/recovery/admin",
+        {"password": password, "username": SETUP_ACCOUNT},
+        token=answer["access_token"],
+    )
+    if status != 200:
+        raise demo.DemoError(
+            f"making {SETUP_ACCOUNT!r} returned {problem_code(answer=made, status=status)}"
+        )
+    _print(msg=f"made account {SETUP_ACCOUNT!r}, the admin the demo seeds as")
+    status, answer = _sign_in(base=base, password=password, username=SETUP_ACCOUNT)
+    if status != 200:
+        raise demo.DemoError(
+            f"login as {SETUP_ACCOUNT!r} returned {problem_code(answer=answer, status=status)}"
+        )
+    return Session(password=password, token=answer["access_token"])
 
 
 def install_console(*, root: Path) -> None:
     """Create the pack's dashboards and saved searches once dfe-hyperdx holds every source they read."""
-    token = _session(base=ENGINE_NETWORK_BASE).token
+    session = _session(base=ENGINE_NETWORK_BASE)
+    if session is None:
+        return
+    token = session.token
     deadline = time.monotonic() + CONSOLE_TIMEOUT_SECONDS
     while True:
         try:
@@ -109,6 +173,8 @@ def seed_sources(*, root: Path) -> None:
     """Bring every pack source to its file and turn on the syslog listener the intake reads."""
     loaded = _loaded(root=root)
     session = _session(base=ENGINE_NETWORK_BASE)
+    if session is None:
+        return
     token = session.token
     demo._complete_setup(base=ENGINE_NETWORK_BASE, session=session)
     if loaded is None:

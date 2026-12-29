@@ -58,7 +58,7 @@ two random passwords into `env/engine.env` and prints neither.
 
 | Target | What it does |
 |---|---|
-| `make init` | mints `DFE_ENGINE_AUTH_LOCAL_ADMIN_PASSWORD` (the `admin` login) and `DFE_ENGINE_AUTH_BREAKGLASS_PASSWORD` (the `breakglass` recovery login) |
+| `make init` | mints `DFE_ENGINE_AUTH_LOCAL_ADMIN_PASSWORD` (the `admin` login) and `DFE_ENGINE_AUTH_BREAKGLASS_PASSWORD` (the `breakglass` recovery login, which makes or resets one local admin and signs out) |
 | `make up` | starts the pinned stack, runs the self test, then prints the access summary with the login |
 | `make creds` | prints that summary again, any time |
 
