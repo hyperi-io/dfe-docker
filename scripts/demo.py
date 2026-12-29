@@ -15,7 +15,7 @@ A Source the engine lacks is created without its `state`, because a Source creat
 
 The receiver's syslog listener, UDP and TCP on 514, is switched on through the engine and `make apply` recreates what the engine says has to change along with the intake's instance or the fetcher where either is not yet healthy. A fetcher the profile cannot run or the engine cannot set up is skipped with a warning, while an intake or vendor step that fails stops the run.
 
-The generator is dfe-transform-elastic's own replay script and fixtures, read from DFE_SRC_ROOT/dfe-transform-elastic on a `make dev` stack and otherwise taken at the tag DFE_TRANSFORM_ELASTIC_VERSION pins so the lines match the detector that runs. The dfe-docker image holds the tag its stack pins, and any other is fetched shallow. Each vendor's resources/demo/events/<source>/ replaces the fixtures of the package its variant names. It runs detached in a pinned Python container on the stack's network, looping raw syslog at dfe-receiver until `make demo-stop` or `make down` removes it. A second run replaces it.
+The generator is dfe-transform-elastic's own replay script and fixtures, read from DFE_SRC_ROOT/dfe-transform-elastic on a `make dev` stack and otherwise taken at the tag DFE_TRANSFORM_ELASTIC_VERSION pins so the lines match the detector that runs. The dfe-docker image holds the tag its stack pins, and any other is fetched shallow and refused unless it is the commit the pinned image was built from, with its files unchanged. Each vendor's resources/demo/events/<source>/ replaces the fixtures of the package its variant names. It runs detached in a pinned Python container on the stack's network, looping raw syslog at dfe-receiver until `make demo-stop` or `make down` removes it. A second run replaces it.
 
 The run returns once every vendor table has gained rows. It fails, stopping the stream, when one gains none or the generator has exited. A fetcher table with no rows yet only warns, because a fetcher's first poll waits one interval.
 
@@ -27,6 +27,7 @@ Exit codes:
 
 import argparse
 import functools
+import hashlib
 import json
 import os
 import re
@@ -64,9 +65,11 @@ from _common import (  # noqa: E402
     _rel_path,
     _resolved_services,
     in_stack,
+    write_private,
 )
-from _pipeline import clickhouse_url, problem_code  # noqa: E402
+from _pipeline import ch_int, clickhouse_url, problem_code  # noqa: E402
 from _reauth import Session  # noqa: E402
+from _registry import RegistryError  # noqa: E402
 from _sources import hinted_services  # noqa: E402
 from build_dev_images import SRC_REMOTE_DEFAULT  # noqa: E402
 from post import (  # noqa: E402
@@ -92,11 +95,11 @@ from seed import (  # noqa: E402
     SeedError,
     _ensure,
     _name_your_org,
-    _objects,
     _row_count,
     _session,
     deploy_fault,
 )
+from stack import StackError, verify_source  # noqa: E402
 
 DEMO_DIR = REPO_ROOT / "resources" / "demo"
 EVENTS_DIR = DEMO_DIR / "events"
@@ -163,6 +166,8 @@ GENERATOR_INPUTS = ("src/detect", FIXTURES)
 FETCH_ROOT = REPO_ROOT / ".tmp" / "demo"
 # Where the dfe-docker image holds the generator at its stack's transform tag (docker/dfe-docker.Dockerfile)
 BAKED_ROOT = REPO_ROOT / "demo-generator"
+# Under .git, so the record goes when its checkout does
+SOURCE_CHECKED = ".git/dfe-source-checked"
 ARCHIVER_SERVICE = "dfe-archiver"
 # Where dfe-archiver writes (file:// in config/archiver/kafka.yaml), which throwaway containers mount to count, show, prune and purge what it archived
 ARCHIVE_MOUNT = "/var/lib/dfe-archiver/archive"
@@ -188,12 +193,29 @@ CURSOR_STORAGE = (
 ARCHIVE_TOOL = DEMO_DIR / "archive.py"
 ARCHIVE_ROOT = "/a"
 MANIFEST_FILE = DEMO_DIR / "demo.json"
-# The sources this checkout's demo created, which are all the sources `make demo-stop` deletes. It deletes the pack's hunts, rules and console objects only while this record lists one, so `make down` never takes out someone else's object of the same name where no demo ran
+# What this checkout's demo created and has not deleted yet, the only objects `make demo-stop` deletes. Console objects are held by id, because their names are not unique
 INSTALLED_FILE = FETCH_ROOT / "installed.json"
+# `purge` holds the deleted sources whose cursors and archived files are still to go
+RECORD_KINDS = ("dashboards", "hunts", "purge", "rules", "searches", "sources")
+# What an author writes of each object, without the run state the engine adds
+MARKED_KEYS = {
+    "hunts": ("cron", "display_name", "log_buffer", "query", "rules"),
+    "rules": ("created_at", "display_name", "severity", "where_clause"),
+    "sources": ("description", "display_name", "versions"),
+}
+ENGINE_WRITTEN_KEYS = ("source_build", "source_deployment")
+# What tells a rule or hunt the demo sent from another writer's of the same name
+SENT_KEYS = ("cron", "display_name", "severity")
+# Recorded by name, which a later stack can use again. The other kinds are held by id
+NAMED_KINDS = ("hunts", "rules", "sources")
 CONSOLE_DIR = DEMO_DIR / "console"
-# dfe-hyperdx's API as dfe-engine reaches it, which accepts the engine's own token. Everything the pack puts in the console is a plain, deletable object whose name starts with CONSOLE_PREFIX
+# Each kind of console object with its noun, its dfe-hyperdx API route and the page that opens one
+CONSOLE_KINDS = (
+    ("dashboards", "dashboard", "/dashboards", "/dashboards"),
+    ("searches", "saved search", "/saved-search", "/search"),
+)
+# dfe-hyperdx's API as dfe-engine reaches it, which accepts the engine's own token
 HYPERDX_API = "http://dfe-hyperdx:8000"
-CONSOLE_PREFIX = "demo-"
 # Licence texts beside a pack's events, which nothing replays
 EVENTS_LICENSES_DIR = "LICENSES"
 # A pack's hunts and their rules, one create body per file
@@ -216,6 +238,20 @@ with Repo(sys.argv[1]) as repo:
         when = datetime.fromtimestamp(commit.commit_time, UTC).isoformat()
         print(when, commit.id.decode()[:12], commit.message.decode(errors="replace").splitlines()[0])
 """
+# The root commit of the repo dfe-engine keeps its sources, rules and hunts in, which lasts as long as they do
+STORE_ID = """
+import sys
+from dulwich.repo import Repo
+
+with Repo(sys.argv[1]) as repo:
+    try:
+        commit = repo[repo.head()]
+    except KeyError:
+        raise SystemExit(0)
+    while commit.parents:
+        commit = repo[commit.parents[0]]
+    print(commit.id.decode())
+"""
 HYPERDX_SERVICE = "dfe-hyperdx"
 # The generator ends a loop only at --count or --duration, so the stream runs ten years unless removed
 STREAM_SECONDS = 315_360_000
@@ -229,6 +265,14 @@ VERSION_TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 class DemoError(Exception):
     """A step of the demo that could not be done, with what to do about it."""
+
+
+class TakenError(DemoError):
+    """An object the demo did not create already has a name the demo needs."""
+
+
+class ReplacedError(DemoError):
+    """A recorded object that is no longer the one the demo made, so it is left."""
 
 
 class Demo(typing.NamedTuple):
@@ -302,13 +346,16 @@ def _archive_tool(
     )
 
 
-def _archived_objects(*, image: str, sources: list[str]) -> int | None:
-    """How many files the archiver has written for the sources, None when they cannot be counted."""
+def _archived_objects(*, image: str, since: int, sources: list[str]) -> int | None:
+    """How many files the archiver has written for the sources from `since` (epoch ms), None when they cannot be counted."""
     storage = _archive_storage()
     if storage is None:
         return None
+    written = ["--written-since", str(since / 1000)]
     counted = _archive_tool(
-        args=["count", "--sources", ",".join(sources)], image=image, storage=storage
+        args=["count", "--sources", ",".join(sources), *written],
+        image=image,
+        storage=storage,
     )
     try:
         return int(counted.stdout.strip())
@@ -327,11 +374,11 @@ def _archive_report(*, image: str, sources: list[str]) -> str:
     return shown.stdout.strip()
 
 
-def _await_archive(*, image: str, sources: list[str]) -> int | None:
-    """Poll until the archive holds a file for the sources, then return how many it holds, None when it cannot be read."""
+def _await_archive(*, image: str, since: int, sources: list[str]) -> int | None:
+    """Poll until the archiver writes a file for the sources from `since` (epoch ms), then return how many it wrote, None when they cannot be counted."""
     deadline = time.monotonic() + ARCHIVE_TIMEOUT_SECONDS
     while True:
-        now = _archived_objects(image=image, sources=sources)
+        now = _archived_objects(image=image, since=since, sources=sources)
         if (now is None) or (now > 0) or (time.monotonic() >= deadline):
             return now
         time.sleep(LAND_INTERVAL_SECONDS)
@@ -395,78 +442,455 @@ def _hyperdx(
 
 
 def _hyperdx_list(*, path: str, token: str) -> list[dict]:
-    status, answer = _hyperdx(method="GET", path=path, payload=None, token=token)
+    status, answer = _engine_call(
+        call=functools.partial(
+            _hyperdx, method="GET", path=path, payload=None, token=token
+        )
+    )
     if status != 200 or not (isinstance(answer, list)):
         raise DemoError(f"GET {path} on dfe-hyperdx returned HTTP {status}: {answer}")
     return [item for item in answer if isinstance(item, dict)]
 
 
-def _remove_console(*, token: str) -> int:
-    """Delete every dashboard and saved search whose name starts with the demo prefix, and return how many went."""
-    removed = 0
-    for path in ("/dashboards", "/saved-search"):
-        for item in _hyperdx_list(path=path, token=token):
-            name = str(item.get("name", ""))
-            if not (name.startswith(CONSOLE_PREFIX)) or item.get("provisioned"):
-                continue
-            status, answer = _hyperdx(
-                method="DELETE", path=f"{path}/{item['id']}", payload=None, token=token
+def _read_record() -> dict:
+    """The record of what the demo made, empty where there is no file. One that does not parse is refused, so nothing is deleted on its word."""
+    created = {kind: [] for kind in RECORD_KINDS}
+    try:
+        record = json.loads(INSTALLED_FILE.read_text(encoding="utf-8"))
+        held = record["created"]
+        marks = record.get("marks", {})
+        since = record.get("since", {})
+        store = record.get("store", "")
+        parses = (
+            set(held) <= set(RECORD_KINDS)
+            and all(
+                isinstance(items, list) and all(isinstance(i, str) and i for i in items)
+                for items in held.values()
             )
-            if status not in (200, 204, 404):
-                raise DemoError(f"deleting {name!r} returned HTTP {status}: {answer}")
-            removed += 1
-    return removed
+            and all(
+                isinstance(mapping, dict)
+                and all(isinstance(value, str) for value in mapping.values())
+                for mapping in (since, *marks.values())
+            )
+            and isinstance(store, str)
+        )
+    except FileNotFoundError:
+        return {"created": created, "marks": {}, "since": {}, "store": ""}
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        parses = False
+    if not (parses):
+        raise DemoError(
+            f"{_rel_path(path=INSTALLED_FILE)}, the record of what the demo made, "
+            f"does not parse, so nothing it might name is deleted. Delete the demo's "
+            f"objects yourself, then that file"
+        )
+    return {"created": created | held, "marks": marks, "since": since, "store": store}
 
 
-def _install_console(*, console: Path = CONSOLE_DIR, token: str) -> list[str]:
-    """Replace the pack's dashboards and saved searches in the console and return the lines that say where to open them.
+def _recorded() -> dict[str, list[str]]:
+    """What the demo created and has not deleted, by kind."""
+    return _read_record()["created"]
 
-    The files name a source by its name, and tiles that run SQL take the connection of that source.
+
+def _store_id() -> str | None:
+    """What tells this stack's sources, rules and hunts from another's, empty before the engine's first commit and None when it cannot be read."""
+    container = _container(service=ENGINE_SERVICE)
+    if not (container):
+        return None
+    try:
+        result = _docker(
+            args=["exec", container, "python", "-c", STORE_ID, DEPLOY_REPO]
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def _save_record(*, record: dict) -> None:
+    """Replace the record whole, or remove it once it lists nothing."""
+    if not (any(record["created"].values())):
+        INSTALLED_FILE.unlink(missing_ok=True)
+        return
+    record["store"] = record["store"] or _store_id() or ""
+    INSTALLED_FILE.parent.mkdir(exist_ok=True, parents=True)
+    staged = INSTALLED_FILE.with_suffix(".tmp")
+    staged.write_text(json.dumps(record), encoding="utf-8", newline="\n")
+    staged.replace(INSTALLED_FILE)
+
+
+def _record(*, item: str, kind: str, mark: str = "", since: str = "") -> None:
+    """Add one object the demo created to the record, with what tells it from a later object of its name."""
+    record = _read_record()
+    # A record naming no engine object may be left from a stack that is gone
+    if not (any(record["created"][k] for k in (*NAMED_KINDS, "purge"))):
+        record["store"] = ""
+    if item not in record["created"][kind]:
+        record["created"][kind].append(item)
+    if kind == "sources":
+        record["created"]["purge"] = [
+            name for name in record["created"]["purge"] if name != item
+        ]
+    if mark:
+        record["marks"].setdefault(kind, {})[item] = mark
+    if since:
+        # The earliest, so files from a demo source not yet cleaned up still go
+        record["since"].setdefault(item, since)
+    _save_record(record=record)
+
+
+def _forget(*, item: str, kind: str) -> None:
+    """Take one object out of the record."""
+    record = _read_record()
+    created = record["created"]
+    created[kind] = [held for held in created[kind] if held != item]
+    record["marks"].get(kind, {}).pop(item, None)
+    if item not in (*created["sources"], *created["purge"]):
+        record["since"].pop(item, None)
+    _save_record(record=record)
+
+
+def _mark(*, held: dict, kind: str) -> str:
+    """A digest of what an engine object's author wrote, which a different object of the same name does not share."""
+    written = {key: held.get(key) for key in MARKED_KEYS[kind]}
+    versions = written.get("versions")
+    if isinstance(versions, dict):
+        written["versions"] = {
+            version: {k: v for k, v in body.items() if k not in ENGINE_WRITTEN_KEYS}
+            for version, body in versions.items()
+            if isinstance(body, dict)
+        }
+    text = json.dumps(written, sort_keys=True)
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _made_from(*, body: dict, held: dict, kind: str) -> bool:
+    """Whether a held object carries what the demo sent to create it."""
+    if kind == "sources":
+        return not (held_drift(body=body, held=held))
+    return all(held.get(key) == body[key] for key in SENT_KEYS if key in body)
+
+
+def _object_url(*, base: str, kind: str, name: str) -> str:
+    """The engine's route for one source, rule or hunt."""
+    return f"{base}{KINDS[kind].route}/{quote(safe='', string=name)}"
+
+
+def _ours(*, base: str, kind: str, name: str, token: str) -> bool | None:
+    """Whether the engine's object of a recorded name is the one the demo made, None when it holds none."""
+    url = _object_url(base=base, kind=kind, name=name)
+    try:
+        status, held = _api_get_json(token=token, url=url)
+    except ENGINE_FAULTS as error:
+        status, held = 0, str(error)
+    if status == 404:
+        return None
+    if status != 200 or not (isinstance(held, dict)):
+        raise DemoError(f"looking it up got HTTP {status}: {held}")
+    return _marked(held=held, kind=kind, name=name)
+
+
+def _marked(*, held: dict, kind: str, name: str) -> bool:
+    """Whether a held object reads as the one of its name that the demo recorded."""
+    marks = _read_record()["marks"].get(kind, {})
+    return marks.get(name) == _mark(held=held, kind=kind)
+
+
+def _remark(*, base: str, kind: str, name: str, token: str) -> None:
+    """Record how an object the demo made reads now that the demo has written it."""
+    url = _object_url(base=base, kind=kind, name=name)
+    status, held = _engine_call(
+        call=functools.partial(_api_get_json, token=token, url=url)
+    )
+    if status != 200 or not (isinstance(held, dict)):
+        noun = KINDS[kind].noun
+        raise DemoError(
+            f"reading {noun} {name!r} back returned HTTP {status}: {held}. "
+            f"`make demo-stop` leaves it, so delete it yourself"
+        )
+    _record(item=name, kind=kind, mark=_mark(held=held, kind=kind))
+
+
+def _remove_named(
+    *, base: str, kind: str, name: str, timeout: float | None = None, token: str
+) -> str:
+    """Delete one recorded engine object if it is still the one the demo made, and return the line that says what went. One that stays raises."""
+    noun = KINDS[kind].noun
+    ours = _ours(base=base, kind=kind, name=name, token=token)
+    if ours is None:
+        _forget(item=name, kind=kind)
+        return ""
+    if not (ours):
+        # With no mark nothing shows it was replaced, so the name stays recorded
+        if name not in _read_record()["marks"].get(kind, {}):
+            raise DemoError(
+                "the record holds nothing to tell it by. Delete it yourself, or run "
+                "`make demo-stop` from the release that made it"
+            )
+        _forget(item=name, kind=kind)
+        raise ReplacedError(
+            f"{noun} {name!r} is left: it is not as the demo made it. Delete it "
+            f"yourself if you do not want it"
+        )
+    url = _object_url(base=base, kind=kind, name=name)
+    limit = {} if timeout is None else {"timeout": timeout}
+    try:
+        status, answer = _api_delete_json(token=token, url=url, **limit)
+    except ENGINE_FAULTS as error:
+        status, answer = 0, str(error)
+    if status not in (200, 202, 204, 404):
+        raise DemoError(f"deleting it got HTTP {status}: {answer}")
+    if kind == "sources":
+        _record(item=name, kind="purge")
+    _forget(item=name, kind=kind)
+    return f"deleted {noun} {name!r}" if status != 404 else ""
+
+
+def _drop_foreign_names() -> None:
+    """Take out of the record the names another stack's engine held, so nothing here is deleted or reused for sharing one.
+
+    Dashboards and saved searches are held by id, which no other object gets, so they stay.
+    """
+    created = _recorded()
+    named = [f"{KINDS[kind].noun} {n!r}" for kind in NAMED_KINDS for n in created[kind]]
+    if not (named):
+        return
+    record = _read_record()
+    # An engine that keeps no deploy repo history leaves only each object's mark
+    if not (record["store"]):
+        return
+    store = _store_id()
+    if store is None:
+        raise DemoError(
+            f"the {ENGINE_SERVICE!r} deploy repo cannot be read, so whether the demo "
+            f"created {', '.join(named)} in this stack is unknown"
+        )
+    if store == record["store"]:
+        return
+    for kind in (*NAMED_KINDS, "purge"):
+        record["created"][kind] = []
+        record["marks"].pop(kind, None)
+    record["since"] = {}
+    record["store"] = ""
+    _save_record(record=record)
+    _print(
+        msg=f"WARNING the demo's record of {', '.join(named)} is from another stack, "
+        f"so it is dropped and nothing of those names is deleted"
+    )
+
+
+def _record_if_made(
+    *, base: str, body: dict, kind: str, name: str, token: str, since: str = ""
+) -> bool:
+    """Record an object the engine holds as the demo sent it, after its create got no clear answer, and say whether it did. The caller has just seen the engine without it."""
+    url = _object_url(base=base, kind=kind, name=name)
+    status, held = _engine_call(
+        call=functools.partial(_api_get_json, token=token, url=url)
+    )
+    made = (
+        status == 200
+        and isinstance(held, dict)
+        and _made_from(body=body, held=held, kind=kind)
+    )
+    if made:
+        _record(item=name, kind=kind, mark=_mark(held=held, kind=kind), since=since)
+    return made
+
+
+def _taken_console(*, console: Path = CONSOLE_DIR, token: str) -> list[str]:
+    """The pack's dashboards and saved searches whose name belongs to an object the demo did not create."""
+    created = _recorded()
+    taken = []
+    for kind, noun, path, _ in CONSOLE_KINDS:
+        names = {body["name"] for body in _console_files(console=console, kind=kind)}
+        taken += [
+            f"{noun} {item['name']!r}"
+            for item in _hyperdx_list(path=path, token=token)
+            if item.get("name") in names and str(item.get("id")) not in created[kind]
+        ]
+    return taken
+
+
+def _taken_error(*, taken: Sequence[str]) -> TakenError:
+    return TakenError(
+        f"{', '.join(taken)} exists and is not in the demo's record, so the name is "
+        f"taken. If an older release's demo made it, check out that release and run "
+        f"`make demo-stop`. Otherwise rename or delete it. Then run `make demo` again"
+    )
+
+
+def _refuse_taken(*, base: str, sources: Sequence[str], token: str) -> None:
+    """Stop before anything is created when an object the demo did not create has a name the pack needs."""
+    _drop_foreign_names()
+    created = _recorded()
+    loaded = pack_hunts(root=DEMO_DIR)
+    taken = []
+    for kind, names in (
+        ("sources", sources),
+        ("rules", [name for name, _ in loaded.rules]),
+        ("hunts", [name for name, _ in loaded.hunts]),
+    ):
+        noun = KINDS[kind].noun
+        for name in names:
+            url = _object_url(base=base, kind=kind, name=name)
+            status, answer = _engine_call(
+                call=functools.partial(_api_get_json, token=token, url=url)
+            )
+            if status == 200:
+                if name not in created[kind] or not (
+                    _marked(held=answer, kind=kind, name=name)
+                ):
+                    taken.append(f"{noun} {name!r}")
+            elif status != 404:
+                raise DemoError(
+                    f"looking up {noun} {name!r} got HTTP {status}: {answer}"
+                )
+    if HYPERDX_SERVICE in _resolved_services():
+        taken += _taken_console(token=token)
+    if taken:
+        raise _taken_error(taken=taken)
+
+
+def _console_edited(*, item: dict, mark: str) -> bool:
+    """Whether a console object changed after the demo made it."""
+    # Adding an alert to one leaves its `updatedAt` as it was
+    alerts = item.get("alerts") or any(
+        (tile.get("config") or {}).get("alert") for tile in item.get("tiles") or []
+    )
+    return bool(alerts) or item.get("updatedAt") != mark
+
+
+def _remove_console(*, forget_edited: bool = True, token: str) -> list[str]:
+    """Delete the recorded dashboards and saved searches by id, returning how many went, a line per edited one left and a WARNING line per one that stayed."""
+    removed = 0
+    lines = []
+    for kind, noun, path, _ in CONSOLE_KINDS:
+        marks = _read_record()["marks"].get(kind, {})
+        held, unread = {}, ""
+        if any(item in marks for item in _recorded()[kind]):
+            try:
+                listed = _hyperdx_list(path=path, token=token)
+                held = {str(found.get("id")): found for found in listed}
+            except DemoError as error:
+                unread = str(error)
+        for item in _recorded()[kind]:
+            found = held.get(item)
+            if (
+                item in marks
+                and found
+                and _console_edited(item=found, mark=marks[item])
+            ):
+                lines.append(
+                    f"left {noun} {found.get('name')!r}: it was edited since the demo "
+                    f"made it. Delete or rename it before the next `make demo`"
+                )
+                if forget_edited:
+                    _forget(item=item, kind=kind)
+                continue
+            if item in marks and unread:
+                status, answer = 0, unread
+            else:
+                try:
+                    status, answer = _hyperdx(
+                        method="DELETE",
+                        path=f"{path}/{item}",
+                        payload=None,
+                        token=token,
+                    )
+                except ENGINE_FAULTS as error:
+                    status, answer = 0, str(error)
+            if status in (200, 204, 404):
+                _forget(item=item, kind=kind)
+                removed += status != 404
+            else:
+                lines.append(
+                    f"WARNING {noun} {item!r} not removed: deleting it got HTTP {status}: {answer}"
+                )
+    return [f"removed {removed} console dashboard(s) and saved search(es)", *lines]
+
+
+def _create_console(
+    *, body: dict, kind: str, path: str, published: bool, token: str
+) -> dict:
+    """Create one console object and record its id, then return the reply."""
+    try:
+        status, made = _hyperdx(method="POST", path=path, payload=body, token=token)
+    except ENGINE_FAULTS as error:
+        status, made = 0, str(error)
+    if status != 200 or not (isinstance(made, dict)) or not (made.get("id")):
+        if not (published) and (status == 0 or status >= 500):
+            # The caller has just seen no object of this name
+            for item in _hyperdx_list(path=path, token=token):
+                tags = set(item.get("tags") or []) & set(body.get("tags") or [])
+                if item.get("name") == body["name"] and item.get("id") and tags:
+                    mark = str(item.get("updatedAt") or "")
+                    _record(item=str(item["id"]), kind=kind, mark=mark)
+        raise DemoError(
+            f"creating {body['name']!r} with POST {path} returned HTTP {status}: {made}"
+        )
+    if not (published):
+        mark = str(made.get("updatedAt") or "")
+        _record(item=str(made["id"]), kind=kind, mark=mark)
+    return made
+
+
+def _install_console(
+    *, console: Path = CONSOLE_DIR, published: bool = False, token: str
+) -> list[str]:
+    """Put the pack's dashboards and saved searches in the console and return the lines that say where to open them.
+
+    `make demo` replaces the ones it recorded, bar an edited one, which it leaves and links. The published demo keeps no record, so there one that exists is left as it is. The files name a source by its name, and tiles that run SQL take the connection of that source.
     """
     sources = {
         item["name"]: item for item in _hyperdx_list(path="/sources", token=token)
     }
-    _remove_console(token=token)
+    if not (published):
+        lines = _remove_console(forget_edited=False, token=token)[1:]
+        stayed = [line for line in lines if line.startswith("WARNING")]
+        if stayed:
+            raise DemoError("; ".join(stayed))
+        taken = _taken_console(console=console, token=token)
+        if taken:
+            raise _taken_error(taken=taken)
     links = []
-    for kind, path, front in (
-        ("dashboards", "/dashboards", "/dashboards"),
-        ("searches", "/saved-search", "/search"),
-    ):
+    for kind, _, path, front in CONSOLE_KINDS:
+        # What the demo still records after removing is what a person edited
+        edited = set() if published else set(_recorded()[kind])
+        listed = _hyperdx_list(path=path, token=token) if published or edited else []
+        held = {
+            item.get("name"): item
+            for item in listed
+            if item.get("id") and (published or str(item["id"]) in edited)
+        }
         for body in _console_files(console=console, kind=kind):
-            payload = resolve_console(body=body, sources=sources)
-            status, made = _hyperdx(
-                method="POST", path=path, payload=payload, token=token
+            made = held.get(body["name"]) or _create_console(
+                body=resolve_console(body=body, sources=sources),
+                kind=kind,
+                path=path,
+                published=published,
+                token=token,
             )
-            if status != 200 or not (isinstance(made, dict)) or not (made.get("id")):
-                raise DemoError(
-                    f"creating {kind[:-1]} {body['name']!r} returned HTTP {status}: {made}"
-                )
             tail = (
                 "?isLive=true"
                 if kind == "searches" and body["name"].endswith("-live")
                 else ""
             )
             links.append(
-                f"{body['name']}: {_console_url(path=f'{front}/{made['id']}{tail}')}"
+                f"{body['name']}: {_console_url(path=f'{front}/{made["id"]}{tail}')}"
             )
     return links
 
 
 def _delete_source(*, base: str, name: str, token: str) -> None:
-    """Delete one source through the engine, which takes its instance, receiver rule and topics with it. One the engine lacks is already gone."""
-    status, answer = _exec_request(
-        method="DELETE",
-        payload=None,
+    """Delete one source through the engine, which takes its instance, receiver rule and topics with it, and drop it from the record. One the engine lacks is already gone."""
+    line = _remove_named(
+        base=base,
+        kind="sources",
+        name=name,
         timeout=DEPLOY_TIMEOUT_SECONDS,
         token=token,
-        url=_source_url(base=base, name=name),
     )
-    if status not in (200, 202, 404):
-        raise DemoError(
-            f"deleting source {name!r} returned HTTP {status}: {_decoded(raw=answer)}"
-        )
-    if status != 404:
-        _print(msg=f"deleted source {name!r}")
+    if line:
+        _print(msg=line)
 
 
 def _delete_sources(*, base: str, names: Sequence[str], token: str) -> None:
@@ -475,10 +899,10 @@ def _delete_sources(*, base: str, names: Sequence[str], token: str) -> None:
     for name in reversed(names):
         try:
             _delete_source(base=base, name=name, token=token)
-        except DemoError as error:
+        except ReplacedError as error:
             failed.append(str(error))
-        except ENGINE_FAULTS as error:
-            failed.append(f"deleting source {name!r} failed: {error}")
+        except DemoError as error:
+            failed.append(f"source {name!r} not removed: {error}")
     if failed:
         raise DemoError(" and ".join(failed))
 
@@ -504,12 +928,12 @@ def _await_ready(*, instance: str) -> None:
 
 
 def _await_rows(
-    *, before: dict[str, int | None], container: str, vendors: list[str]
+    *, container: str, since: int, tables: list[str], vendors: list[str]
 ) -> dict[str, int | None]:
-    """Poll until every vendor table has gained rows or the generator has exited, then return each table's gain so far, None where it cannot be read."""
+    """Poll until every vendor table has rows loaded from `since` or the generator has exited, then return each table's count of them, None where it cannot be read."""
     deadline = time.monotonic() + LAND_TIMEOUT_SECONDS
     while True:
-        gained = row_gains(before=before, now=_counts(tables=list(before)))
+        gained = _counts(since=since, tables=tables)
         done = all(((gained[table]) or (0)) > 0 for table in vendors)
         if (
             (done)
@@ -669,9 +1093,27 @@ def _container(*, service: str) -> str:
     return ids[0] if result.returncode == 0 and ids else ""
 
 
-def _counts(*, tables: list[str]) -> dict[str, int | None]:
-    """The rows in each table, None for a table that cannot be read."""
-    return {table: _row_count(source=table) for table in tables}
+def _clock() -> int:
+    """ClickHouse's time in epoch milliseconds, which tells this run's rows and files from older ones."""
+    now = ch_int(sql="SELECT toUnixTimestamp64Milli(now64(3))")
+    if now is None:
+        raise DemoError(
+            f"ClickHouse at {clickhouse_url()!r} did not answer with its time, so this "
+            f"run's rows can't be told from older ones. CLICKHOUSE_URL names the address "
+            f"to reach it at"
+        )
+    return now
+
+
+def _counts(*, since: int | None = None, tables: list[str]) -> dict[str, int | None]:
+    """The rows in each table, only those loaded from `since` (epoch ms) when it is given, None for a table that cannot be read."""
+    if since is None:
+        return {table: _row_count(source=table) for table in tables}
+    loaded = f"WHERE _timestamp_load >= fromUnixTimestamp64Milli({since})"
+    return {
+        table: ch_int(sql=f"SELECT count() FROM {TARGET_DB}.`{table}` {loaded}")
+        for table in tables
+    }
 
 
 def _complete_setup(*, base: str, session: Session) -> None:
@@ -729,17 +1171,38 @@ def _create_unheld_account(*, base: str, body: dict, session: Session) -> None:
         )
 
 
-def _create(*, base: str, body: dict, token: str) -> dict:
-    """Create one source from its file, then return the reply."""
+def _create(*, base: str, body: dict, published: bool = False, token: str) -> dict:
+    """Create one source from its file and record it, then return the reply."""
     name = body["source"]
-    status, created = _api_post_json(
-        payload=create_body(body=body), token=token, url=f"{base}/sources"
+    # The archiver takes every source's topic, whatever its file says of `archive`
+    since = str(time.time()) if ARCHIVER_SERVICE in _resolved_services() else ""
+    looked_up = functools.partial(
+        _record_if_made,
+        base=base,
+        body=body,
+        kind="sources",
+        name=name,
+        since=since,
+        token=token,
     )
+    try:
+        status, created = _api_post_json(
+            payload=create_body(body=body), token=token, url=f"{base}/sources"
+        )
+    except ENGINE_FAULTS:
+        if not (published):
+            looked_up()
+        raise
     if status not in (201, 202):
+        if status >= 500 and not (published):
+            looked_up()
         raise DemoError(
             f"creating source {name!r} returned HTTP {status}: {created}"
             f"{_conflict_hint(answer=created, status=status)}"
         )
+    if not (published):
+        _record(item=name, kind="sources", since=since)
+        _remark(base=base, kind="sources", name=name, token=token)
     _print(msg=f"created source {name!r}")
     return created
 
@@ -782,11 +1245,13 @@ def _docker(
 
 
 def _engine_call(
-    *, call: typing.Callable[[], tuple[int, typing.Any]]
+    *,
+    call: typing.Callable[[], tuple[int, typing.Any]],
+    faults: list[int] | None = None,
 ) -> tuple[int, typing.Any]:
     """Run one engine call again while it answers 5xx or not at all, until HUNT_INSTALL_TIMEOUT_SECONDS passes.
 
-    Returns the last (status, answer), with status 0 and the fault as the answer when the engine never answered.
+    Returns the last (status, answer), with status 0 and the fault as the answer when the engine never answered. The status of each try that got a 5xx or no answer is added to `faults`.
     """
     deadline = time.monotonic() + HUNT_INSTALL_TIMEOUT_SECONDS
     while True:
@@ -796,6 +1261,8 @@ def _engine_call(
             status, answer = 0, str(error)
         if status != 0 and status < 500:
             return status, answer
+        if faults is not None:
+            faults.append(status)
         if time.monotonic() >= deadline:
             return status, answer
         time.sleep(HUNT_INSTALL_INTERVAL_SECONDS)
@@ -823,7 +1290,12 @@ def _engine_python(*, code: str, stdin: str) -> subprocess.CompletedProcess:
 
 
 def _ensure_fetchers(
-    *, base: str, fetchers: list[dict], per_source_apps: list[str], token: str
+    *,
+    base: str,
+    fetchers: list[dict],
+    per_source_apps: list[str],
+    published: bool = False,
+    token: str,
 ) -> tuple[list[dict], list[dict]]:
     """Bring each fetcher source to its file, warning for and skipping one that cannot be, then return the ones set up and the engine's replies."""
     if fetchers and (FETCHER_SERVICE not in per_source_apps):
@@ -837,24 +1309,49 @@ def _ensure_fetchers(
     replies = []
     for body in fetchers:
         try:
-            replies += _ensure_source(base=base, body=body, token=token)
-        except DemoError as error:
+            replies += _ensure_source(
+                base=base, body=body, published=published, token=token
+            )
+        except TakenError:
+            raise
+        except (*ENGINE_FAULTS, DemoError) as error:
             _print(msg=f"WARNING fetcher source {body['source']!r} is skipped: {error}")
             continue
         kept.append(body)
     return kept, replies
 
 
-def _ensure_source(*, base: str, body: dict, token: str) -> list[dict]:
-    """Bring one source to what its file defines, created or updated, deployed and in its `state`, then return the engine's replies."""
+def _ensure_source(
+    *, base: str, body: dict, published: bool = False, token: str
+) -> list[dict]:
+    """Bring one source to what its file defines, created or updated, deployed and in its `state`, then return the engine's replies.
+
+    `make demo` refuses a source of that name it did not create. The published demo keeps no record, so there one that is already held is left as it is.
+    """
     name = body["source"]
     held = _stored(base=base, name=name, token=token)
+    drift = [] if held is None else held_drift(body=body, held=held)
+    if held is not None and published:
+        if drift:
+            _print(
+                msg=f"WARNING source {name!r} differs from the demo's in "
+                f"{', '.join(map(repr, drift))}, so it is left as it is"
+            )
+        elif not (_current_deployed(held=held)):
+            _print(msg=f"WARNING source {name!r} is not deployed and is left as it is")
+        return []
+    if held is not None and (
+        name not in _recorded()["sources"]
+        or not (_marked(held=held, kind="sources", name=name))
+    ):
+        raise _taken_error(taken=[f"source {name!r}"])
     replies = []
     for step in ensure_steps(body=body, held=held):
         if step == "create":
-            replies.append(_create(base=base, body=body, token=token))
+            replies.append(
+                _create(base=base, body=body, published=published, token=token)
+            )
         elif step == "update":
-            drift = held_drift(body=body, held=held or {})
             replies.append(_update(base=base, body=body, drift=drift, token=token))
         elif step == "deploy":
             replies.append(_deploy(base=base, name=name, token=token))
@@ -862,13 +1359,15 @@ def _ensure_source(*, base: str, body: dict, token: str) -> list[dict]:
             replies.append(
                 _set_state(base=base, name=name, state=_state(body=body), token=token)
             )
+    if replies and not (published):
+        _remark(base=base, kind="sources", name=name, token=token)
     return replies
 
 
-def _fetch_generator(*, generator: str, root: Path = FETCH_ROOT, tag: str) -> Path:
+def _fetch_generator(*, generator: str, root: Path, tag: str) -> Path:
     """A shallow sparse checkout of dfe-transform-elastic at tag under root, holding the generator and its inputs."""
     checkout = root / f"{TRANSFORM_REPO}-{tag}"
-    if (checkout / generator).is_file():
+    if not (_missing_parts(checkout=checkout, generator=generator)):
         return checkout
     shutil.rmtree(ignore_errors=True, path=checkout)
     checkout.parent.mkdir(exist_ok=True, parents=True)
@@ -890,6 +1389,51 @@ def _fetch_generator(*, generator: str, root: Path = FETCH_ROOT, tag: str) -> Pa
     )
     paths = [str(Path(generator).parent), *GENERATOR_INPUTS]
     _run_git(args=["-C", str(checkout), "sparse-checkout", "set", *paths])
+    return checkout
+
+
+def _missing_parts(*, checkout: Path, generator: str) -> list[str]:
+    """The generator and its inputs that checkout lacks."""
+    return [
+        part
+        for part in (generator, *GENERATOR_INPUTS)
+        if not ((checkout / part).exists())
+    ]
+
+
+def _checked_generator(*, generator: str, tag: str) -> Path:
+    """The checkout fetched at tag, refused unless its commit is the one the pinned image was built from and its files match that commit. The pin and commit that pass are recorded, so a reuse of both asks no registry."""
+    pin = os.environ.get(TRANSFORM_VERSION_KEY, "").strip().strip("'\"")
+    if not (pin.partition("@")[2]):
+        raise DemoError(
+            f"{TRANSFORM_VERSION_KEY} pins {tag!r} with no digest, so a fetched replay "
+            f"script can't be checked against its image. Run `make stack` to pin one, or "
+            f"run your own checkout with `make dev` and DFE_SRC_ROOT"
+        )
+    checkout = _fetch_generator(generator=generator, root=FETCH_ROOT, tag=tag)
+    record = checkout / SOURCE_CHECKED
+    checked = False
+    try:
+        head = ["-C", str(checkout), "rev-parse", "HEAD"]
+        if not (
+            record.is_file()
+            and record.read_text(encoding="utf-8") == f"{pin} {_run_git(args=head)}"
+        ):
+            verify_source(checkout=str(checkout), key=TRANSFORM_VERSION_KEY, pin=pin)
+            record.write_text(f"{pin} {_run_git(args=head)}", encoding="utf-8")
+        checked = True
+    except (RegistryError, StackError) as error:
+        raise DemoError(str(error)) from error
+    finally:
+        # The next run reuses a checkout it finds, so one at an unchecked commit can't stay
+        if not (checked):
+            shutil.rmtree(checkout)
+    status = ["status", "--porcelain", "--untracked-files=all"]
+    if changed := _run_git(args=["-C", str(checkout), *status]):
+        raise DemoError(
+            f"{str(checkout)!r} differs from the commit that was checked, so it isn't "
+            f"run. Move it elsewhere and a clean copy is fetched:\n{changed}"
+        )
     return checkout
 
 
@@ -918,9 +1462,14 @@ def _first_event(*, events: Path) -> dict | None:
 def _first_user_pending(*, base: str, token: str) -> bool:
     """Whether the engine's first-run setup still asks for a system admin of the deployment's own."""
     status, answer = _api_get_json(token=token, url=f"{base}/auth/setup-status")
-    if status != 200 or not (isinstance(answer, dict)):
-        raise DemoError(f"GET '/auth/setup-status' returned HTTP {status}")
-    return "first_user" in answer["initial_setup"]["pending_steps"]
+    setup = answer.get("initial_setup") if isinstance(answer, dict) else None
+    pending = setup.get("pending_steps") if isinstance(setup, dict) else None
+    if status != 200 or not (isinstance(pending, list)):
+        raise DemoError(
+            f"GET '/auth/setup-status' returned HTTP {status} and no list of pending "
+            f"setup steps: {answer}. Check the engine's log, then run the demo again"
+        )
+    return "first_user" in pending
 
 
 def _generator_output(*, container: str) -> str:
@@ -1006,15 +1555,18 @@ def _network(*, service: str) -> str:
 def _outcome(
     *,
     archive: tuple[list[str], str],
-    before: dict[str, int | None],
     container: str,
     fetchers: list[dict],
     instance: str,
+    since: int,
+    tables: list[str],
     vendors: list[str],
 ) -> int:
     """Wait for the vendor rows and the archived files, report every table and return the demo's exit code."""
     archiving, image = archive
-    gained = _await_rows(before=before, container=container, vendors=vendors)
+    gained = _await_rows(
+        container=container, since=since, tables=tables, vendors=vendors
+    )
     for table, rows in gained.items():
         shown = "cannot be read" if rows is None else f"+{rows} rows"
         _print(msg=f"  {TARGET_DB}.{table}: {shown}")
@@ -1035,7 +1587,7 @@ def _outcome(
     )
     archived = None
     if archiving and not ((empty) or (unread)):
-        archived = _await_archive(image=image, sources=archiving)
+        archived = _await_archive(image=image, since=since, sources=archiving)
         _print(
             msg=f"  {ARCHIVER_SERVICE} archive of {', '.join(archiving)}: "
             f"{'unreadable' if archived is None else f'{archived} files'}"
@@ -1133,13 +1685,13 @@ def _resolve_generator(*, dev: bool, generator: str) -> Path:
                 f"{TRANSFORM_VERSION_KEY!r} names no version. Run `make stack` to pin one"
             )
         checkout = BAKED_ROOT / f"{TRANSFORM_REPO}-{tag}"
-        if not ((checkout / generator).is_file()):
-            checkout = _fetch_generator(generator=generator, tag=tag)
-    if not ((checkout / generator).is_file()):
+        if _missing_parts(checkout=checkout, generator=generator):
+            checkout = _checked_generator(generator=generator, tag=tag)
+    if missing := _missing_parts(checkout=checkout, generator=generator):
         raise DemoError(
-            f"{str(checkout)!r} has no {generator!r}: the {TRANSFORM_APP} it holds "
-            f"predates agentless mode, which ships with the generator. Pin a release "
-            f"that has both or set DFE_SRC_ROOT to a checkout that does"
+            f"{str(checkout)!r} has no {', '.join(missing)}: the {TRANSFORM_APP} it "
+            f"holds predates agentless mode, which ships with the generator. Pin a "
+            f"release that has them or set DFE_SRC_ROOT to a checkout that does"
         )
     return checkout
 
@@ -1162,10 +1714,6 @@ def _role(*, body: dict) -> str:
 def _run(*, args: argparse.Namespace) -> int:
     """Install the demo pack on the running stack and return the exit code. A pack that does not install whole is removed again."""
     manifest = _read_manifest(path=MANIFEST_FILE)
-    INSTALLED_FILE.parent.mkdir(exist_ok=True, parents=True)
-    INSTALLED_FILE.write_text(
-        json.dumps({"sources": manifest["sources"]}), encoding="utf-8"
-    )
     try:
         code = _install(args=args, manifest=manifest)
     except (*ENGINE_FAULTS, DemoError, SeedError) as error:
@@ -1173,12 +1721,14 @@ def _run(*, args: argparse.Namespace) -> int:
         code = 1
     if code != 0:
         _print(msg="removing what the demo put in, so no part of it is left behind")
-        _remove_pack(args=args, manifest=manifest)
+        _remove_pack(args=args)
     return code
 
 
 def _install(*, args: argparse.Namespace, manifest: dict) -> int:
     """Create every source of the pack, start the stream and the pruner and wait for the rows and archived files."""
+    # A record that does not parse stops the install before anything is written
+    _recorded()
     environ = dict(os.environ)
     _load_env_file(
         component=ENGINE_COMPONENT, keys=(ADMIN_NAME_KEY, ADMIN_PASSWORD_KEY)
@@ -1219,6 +1769,10 @@ def _install(*, args: argparse.Namespace, manifest: dict) -> int:
     base = _engine_base()
     session = _session(base=base)
     token = session.token
+    wanted = [*demo.vendors, demo.intake]
+    if FETCHER_SERVICE in per_source_apps:
+        wanted += demo.fetchers
+    _refuse_taken(base=base, sources=[body["source"] for body in wanted], token=token)
     _complete_setup(base=base, session=session)
     replies = []
     for body in [*demo.vendors, demo.intake]:
@@ -1264,18 +1818,21 @@ def _install(*, args: argparse.Namespace, manifest: dict) -> int:
     vendors = [body["source"] for body in demo.vendors]
     # Lines no detector claims land in the intake's own table, while main is shown to prove none went there
     tables = [*vendors, demo.intake["source"], TARGET_TABLE]
-    # A previous run's stream stops before the count, though lines it already sent can still land after it
-    _stop_stream(container=args.container)
-    before = _counts(tables=tables)
+    # A previous run's stream stops before the clock is read, though lines it already sent can still land after it
+    if not _stop_stream(container=args.container):
+        raise DemoError(f"the stream cannot start while {args.container!r} is there")
+    started = _clock()
     archiving = [
         body["source"] for body in [*demo.vendors, demo.intake] if body.get("archive")
     ]
     storage = _archive_storage() if archiving else None
-    if storage is not None:
+    since = _read_record()["since"]
+    if storage is not None and since:
         _start_pruner(
             archive=manifest["archive"],
             container=args.pruner,
             image=args.image,
+            since=since,
             storage=storage,
         )
     feed = stage_feed(
@@ -1307,10 +1864,11 @@ def _install(*, args: argparse.Namespace, manifest: dict) -> int:
         )
     return _outcome(
         archive=(archiving, args.image),
-        before=before,
         container=args.container,
         fetchers=fetchers,
         instance=instance,
+        since=started,
+        tables=tables,
         vendors=vendors,
     )
 
@@ -1356,15 +1914,6 @@ def _read_manifest(*, path: Path) -> dict:
     return manifest
 
 
-def _installed_sources(*, manifest: dict) -> list[str]:
-    """The pack's sources this checkout's demo installed, none when it never ran here."""
-    try:
-        recorded = json.loads(INSTALLED_FILE.read_text(encoding="utf-8"))["sources"]
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError):
-        return []
-    return [name for name in manifest["sources"] if name in recorded]
-
-
 def _keep_engine_evidence(*, kept: Path) -> None:
     """Add the engine's timestamped log and its deploy repo's history to a failure copy, which say what wrote the instance index and when."""
     try:
@@ -1383,9 +1932,7 @@ def _keep_engine_evidence(*, kept: Path) -> None:
             ),
         ):
             result = _docker(args=args)
-            (kept / name).write_text(
-                result.stdout + result.stderr, encoding="utf-8", newline="\n"
-            )
+            write_private(path=kept / name, text=result.stdout + result.stderr)
     except (OSError, subprocess.SubprocessError) as error:
         _print(msg=f"WARNING could not keep the engine's log and history: {error}")
 
@@ -1425,106 +1972,171 @@ def _keep_failure_files() -> None:
     _keep_engine_evidence(kept=kept)
 
 
-def _remove_pack(*, args: argparse.Namespace, manifest: dict) -> None:
-    """Take what the demo put in out again: the stream, the pruner, the hunts and rules, the sources, the console objects, the cursors and the archived objects. A step that cannot be done warns, and the rest still run.
+def _remove_cursors(
+    *, image: str, names: Sequence[str], storage: str
+) -> subprocess.CompletedProcess:
+    """Remove the named sources' fetcher cursors, whose files are `<instance_id>.<source>...` with the app name as the id."""
+    return _docker(
+        args=[
+            "run",
+            "--rm",
+            "--volume",
+            f"{storage}:/c",
+            image,
+            "python3",
+            "-I",
+            "-c",
+            CURSOR_REMOVER,
+            FETCHER_SERVICE,
+            *names,
+        ]
+    )
 
-    The setup org and the accounts stay, because without the org and an admin the console opens on its setup wizard.
-    """
-    manifest = {**manifest, "sources": _installed_sources(manifest=manifest)}
-    # `_run` writes the record before it creates anything, so it also covers an install that failed part way
-    installed = bool(manifest["sources"])
-    stayed = False
-    _stop_stream(container=args.container)
-    _stop_stream(container=args.pruner)
-    cursors = _cursor_storage()
+
+def _remove_recorded(*, base: str, token: str) -> bool:
+    """Delete the engine and console objects the record lists, and say whether every one went."""
+    lines = remove_hunts(base=base, token=token)
+    created = _recorded()
+    if created["dashboards"] or created["searches"]:
+        lines += _remove_console(token=token)
+    for line in lines:
+        _print(msg=line)
     # A running transform recreates deleted topics, a fetcher won't
-    for name in manifest["sources"]:
-        running = _container(
+    for name in _recorded()["sources"]:
+        try:
+            ours = _ours(base=base, kind="sources", name=name, token=token)
+        except DemoError:
+            continue
+        running = ours and _container(
             service=instances.service_name(instance=name, service=TRANSFORM_APP)
         )
         if running:
             _docker(args=["rm", "--force", running])
-    deleted = False
-    if not (_container(service=ENGINE_SERVICE)):
-        _print(msg="no engine container runs, so there are no sources to remove")
-    else:
-        try:
-            _load_env_file(
-                component=ENGINE_COMPONENT, keys=(ADMIN_NAME_KEY, ADMIN_PASSWORD_KEY)
-            )
-            _load_dotenv()
-            base = _engine_base()
-            token = _session(base=base).token
-            if installed:
-                try:
-                    lines = remove_hunts(base=base, root=DEMO_DIR, token=token)
-                except DemoError as error:
-                    lines = [
-                        f"WARNING the demo's hunts and rules were not removed: {error}"
-                    ]
-                for line in lines:
-                    _print(msg=line)
-                stayed = any(line.startswith("WARNING") for line in lines)
-            if installed and _container(service=HYPERDX_SERVICE):
-                try:
-                    _print(
-                        msg=f"removed {_remove_console(token=token)} console dashboard(s) and saved search(es)"
-                    )
-                except (*ENGINE_FAULTS, DemoError) as error:
-                    stayed = True
-                    _print(
-                        msg=f"WARNING the demo's console objects were not all removed, because {error}. "
-                        f"Run `make demo-stop` again"
-                    )
-            _delete_sources(base=base, names=manifest["sources"], token=token)
-            deleted = True
-        except (*ENGINE_FAULTS, DemoError, SeedError) as error:
+    _delete_sources(base=base, names=_recorded()["sources"], token=token)
+    return not (any(line.startswith("WARNING") for line in lines))
+
+
+def _clean_up_deleted(*, args: argparse.Namespace, base: str, token: str) -> bool:
+    """Remove the cursors and archived files of each deleted source, and say whether all went. A source whose cleanup failed stays recorded."""
+    if not (_recorded()["purge"]):
+        return True
+    cursors = _cursor_storage()
+    try:
+        _apply(dev=args.dev, environ=dict(os.environ), services=[])
+    except DemoError as error:
+        _print(msg=f"WARNING {error}")
+        return False
+    archive = _archive_storage()
+    cleaned = True
+    if archive is not None and _read_record()["since"]:
+        # It writes the batch it holds as it stops, which a purge would otherwise miss
+        restarted = _docker(args=["restart", _container(service=ARCHIVER_SERVICE)])
+        if restarted.returncode != 0:
             _print(
-                msg=f"WARNING the demo's sources were not all removed, because {error}. "
-                f"Fix what that names, then run `make demo-stop` again"
+                msg=f"WARNING {ARCHIVER_SERVICE!r} did not restart, so it may still "
+                f"write archived files: {restarted.stderr.strip()}"
             )
-    if deleted:
-        try:
-            _apply(dev=args.dev, environ=dict(os.environ), services=[])
-        except DemoError as error:
-            _print(msg=f"WARNING {error}")
-        if stayed:
-            _print(
-                msg="WARNING run `make demo-stop` again to remove what the warnings above name"
-            )
-        else:
-            INSTALLED_FILE.unlink(missing_ok=True)
+            return False
+    for name in _recorded()["purge"]:
+        since = _read_record()["since"].get(name)
+        status, _ = _api_get_json(token=token, url=_source_url(base=base, name=name))
+        if status == 200:
+            _print(msg=f"WARNING source {name!r} exists again, so its files are left")
+            _forget(item=name, kind="purge")
+            cleaned = False
+            continue
         if cursors is not None:
-            # Files are `<instance_id>.<source>...`, the id is the app name
-            _docker(
-                args=[
-                    "run",
-                    "--rm",
-                    "--volume",
-                    f"{cursors}:/c",
-                    args.image,
-                    "python3",
-                    "-I",
-                    "-c",
-                    CURSOR_REMOVER,
-                    FETCHER_SERVICE,
-                    *manifest["sources"],
-                ]
+            removed = _remove_cursors(image=args.image, names=[name], storage=cursors)
+            if removed.returncode != 0:
+                _print(
+                    msg=f"WARNING cursors of {name!r} left: {removed.stderr.strip()}"
+                )
+                cleaned = False
+                continue
+        if since:
+            if archive is None:
+                _print(
+                    msg=f"WARNING archived files of {name!r} left: {ARCHIVER_SERVICE!r} "
+                    f"is not running"
+                )
+                cleaned = False
+                continue
+            purged = _archive_tool(
+                args=["purge", "--sources", name, "--since", f"{name}={since}"],
+                image=args.image,
+                storage=archive,
+                write=True,
             )
-    storage = _archive_storage()
-    if storage is not None:
-        purged = _archive_tool(
-            args=["purge", "--sources", ",".join(manifest["archive"]["sources"])],
-            image=args.image,
-            storage=storage,
-            write=True,
+            if purged.returncode != 0:
+                _print(
+                    msg=f"WARNING archived files of {name!r} left: {purged.stderr.strip()}"
+                )
+                cleaned = False
+                continue
+            _print(msg=f"removed {purged.stdout.strip() or 0} archived file(s)")
+        _forget(item=name, kind="purge")
+    return cleaned
+
+
+def _remove_pack(*, args: argparse.Namespace) -> int:
+    """Take what the demo put in out again: the stream, the pruner and what the record lists, with the cursors and archived files of its sources. A step that cannot be done warns, the rest still run and the exit code is 1.
+
+    The setup org and the accounts stay, because without the org and an admin the console opens on its setup wizard.
+    """
+    stopped = [_stop_stream(container=name) for name in (args.container, args.pruner)]
+    code = _remove_made(args=args)
+    return code if all(stopped) else 1
+
+
+def _remove_made(*, args: argparse.Namespace) -> int:
+    """Delete what the record lists with the cursors and archived files of its sources, and return the exit code."""
+    nothing = "the demo has no sources, hunts, rules or console objects to remove"
+    try:
+        created = _recorded()
+        if not (any(created.values())):
+            _print(msg=nothing)
+            return 0
+        if not (_container(service=ENGINE_SERVICE)):
+            names = ", ".join(repr(n) for items in created.values() for n in items)
+            _print(msg=f"WARNING no engine container runs, so these stay: {names}")
+            return 1
+        _drop_foreign_names()
+    except DemoError as error:
+        _print(msg=f"WARNING nothing in the engine was removed, because {error}")
+        return 1
+    if not (any(_recorded().values())):
+        _print(msg=nothing)
+        return 0
+    removed = False
+    try:
+        _load_env_file(
+            component=ENGINE_COMPONENT, keys=(ADMIN_NAME_KEY, ADMIN_PASSWORD_KEY)
         )
-        _print(msg=f"removed {purged.stdout.strip() or 0} archived file(s)")
+        _load_dotenv()
+        base = _engine_base()
+        token = _session(base=base).token
+        try:
+            removed = _remove_recorded(base=base, token=token)
+        except DemoError as error:
+            _print(msg=f"WARNING not all of the demo was removed, because {error}")
+        removed = _clean_up_deleted(args=args, base=base, token=token) and removed
+    except (*ENGINE_FAULTS, DemoError, SeedError) as error:
+        _print(msg=f"WARNING not all of the demo was removed, because {error}")
+    left = [repr(n) for items in _recorded().values() for n in items]
+    if left:
+        _print(
+            msg=f"WARNING part of the demo is still in the stack: {', '.join(left)}. Fix "
+            f"what the warnings above name, then run `make demo-stop` again"
+        )
+    return 0 if removed and not (left) else 1
 
 
-def _start_pruner(*, archive: dict, container: str, image: str, storage: str) -> None:
+def _start_pruner(
+    *, archive: dict, container: str, image: str, since: dict[str, str], storage: str
+) -> None:
     """Run the pruner beside the stack, which keeps the archive to its retention and size cap until the pack is removed."""
-    _docker(args=["rm", "--force", container])
+    if not _stop_stream(container=container):
+        raise DemoError(f"the archive pruner cannot start while {container!r} is there")
     result = subprocess.run(
         [
             "docker",
@@ -1534,12 +2146,14 @@ def _start_pruner(*, archive: dict, container: str, image: str, storage: str) ->
             "--init",
             "--name",
             container,
+            "--label",
+            f"{_stack_state.WORKING_DIR_LABEL}={REPO_ROOT}",
             "--volume",
             f"{storage}:{ARCHIVE_ROOT}",
             "--volume",
             f"{ARCHIVE_TOOL}:/archive.py:ro",
             image,
-            *pruner_command(archive=archive, tool="/archive.py"),
+            *pruner_command(archive=archive, since=since, tool="/archive.py"),
         ],
         capture_output=True,
         check=False,
@@ -1555,8 +2169,8 @@ def _start_pruner(*, archive: dict, container: str, image: str, storage: str) ->
     )
 
 
-def _run_git(*, args: list[str]) -> None:
-    """Run one git command, failing the demo with git's error when it does."""
+def _run_git(*, args: list[str]) -> str:
+    """Run one git command and return its output, failing the demo with git's error when it fails."""
     result = subprocess.run(
         ["git", *args],
         capture_output=True,
@@ -1568,6 +2182,7 @@ def _run_git(*, args: list[str]) -> None:
     )
     if result.returncode != 0:
         raise DemoError(f"git {args[0]} failed: {result.stderr.strip()}")
+    return result.stdout.strip()
 
 
 def _running(*, container: str) -> bool:
@@ -1600,9 +2215,44 @@ def _state(*, body: dict) -> str:
     return (body.get("state")) or (DEFAULT_STATE)
 
 
-def _stop_stream(*, container: str) -> None:
-    """Remove the stream's container, if one runs."""
-    _docker(args=["rm", "--force", container])
+def _stop_stream(*, container: str) -> bool:
+    """Remove the named container if this checkout started it, and say whether no container keeps the name."""
+    listed = _docker(
+        args=[
+            "ps",
+            "--all",
+            "--filter",
+            f"name={container}",
+            "--format",
+            f'{{{{.Names}}}}\t{{{{.Label "{_stack_state.WORKING_DIR_LABEL}"}}}}',
+        ]
+    )
+    if listed.returncode != 0:
+        _print(
+            msg=f"WARNING container {container!r} could not be looked up: "
+            f"{listed.stderr.strip()}"
+        )
+        return False
+    # docker's name filter also matches a longer name
+    owners = dict(
+        line.split("\t", 1) for line in listed.stdout.splitlines() if "\t" in line
+    )
+    if container not in owners:
+        return True
+    if owners[container] != str(REPO_ROOT):
+        _print(
+            msg=f"WARNING container {container!r} was not started by this checkout, so "
+            f"it is left"
+        )
+        return False
+    removed = _docker(args=["rm", "--force", container])
+    # The `--rm` pruner can be on its way out already
+    if removed.returncode != 0 and "already in progress" not in removed.stderr:
+        _print(
+            msg=f"WARNING container {container!r} not removed: {removed.stderr.strip()}"
+        )
+        return False
+    return True
 
 
 def _stored(*, base: str, name: str, token: str) -> dict | None:
@@ -1704,8 +2354,8 @@ def bake_generator(*, generator: str) -> Path:
     if not (tag):
         raise DemoError(f"{TRANSFORM_VERSION_KEY!r} names no version to bake")
     checkout = _fetch_generator(generator=generator, root=BAKED_ROOT, tag=tag)
-    if not ((checkout / generator).is_file()):
-        raise DemoError(f"{TRANSFORM_REPO} {tag!r} has no {generator!r}")
+    if missing := _missing_parts(checkout=checkout, generator=generator):
+        raise DemoError(f"{TRANSFORM_REPO} {tag!r} has no {', '.join(missing)}")
     return checkout
 
 
@@ -1886,6 +2536,8 @@ def generator_command(
         "--init",
         "--name",
         container,
+        "--label",
+        f"{_stack_state.WORKING_DIR_LABEL}={REPO_ROOT}",
         "--network",
         network,
         "--volume",
@@ -1925,12 +2577,14 @@ def held_drift(*, body: dict, held: dict) -> list[str]:
     )
 
 
-def install_hunts(*, base: str, root: Path, token: str) -> list[str]:
-    """Create each of a pack's rules and then its hunts that the engine lacks, returning one line per object: created, already held or a WARNING with the engine's answer.
+def install_hunts(
+    *, base: str, published: bool = False, root: Path, token: str
+) -> list[str]:
+    """Create each of a pack's rules and then its hunts that the engine lacks, returning one line per object: created or already held. Once every one was tried, raise if any did not install.
 
-    Rules go first because the engine runs a hunt only once every rule it names compiles. One the engine already holds is left as it is, so a re-run creates only what is missing. Run it after the sources are deployed, since a rule's preview reads its source's table.
+    Rules go first because the engine runs a hunt only once every rule it names compiles. One already held is left as it is, and `make demo` refuses one it did not create. Run it after the sources are deployed, since a rule's preview reads its source's table.
 
-    A hunt never stops the data path: a 5xx or no answer is tried again to a short deadline. A final failure or a 4xx becomes a WARNING line. A hunt whose rule did not install is skipped, since the runner would fail on every run of it.
+    A 5xx or no answer is tried again to a short deadline. A hunt whose rule did not install is skipped, since the runner would fail on every run of it.
     """
     loaded = pack_hunts(root=root)
     lines = []
@@ -1950,15 +2604,33 @@ def install_hunts(*, base: str, root: Path, token: str) -> list[str]:
                 call=functools.partial(_api_get_json, token=token, url=url)
             )
             if status == 200:
+                if not (published) and (
+                    name not in _recorded()[kind]
+                    or not (_marked(held=answer, kind=kind, name=name))
+                ):
+                    raise _taken_error(taken=[f"{noun} {name!r}"])
                 lines.append(f"{noun} {name!r} already exists")
                 continue
             if status == 404:
+                faults: list[int] = []
                 status, answer = _engine_call(
                     call=functools.partial(
                         _api_post_json, payload=body, token=token, url=f"{base}{route}"
-                    )
+                    ),
+                    faults=faults,
                 )
-                if status == 201:
+                made = status == 201
+                if made and not (published):
+                    _record(item=name, kind=kind)
+                    _remark(base=base, kind=kind, name=name, token=token)
+                elif faults and not (published):
+                    # A try that got no clear answer may have made it
+                    made = _record_if_made(
+                        base=base, body=body, kind=kind, name=name, token=token
+                    )
+                elif faults:
+                    made = status == 409
+                if made:
                     lines.append(f"created {noun} {name!r}")
                     continue
                 step = "creating"
@@ -1968,6 +2640,8 @@ def install_hunts(*, base: str, root: Path, token: str) -> list[str]:
             lines.append(
                 f"WARNING {noun} {name!r} not installed: {step} it got HTTP {status}: {answer}"
             )
+    if failed:
+        raise DemoError("\n".join(line for line in lines if line.startswith("WARNING")))
     return lines
 
 
@@ -2058,11 +2732,14 @@ def pack_hunts(*, root: Path) -> PackHunts:
 
     A file that is not a create body named for its object is refused, and so is a hunt that runs a rule the pack does not carry.
     """
-    try:
-        rules = _objects(directory=root / RULES_DIR_NAME, key=KINDS["rules"].key)
-        hunts = _objects(directory=root / HUNTS_DIR_NAME, key=KINDS["hunts"].key)
-    except SeedError as error:
-        raise DemoError(str(error)) from error
+    # Read with the engine's PyYAML, since the host's python3 may carry none
+    rules, hunts = (
+        [
+            (path.stem, _read_body(kind=kind, path=path))
+            for path in sorted((root / directory).glob(pattern="*.yaml"))
+        ]
+        for kind, directory in (("rules", RULES_DIR_NAME), ("hunts", HUNTS_DIR_NAME))
+    )
     carried = {name for name, _ in rules}
     for name, body in hunts:
         missing = sorted(set((body.get("rules")) or ([])) - carried)
@@ -2074,8 +2751,11 @@ def pack_hunts(*, root: Path) -> PackHunts:
     return PackHunts(hunts=hunts, rules=rules)
 
 
-def pruner_command(*, archive: dict, tool: str) -> list[str]:
-    """The command that keeps the archive mounted at ARCHIVE_ROOT to the manifest's retention and size cap, running the archive tool at `tool`."""
+def pruner_command(
+    *, archive: dict, since: dict[str, str] | None = None, tool: str
+) -> list[str]:
+    """The command that keeps the archive mounted at ARCHIVE_ROOT to the manifest's retention and size cap, running the archive tool at `tool`. With `since` it touches only files written after each source's time."""
+    floors = [f"{name}={when}" for name, when in (since or {}).items()]
     return [
         "python3",
         "-I",
@@ -2091,6 +2771,7 @@ def pruner_command(*, archive: dict, tool: str) -> list[str]:
         str(archive["retention_minutes"]),
         "--max-megabytes",
         str(archive["max_megabytes"]),
+        *(["--since", ",".join(floors)] if floors else []),
     ]
 
 
@@ -2124,40 +2805,24 @@ def refusal(*, per_source_apps: list[str], renders: bool) -> str:
     return ""
 
 
-def remove_hunts(*, base: str, root: Path, token: str) -> list[str]:
-    """Delete a pack's hunts and then its rules, returning one line per object deleted and a WARNING line per one that stayed.
+def remove_hunts(*, base: str, token: str) -> list[str]:
+    """Delete the recorded hunts and then the recorded rules, returning one line per object deleted and a WARNING line per one that stayed.
 
-    Hunts go first because the engine may refuse to delete a rule a hunt names. One the engine lacks is already gone.
+    Hunts go first because the engine may refuse to delete a rule a hunt names. Each is tried once, so `make down` never waits long on an engine that keeps failing.
     """
-    loaded = pack_hunts(root=root)
     lines = []
-    for kind, objects in (("hunts", loaded.hunts), ("rules", loaded.rules)):
-        route = KINDS[kind].route
+    for kind in ("hunts", "rules"):
         noun = KINDS[kind].noun
-        for name, _ in objects:
-            url = f"{base}{route}/{quote(safe='', string=name)}"
-            status, answer = _engine_call(
-                call=functools.partial(_api_delete_json, token=token, url=url)
-            )
-            if status in (200, 202, 204):
-                lines.append(f"deleted {noun} {name!r}")
-            elif status != 404:
-                lines.append(
-                    f"WARNING {noun} {name!r} not removed: deleting it got HTTP {status}: {answer}"
-                )
+        for name in _recorded()[kind]:
+            try:
+                line = _remove_named(base=base, kind=kind, name=name, token=token)
+            except ReplacedError as error:
+                line = f"WARNING {error}"
+            except DemoError as error:
+                line = f"WARNING {noun} {name!r} not removed: {error}"
+            if line:
+                lines.append(line)
     return lines
-
-
-def row_gains(
-    *, before: dict[str, int | None], now: dict[str, int | None]
-) -> dict[str, int | None]:
-    """The rows each table gained, None for a table ClickHouse gave no count for now, so an unreachable ClickHouse never reads as no rows."""
-    return {
-        table: None
-        if now.get(table) is None
-        else ((now[table]) or (0)) - ((before.get(table)) or (0))
-        for table in before
-    }
 
 
 def runnable(*, declared: set[str], hinted: list[str]) -> list[str]:
@@ -2232,8 +2897,7 @@ def main() -> int:
             parser.error(message="--rate must be positive")
     try:
         if args.remove:
-            _remove_pack(args=args, manifest=_read_manifest(path=MANIFEST_FILE))
-            return 0
+            return _remove_pack(args=args)
         return _run(args=args)
     except (*ENGINE_FAULTS, DemoError, SeedError) as error:
         _print(msg=f"FAIL {error}")

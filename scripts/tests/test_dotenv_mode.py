@@ -172,6 +172,39 @@ def test_a_rewrite_never_gives_others_a_bit_or_widens_a_private_file(
     assert _mode(dotenv) == 0o600
 
 
+def test_a_dotenv_write_that_fails_keeps_the_old_content(dotenv: Path) -> None:
+    dotenv.write_text("KEY=old\n", encoding="utf-8")
+
+    # A lone surrogate, which utf-8 refuses part way through the write
+    with pytest.raises(UnicodeEncodeError):
+        _common.write_dotenv(path=dotenv, text="KEY=\udcff\n")
+
+    assert dotenv.read_text(encoding="utf-8") == "KEY=old\n"
+    assert list(dotenv.parent.glob(".env*")) == [dotenv]
+
+
+def test_a_linked_dotenv_stays_a_link(dotenv: Path) -> None:
+    target = dotenv.parent / "shared.env"
+    target.write_text("old\n", encoding="utf-8")
+    dotenv.symlink_to(target)
+
+    _common.write_dotenv(path=dotenv, text="new\n")
+
+    assert dotenv.is_symlink()
+    assert target.read_text(encoding="utf-8") == "new\n"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root may write any file")
+def test_a_dotenv_the_caller_cannot_write_is_not_replaced(dotenv: Path) -> None:
+    dotenv.write_text("old\n", encoding="utf-8")
+    dotenv.chmod(0o400)
+
+    with pytest.raises(PermissionError):
+        _common.write_dotenv(path=dotenv, text="new\n")
+
+    assert dotenv.read_text(encoding="utf-8") == "old\n"
+
+
 def test_a_new_dotenv_is_group_writable_only_in_a_setgid_checkout(
     dotenv: Path, open_umask: None
 ) -> None:

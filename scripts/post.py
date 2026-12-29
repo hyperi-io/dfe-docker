@@ -41,7 +41,7 @@ runs when you remember to ask for it is not a power-on self test.
 
 `DFE_POST_INGEST_ONLY=1` is what the daemon updater asks of a stack before it
 leaves it: the INGEST claim, plus the secrets and the broker licence violation a
-restack would not repair.
+restack would not repair. `DFE_POST_ENABLED=false` leaves those two checks on.
 
 An engine that issues its bootstrap admin a password to replace at first login
 refuses that account every route but the change itself. POST makes the change,
@@ -61,8 +61,6 @@ data into a production ingest path on a timer. See docs and the plan for the
 per-component preflight (`selftest`) that WOULD belong in a component image --
 that is a scalo contract change, not a Compose one.
 """
-
-from __future__ import annotations
 
 import datetime
 import functools
@@ -85,11 +83,17 @@ import _detection  # noqa: E402
 import instances  # noqa: E402
 from _common import (  # noqa: E402
     ACCESS_SUMMARY_FILE,
+    COMPOSE_FILE,
     DOTENV_CEILING,
     DOTENV_FILE,
     ENGINE_COMPONENT,
     FALSY,
+    INGEST_ONLY_KEY,
     INGEST_TOKEN_FILE,
+    POST_ENABLED_KEY,
+    POST_SERVICES_ENV,
+    REPO_ROOT,
+    _compose_env,
     _env_file,
     _env_file_values,
     _load_dotenv,
@@ -97,9 +101,11 @@ from _common import (  # noqa: E402
     _print,
     _profile_mk_value,
     _rel_path,
+    _resolved_profiles,
     in_stack,
 )
 from _common import _resolved_services as _profile_services  # noqa: E402
+from stack import UPDATE_WIPES_ENV  # noqa: E402
 from _pipeline import (  # noqa: E402
     MARKER_EXPRESSIONS,
     _decoded,
@@ -322,9 +328,6 @@ HUNT_EVENTS = {
 ROUTING_SERVICES = ("dfe-engine", "dfe-receiver", "dfe-loader")
 # False keeps a password POST rotates in this process alone: the e2e suite's engines are thrown away and env/engine.env is the found stack's.
 RECORD_ROTATION = True
-# The services `make` was given in SERVICES, set by the post target, empty for the whole profile.
-POST_SERVICES_ENV = "DFE_POST_SERVICES"
-INGEST_ONLY_KEY = "DFE_POST_INGEST_ONLY"
 # A volume keeps the password it was made with, so one `make init` mints for a blank locks the app out
 VOLUME_KEPT_SECRETS = frozenset({"CLICKHOUSE_PASSWORD", "HYPERDX_DOCUMENTDB_PASSWORD"})
 _SECRET_REMEDIES = {
@@ -439,7 +442,7 @@ def _weak_secrets(*, blanks: frozenset[str] | None = None) -> list[tuple[str, st
 
 def _enabled() -> bool:
     """Return False only when POST is explicitly switched off."""
-    raw = os.environ.get("DFE_POST_ENABLED")
+    raw = os.environ.get(POST_ENABLED_KEY)
     if raw is None:
         return True
     return raw.strip().lower() not in FALSY
@@ -447,6 +450,10 @@ def _enabled() -> bool:
 
 class ApiUnreachable(Exception):
     """An API on the compose network could not be reached at all."""
+
+
+class ApiNotSent(ApiUnreachable):
+    """The request's process never started, so the API was never asked."""
 
 
 class BrokerLicenceError(Exception):
@@ -541,11 +548,14 @@ def _container_started(name: str) -> int | None:
 
 def _broker_licence_info() -> dict | None:
     """Return the bundled broker's `rpk cluster license info` JSON, or None when it is not running. Raises BrokerLicenceError when compose or rpk cannot say."""
+    # A newer checkout can require a pin this box's .env lacks, which must not hide its running broker
+    compose_files = (COMPOSE_FILE, *sorted((REPO_ROOT / "compose").glob("*.yml")))
     listed = subprocess.run(
         ["docker", "compose", "ps", "--quiet", BROKER_SERVICE],
         capture_output=True,
         check=False,
         encoding="utf-8",
+        env=_compose_env(files=compose_files),
         errors="replace",
         text=True,
         timeout=API_EXEC_MARGIN_SECONDS,
@@ -627,23 +637,31 @@ def _exec_request(
         "token": token,
         "url": url,
     }
-    runner = (
-        [sys.executable]
-        if in_stack()
-        else ["docker", "exec", "-e", API_REQUEST_KEY, api_container(), "python"]
-    )
-    result = subprocess.run(
-        [*runner, "-c", _EXEC_REQUEST_SCRIPT],
-        capture_output=True,
-        check=False,
-        # Named on argv and valued here: argv shows in `ps`, and the spec carries
-        # passwords and a bearer token.
-        env={**os.environ, API_REQUEST_KEY: json.dumps(spec)},
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout + API_EXEC_MARGIN_SECONDS,
-    )
+    try:
+        runner = (
+            [sys.executable]
+            if in_stack()
+            else ["docker", "exec", "-e", API_REQUEST_KEY, api_container(), "python"]
+        )
+        result = subprocess.run(
+            [*runner, "-c", _EXEC_REQUEST_SCRIPT],
+            capture_output=True,
+            check=False,
+            # Named on argv and valued here: argv shows in `ps`, and the spec carries
+            # passwords and a bearer token.
+            env={**os.environ, API_REQUEST_KEY: json.dumps(spec)},
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout + API_EXEC_MARGIN_SECONDS,
+        )
+    except subprocess.TimeoutExpired as error:
+        # `str(error)` would print the whole request script
+        raise ApiUnreachable(
+            f"{method} {url} from {API_EXEC_SERVICE}: no answer in {error.timeout}s"
+        ) from error
+    except OSError as error:
+        raise ApiNotSent(f"{method} {url} from {API_EXEC_SERVICE}: {error}") from error
     if result.returncode != 0:
         raise ApiUnreachable(
             f"{method} {url} from {API_EXEC_SERVICE}: "
@@ -2142,6 +2160,7 @@ def _replace_issued_password(
             f"run only, leaving {shown} as it is"
         )
 
+    sent = True
     try:
         status, body = _api_post_json(
             f"{base}{CHANGE_PASSWORD_PATH}",
@@ -2153,6 +2172,8 @@ def _replace_issued_password(
             if status == 200
             else f"POST {CHANGE_PASSWORD_PATH} returned HTTP {status}: {body}"
         )
+    except ApiNotSent as error:
+        change_fault, sent = str(error), False
     except ApiUnreachable as error:
         change_fault = str(error)
 
@@ -2172,6 +2193,7 @@ def _replace_issued_password(
     if (
         login_fault
         and change_fault
+        and sent
         and not (_logs_in(base=base, username=username, password=current))
     ):
         # Neither password is known to work, so the engine may hold the new one.
@@ -3032,24 +3054,53 @@ def _recorded_ingest_token() -> str:
 
 def _restart_receiver() -> None:
     """Restart dfe-receiver, which reads whether its HTTP listener authenticates only as it starts."""
-    name = _container_name(service="dfe-receiver")
+    # Never by name, which may be another deployment's container
+    try:
+        listed = subprocess.run(
+            ["docker", "compose", "ps", "--quiet", "dfe-receiver"],
+            capture_output=True,
+            check=True,
+            encoding="utf-8",
+            errors="replace",
+            text=True,
+            timeout=API_EXEC_MARGIN_SECONDS,
+        )
+    except subprocess.SubprocessError as error:
+        detail = str(getattr(error, "stderr", "") or error).strip()
+        raise IngestCredentialError(
+            f"dfe-receiver was not restarted, `docker compose ps` failed: {detail}"
+        ) from error
+    ids = listed.stdout.split()
+    if not ids:
+        raise IngestCredentialError(
+            "dfe-receiver was not restarted, this compose project runs none"
+        )
+    name = ids[0]
     _print(
         msg=f"      restarting {name!r} so its HTTP listener takes ingest credentials"
     )
-    subprocess.run(
-        ["docker", "restart", name],
-        capture_output=True,
-        check=True,
-        encoding="utf-8",
-        errors="replace",
-        text=True,
-        timeout=60,
-    )
+    try:
+        subprocess.run(
+            ["docker", "restart", name],
+            capture_output=True,
+            check=True,
+            encoding="utf-8",
+            errors="replace",
+            text=True,
+            timeout=60,
+        )
+    except subprocess.SubprocessError as error:
+        detail = str(getattr(error, "stderr", "") or error).strip()
+        raise IngestCredentialError(
+            f"{name!r} did not restart: {detail}. Run `docker restart {name}`, then "
+            f"run this again"
+        ) from error
 
 
 def _with_credential_grant(
     *,
     base: str,
+    password: str,
     send: typing.Callable[[dict[str, str] | None], tuple[int, typing.Any]],
     token: str,
 ) -> tuple[int, typing.Any]:
@@ -3057,15 +3108,19 @@ def _with_credential_grant(
     return with_grant(
         base=base,
         kind="credential",
-        password=_console_credential()[1],
+        password=password,
         send=send,
         target=INGEST_CREDENTIAL,
         token=token,
     )
 
 
-def ingest_token(*, base: str, ingest_url: str, token: str) -> str:
-    """The token the scripts send receiver records with: the one `INGEST_TOKEN_FILE` records while the engine holds the credential, else a newly minted one the receiver has taken."""
+def ingest_token(*, base: str, ingest_url: str, password: str = "", token: str) -> str:
+    """The token the scripts send receiver records with: the one `INGEST_TOKEN_FILE` records while the engine holds the credential, else a newly minted one the receiver has taken.
+
+    `password` belongs to `token`'s account, and empty means the bootstrap admin's.
+    """
+    password = password or _console_credential()[1]
     url = f"{base}/orgs/{quote(INGEST_ORG, safe='')}/ingest-credentials/{INGEST_CREDENTIAL}"
     recorded = _recorded_ingest_token()
     status, answer = _api_get_json(timeout=10, token=token, url=url)
@@ -3074,6 +3129,7 @@ def ingest_token(*, base: str, ingest_url: str, token: str) -> str:
     if status == 200:
         status, answer = _with_credential_grant(
             base=base,
+            password=password,
             send=lambda headers: _api_post_json(
                 headers=headers, payload={}, token=token, url=f"{url}/rotate"
             ),
@@ -3083,6 +3139,7 @@ def ingest_token(*, base: str, ingest_url: str, token: str) -> str:
         _ensure_ingest_org(base=base, token=token)
         status, answer = _with_credential_grant(
             base=base,
+            password=password,
             send=lambda headers: api_put_json(
                 headers={"If-None-Match": "*", **(headers or {})},
                 payload={
@@ -3205,9 +3262,12 @@ def _stack_faults() -> int:
 
 
 def _upgrade_faults() -> int:
-    """Check for what a restack would not repair: a secret `make init` cannot put right and a broker in licence violation. 0 when neither holds."""
+    """Check for what a restack would not repair: a secret `make init` cannot put right and a broker in licence violation, or down so it cannot say. 0 when none holds."""
     # The updater's wipe empties every volume, except one bound under DFE_DATA_ROOT
-    flag = os.environ.get("DFE_UPDATE_WIPE_STATE", "").strip()
+    flag = (
+        os.environ.get(UPDATE_WIPES_ENV)
+        or os.environ.get("DFE_UPDATE_WIPE_STATE", "").strip()
+    )
     wipes = flag in ("1", "true", "yes") and not (os.environ.get("DFE_DATA_ROOT"))
 
     weak = _weak_secrets(blanks=frozenset() if wipes else VOLUME_KEPT_SECRETS)
@@ -3220,10 +3280,16 @@ def _upgrade_faults() -> int:
     try:
         info = _broker_licence_info()
     except (BrokerLicenceError, OSError, subprocess.TimeoutExpired) as error:
-        _print(msg=f"      {BROKER_SERVICE!r} licence not read: {error}")
-        info = None
+        _print(msg=f"FAIL  {BROKER_SERVICE!r} licence unreadable: {error}")
+        return 1
+    # The broker is a Compose profile of its own, not one of the profile's services
+    if info is None and BROKER_SERVICE in _resolved_profiles():
+        _print(
+            msg=f"FAIL  {BROKER_SERVICE!r} is not running, so its licence cannot be read. Start the stack, then run this check again"
+        )
+        return 1
     # Features in use alone don't count, since the next stack's one-shot turns them off
-    violation = info is not None and info.get("license_violation") is True
+    violation = info is not None and info.get("license_violation") is not False
     if violation:
         _print(
             msg=f"FAIL  {BROKER_SERVICE!r} reports a licence violation, which blocks its version upgrade. Turn off the features it lists or load a licence: {info!r}"
@@ -3237,6 +3303,12 @@ def main() -> int:
     )
     _load_dotenv()
 
+    ingest_only = os.environ.get(INGEST_ONLY_KEY, "").strip().lower() not in FALSY
+
+    # A restack would not repair these, so the updater is told of them with the self test off too
+    if ingest_only and _upgrade_faults():
+        return 1
+
     if not (_enabled()):
         _print(msg="SKIP  DFE_POST_ENABLED is false -- power-on self test disabled")
         return 0
@@ -3244,10 +3316,8 @@ def main() -> int:
     database = os.environ.get("DFE_POST_DATABASE", TARGET_DB)
     table = os.environ.get("DFE_POST_TABLE", TARGET_TABLE)
 
-    ingest_only = os.environ.get(INGEST_ONLY_KEY, "").strip().lower() not in FALSY
-
     # The full checks hold a stack to this checkout's settings, which an older running stack need not match
-    if _upgrade_faults() if ingest_only else _stack_faults():
+    if not (ingest_only) and _stack_faults():
         return 1
 
     try:

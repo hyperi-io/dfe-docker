@@ -24,8 +24,6 @@ The URLs have a branch of their own: DFE_EXTERNAL_ORIGIN where a deployment has
 set one to an address browsers use, this box's own loopback otherwise.
 """
 
-from __future__ import annotations
-
 from pathlib import Path
 
 import pytest

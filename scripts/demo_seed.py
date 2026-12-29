@@ -86,13 +86,13 @@ def _session(*, base: str) -> Session:
 
 
 def install_console(*, root: Path) -> None:
-    """Create the pack's dashboards and saved searches once dfe-hyperdx holds every source they read."""
+    """Create the pack's missing dashboards and saved searches once dfe-hyperdx holds every source they read."""
     token = _session(base=ENGINE_NETWORK_BASE).token
     deadline = time.monotonic() + CONSOLE_TIMEOUT_SECONDS
     while True:
         try:
             links = demo._install_console(
-                console=root / demo.CONSOLE_DIR.name, token=token
+                console=root / demo.CONSOLE_DIR.name, published=True, token=token
             )
         except demo.DemoError as error:
             if time.monotonic() >= deadline:
@@ -116,7 +116,9 @@ def seed_sources(*, root: Path) -> None:
         return
     intake = [] if loaded.intake is None else [loaded.intake]
     for body in [*loaded.vendors, *loaded.beats, *loaded.json, *intake]:
-        demo._ensure_source(base=ENGINE_NETWORK_BASE, body=body, token=token)
+        demo._ensure_source(
+            base=ENGINE_NETWORK_BASE, body=body, published=True, token=token
+        )
     replayed = {body["source"] for body in loaded.replay}
     demo._ensure_fetchers(
         base=ENGINE_NETWORK_BASE,
@@ -127,11 +129,14 @@ def seed_sources(*, root: Path) -> None:
             for body in loaded.fetchers
         ],
         per_source_apps=[FETCHER_SERVICE],
+        published=True,
         token=token,
     )
     if intake:
         demo._switch_on_syslog(base=ENGINE_NETWORK_BASE, token=token)
-    for line in demo.install_hunts(base=ENGINE_NETWORK_BASE, root=root, token=token):
+    for line in demo.install_hunts(
+        base=ENGINE_NETWORK_BASE, published=True, root=root, token=token
+    ):
         _print(msg=line)
 
 

@@ -10,18 +10,20 @@ Copyright: (c) 2026 HYPERI PTY LIMITED
 
 # AWS logs through the fetcher
 
-Nothing pushes here. dfe-fetcher calls the AWS APIs on a schedule with a read-only key, and each source gets its own fetcher and transform container. CloudTrail comes from `LookupEvents`, which covers the last 90 days of management events in any account with no trail to set up. CloudWatch Logs comes from `FilterLogEvents` on a log group you name. Start the stack on `single` and log the CLI in first, as [the examples README](../README.md) shows.
+Nothing pushes here. dfe-fetcher calls the AWS APIs on a schedule with a read-only key, and the source gets its own transform container beside the stack's one dfe-fetcher. CloudTrail comes from `LookupEvents`, which covers the last 90 days of management events in any account with no trail to set up. CloudWatch Logs comes from `FilterLogEvents` on a log group you name. Start the stack on `single` and log the CLI in first, as [the examples README](../README.md) shows.
+
+The fetcher takes one `aws` source, and a source has one table and one transform, so make CloudTrail or CloudWatch Logs, not both. [`make sources`](../../docs/seeding.md) creates an `aws-cloudtrail` source of its own with another schema, so run this page on a stack where you haven't run it.
 
 You need an IAM user with an access key and nothing more than read. For these two sources that is `cloudtrail:LookupEvents` and `logs:FilterLogEvents`. [dfe-fetcher's AWS guide](https://github.com/hyperi-io/dfe-fetcher/blob/main/docs/cloud-setup/aws.md) has the full policy and the other services it reads.
 
-Put the key in `env/fetcher.env`, which `make init` created and every fetcher container reads. Uncomment its two AWS key lines and fill them in:
+Put the key in `env/fetcher.env`, which `make init` created and dfe-fetcher reads. Uncomment its two AWS key lines and fill them in:
 
 ```text
 AWS_ACCESS_KEY_ID=<your key id>
 AWS_SECRET_ACCESS_KEY=<your secret>
 ```
 
-The sources name those variables with `env:`, so the key never lands in the engine's config history. Set `region` to the one your account works in.
+The source names those variables with `env:`, so the key never lands in the engine's config history. Set `region` to the one your account works in.
 
 ```bash
 dfe sources create --source aws-cloudtrail --display-name aws.cloudtrail \
@@ -33,10 +35,10 @@ dfe sources create --source aws-cloudtrail --display-name aws.cloudtrail \
     "services": [{"name": "cloudtrail"}]}}' \
   --from-catalogue-item aws-cloudtrail --from-catalogue-intake fetcher
 dfe sources deploy aws-cloudtrail
-make apply SERVICES="dfe-fetcher-aws-cloudtrail dfe-transform-elastic-aws-cloudtrail"
+make apply SERVICES="dfe-fetcher dfe-transform-elastic-aws-cloudtrail"
 ```
 
-CloudWatch Logs is the same shape with one log group per source. Swap `/aws/lambda/my-function` for one of yours:
+For CloudWatch Logs instead, create this source, which reads one log group. Swap `/aws/lambda/my-function` for one of yours:
 
 ```bash
 dfe sources create --source aws-cloudwatch-logs --display-name aws.cloudwatch_logs \
@@ -48,33 +50,34 @@ dfe sources create --source aws-cloudwatch-logs --display-name aws.cloudwatch_lo
     "services": [{"name": "cloudwatch_logs", "config": {"log_group_name": "/aws/lambda/my-function"}}]}}' \
   --from-catalogue-item aws-cloudwatch-logs --from-catalogue-intake fetcher
 dfe sources deploy aws-cloudwatch-logs
-make apply SERVICES="dfe-fetcher-aws-cloudwatch-logs dfe-transform-elastic-aws-cloudwatch-logs"
+make apply SERVICES="dfe-fetcher dfe-transform-elastic-aws-cloudwatch-logs"
 ```
 
 The fetcher polls about every five minutes, and its first poll looks back an hour. Wait out that first five minutes, then count:
 
 ```bash
 docker exec dfe-clickhouse clickhouse-client --query "
-  SELECT 'aws-cloudtrail' AS source, count() AS rows FROM dfe.\`aws-cloudtrail\`
-  UNION ALL
-  SELECT 'aws-cloudwatch-logs', count() FROM dfe.\`aws-cloudwatch-logs\` FORMAT PrettySpace"
+  SELECT 'aws-cloudtrail' AS source, count() AS rows FROM dfe.\`aws-cloudtrail\` FORMAT PrettySpace"
 ```
 
 ```text
-    source                rows
+    source            rows
 
-1.  aws-cloudtrail        2698
-2.  aws-cloudwatch-logs      0
+1.  aws-cloudtrail    2698
 ```
 
-That is one row per CloudTrail event and one per log event in the hour before the first poll. A quiet account gives fewer. CloudWatch shows none here because the group it read had no events in that hour.
+For CloudWatch Logs, count ``dfe.`aws-cloudwatch-logs` `` instead. That is one row per CloudTrail event, or per log event, in the hour before the first poll. A quiet account gives fewer, and a log group with no events in that hour gives none.
 
-A refused key shows up in `docker logs dfe-fetcher-aws-cloudtrail` as an `AccessDeniedException` naming the action and the resource, and that poll's window is tried again on the next one.
+A refused key shows up in `docker logs dfe-fetcher` as an `AccessDeniedException` naming the action and the resource, and that poll's window is tried again on the next one.
 
-To tear it down, delete both sources and apply, which removes their containers. Then take the key back out of `env/fetcher.env`.
+To tear it down, delete the source you made, `aws-cloudtrail` or `aws-cloudwatch-logs`:
 
 ```bash
 dfe sources delete --yes aws-cloudtrail
-dfe sources delete --yes aws-cloudwatch-logs
-make apply
+```
+
+Then take the two key lines out of `env/fetcher.env` and apply, which removes the transform container and recreates dfe-fetcher without the key. Revoke the access key in IAM too.
+
+```bash
+make apply SERVICES=dfe-fetcher
 ```

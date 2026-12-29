@@ -65,6 +65,25 @@ def test_the_unit_tests_parse_yaml_with_the_seed_scripts_pin() -> None:
     assert f"pyyaml=={pinned.group(1)}" in declared
 
 
+def test_ci_installs_every_package_make_gives_pytest() -> None:
+    makefile = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
+    workflow = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(
+        encoding="utf-8"
+    )
+    given = re.findall(
+        r"--with (\S+?)==", re.search(r"(?m)^PYTEST \?= .+$", makefile).group()
+    )
+
+    assert given
+    for package in given:
+        pin = f'"{package}==$(make -s print-{package}-version)"'
+        assert pin in workflow, package
+        assert re.search(
+            rf"(?m)^print-{package}-version:\n\t@echo \$\({package.upper()}_VERSION\)$",
+            makefile,
+        ), package
+
+
 def test_the_image_installs_the_seed_scripts_pyyaml_by_its_locked_hashes() -> None:
     requirements = (REPO_ROOT / "docker" / "dfe-docker.requirements.txt").read_text(
         encoding="utf-8"
@@ -81,13 +100,17 @@ def test_the_image_installs_the_seed_scripts_pyyaml_by_its_locked_hashes() -> No
     assert pinned
     assert set(pinned) <= set(locked)
 
-    # pip runs with --only-binary, so a wheel for another Python fails the image build.
+    # The image installs wheels alone, so a wheel for another Python fails its build.
     dockerfile = (REPO_ROOT / "docker" / "dfe-docker.Dockerfile").read_text(
         encoding="utf-8"
     )
-    base = re.search(r"(?m)^ARG BASE_IMAGE=python:(\d+)\.(\d+)", dockerfile)
-    assert base, "docker/dfe-docker.Dockerfile has no python BASE_IMAGE"
-    abi = f"-cp{base.group(1)}{base.group(2)}-"
+    assert re.search(
+        r"(?m)^ARG BASE_IMAGE=ubuntu:26\.04@sha256:[0-9a-f]{64}$", dockerfile
+    )
+    python = re.search(r"(?m)^ARG PYTHON_VERSION=(\d+)\.(\d+)", dockerfile)
+    assert python, "docker/dfe-docker.Dockerfile sets no PYTHON_VERSION"
+    assert 'uv venv --python "${PYTHON_VERSION}" /opt/venv' in dockerfile
+    abi = f"-cp{python.group(1)}{python.group(2)}-"
     wheels = sorted(locked[digest] for digest in pinned)
     assert all(abi in wheel and "manylinux" in wheel for wheel in wheels), wheels
     assert any("x86_64" in wheel for wheel in wheels), wheels

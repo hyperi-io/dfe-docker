@@ -18,6 +18,7 @@ import re
 import socket
 import threading
 import time
+from compression import zstd
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -603,10 +604,11 @@ def test_markers_are_counted_once_a_line_for_this_load_only() -> None:
 
 
 def test_zstd_frames_between_spool_headers_are_read() -> None:
-    zstd = pytest.importorskip("zstandard")
-    first = zstd.ZstdCompressor().compress(b'{"_marker":"e2e-1-spill-000001"}')
-    second = zstd.ZstdCompressor().compress(b'{"_marker":"e2e-1-spill-000002"}')
-    spooled = b"HDR1" + first + b"\x00\x00HDR2" + second + b"\x00"
+    first = zstd.compress(b'{"_marker":"e2e-1-spill-000001"}')
+    second = zstd.compress(b'{"_marker":"e2e-1-spill-000002"}')
+    # A header can hold the magic by chance
+    torn = _outage.ZSTD_MAGIC + b"\xff" * 8
+    spooled = b"HDR1" + first + b"\x00\x00HDR2" + torn + second + b"\x00"
 
     records = _outage.zstd_frames(data=spooled)
 

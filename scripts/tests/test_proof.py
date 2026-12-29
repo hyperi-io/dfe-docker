@@ -16,6 +16,7 @@ also excludes the daemon updater through the stack lock, refuses a user who does
 not own .env, and tests the dfe-engine version the stack pins.
 """
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -24,6 +25,7 @@ import pytest
 import _common
 import _stack_lock
 import proof
+from tool_gate import need_tools
 
 
 @pytest.fixture
@@ -36,6 +38,7 @@ def steps(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict:
         "proven": tmp_path / ".dfe-proof-passed",
     }
     work = tmp_path / "work"
+    need_tools("make")
 
     def fake_mkdtemp(prefix: str) -> str:
         work.mkdir()
@@ -62,6 +65,15 @@ def steps(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict:
     monkeypatch.delenv("DFE_PROOF_SKIP", raising=False)
     monkeypatch.delenv("DFE_PROOF_FORCE", raising=False)
     monkeypatch.delenv("DFE_STACK_VERSION", raising=False)
+    (tmp_path / "Makefile").write_text(
+        "print-demo-container:\n\t@echo dfe-demo-syslog-stream\n", encoding="utf-8"
+    )
+    docker = tmp_path / "bin" / "docker"
+    docker.parent.mkdir()
+    docker.write_text("#!/bin/sh\n", encoding="utf-8")
+    docker.chmod(0o755)
+    monkeypatch.setenv("PATH", str(docker.parent), prepend=os.pathsep)
+    state["docker"] = docker
 
     def pin(version: str) -> None:
         (tmp_path / ".env").write_text(
@@ -285,6 +297,31 @@ def test_every_step_runs_under_the_stack_lock_and_it_is_released_after(
     assert held_during == [True, True]
     with _stack_lock.stack_lock(directory=tmp_path) as free:
         assert free
+
+
+@pytest.mark.parametrize(
+    ("listing", "said"),
+    [
+        pytest.param("echo 0123456789ab", "is streaming", id="streaming"),
+        pytest.param("exit 1", "a demo may be running", id="listing-fails"),
+    ],
+)
+def test_a_running_demo_keeps_the_proof_off_the_stack(
+    steps: dict, capsys: pytest.CaptureFixture[str], listing: str, said: str
+) -> None:
+    steps["docker"].write_text(f"#!/bin/sh\n{listing}\n", encoding="utf-8")
+    assert proof.main() == 1
+    assert steps["ran"] == []
+    assert steps["work"] is None
+    assert said in capsys.readouterr().out
+
+
+def test_a_proven_version_exits_zero_beside_a_running_demo(steps: dict) -> None:
+    steps["pin"]("2.2.0")
+    steps["proven"].write_text("2.2.0\n", encoding="utf-8")
+    steps["docker"].write_text("#!/bin/sh\necho 0123456789ab\n", encoding="utf-8")
+    assert proof.main() == 0
+    assert steps["ran"] == []
 
 
 @pytest.fixture

@@ -16,10 +16,9 @@ skipped every claim exits non-zero. The hunt claim's own steps are driven agains
 a stand-in engine and ClickHouse, so its verdict is shown failing as well as holding.
 """
 
-from __future__ import annotations
-
 import datetime
 import json
+import os
 import stat
 import subprocess
 from pathlib import Path
@@ -2331,15 +2330,22 @@ class TestIngestTokenReauth:
     """An engine that guards ingest-credential writes gets the caller's password once, only after it asks."""
 
     @pytest.mark.parametrize(
-        ("held", "kinds"),
+        ("held", "kinds", "given", "sent"),
         [
-            (200, ["get", "post", "post", "post"]),
-            (404, ["get", "put", "post", "put"]),
+            (200, ["get", "post", "post", "post"], "", "pw"),
+            (404, ["get", "put", "post", "put"], "", "pw"),
+            (200, ["get", "post", "post", "post"], "typed", "typed"),
+            (404, ["get", "put", "post", "put"], "typed", "typed"),
         ],
-        ids=["rotate", "mint"],
+        ids=["rotate", "mint", "rotate-as-another", "mint-as-another"],
     )
     def test_a_write_refused_for_a_grant_is_sent_again_with_it(
-        self, monkeypatch: pytest.MonkeyPatch, held: int, kinds: list[str]
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        held: int,
+        kinds: list[str],
+        given: str,
+        sent: str,
     ) -> None:
         engine = _CredentialEngine(held=held, ask=True)
         recorded = _credential_engine(
@@ -2348,7 +2354,10 @@ class TestIngestTokenReauth:
         monkeypatch.setenv(post.ADMIN_PASSWORD_KEY, "pw")
 
         token = _REAL_INGEST_TOKEN(
-            base="http://engine.invalid", ingest_url="http://r.invalid", token="t"
+            base="http://engine.invalid",
+            ingest_url="http://r.invalid",
+            password=given,
+            token="t",
         )
 
         reauth = [call for call in engine.calls if "/auth/reauth" in str(call[1])]
@@ -2358,7 +2367,7 @@ class TestIngestTokenReauth:
             kinds,
         )
         assert [call[2] for call in reauth] == [
-            {"kind": "credential", "password": "pw", "target": post.INGEST_CREDENTIAL}
+            {"kind": "credential", "password": sent, "target": post.INGEST_CREDENTIAL}
         ]
 
     @pytest.mark.parametrize(
@@ -2520,6 +2529,28 @@ class TestAwaitIngestToken:
         ):
             post._await_ingest_token(ingest_url="http://r.invalid", minted="minted")
 
+    def test_a_failed_receiver_restart_leaves_the_recorded_token(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        def bearer(**_: object) -> str:
+            post._restart_receiver()
+            return "minted"
+
+        docker = tmp_path / "docker"
+        docker.write_text(
+            '#!/bin/sh\nif [ "$1" = compose ]; then echo 0123456789ab; exit 0; fi\n'
+            "echo no such container >&2\nexit 1\n",
+            encoding="utf-8",
+        )
+        docker.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+        monkeypatch.setattr(post, "_ingest_bearer", bearer)
+        monkeypatch.setattr(post, "_recorded_ingest_token", lambda: "kept")
+
+        with pytest.raises(post.IngestCredentialError, match="no such container"):
+            post._restart_receiver()
+        assert post._upgrade_bearer(base="http://e", ingest_url="http://r") == "kept"
+
 
 class IngestBearerCase(TypedDict):
     """The engine session, the token file's token and the bearer the marked events go with."""
@@ -2569,3 +2600,34 @@ class TestIngestBearer:
         )
 
         assert bearer == case["expected"]
+
+
+@pytest.mark.parametrize(
+    ("listing", "restarted"),
+    [
+        pytest.param("echo 0123456789ab", ["restart 0123456789ab"], id="ours"),
+        pytest.param("", [], id="none-in-this-project"),
+        pytest.param("exit 1", [], id="compose-cannot-say"),
+    ],
+)
+def test_only_this_projects_receiver_is_restarted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, listing: str, restarted: list[str]
+) -> None:
+    calls = tmp_path / "docker.log"
+    docker = tmp_path / "docker"
+    docker.write_text(
+        f'#!/bin/sh\necho "$@" >> "{calls}"\nif [ "$1" = compose ]; then\n:\n{listing}\nfi\n',
+        encoding="utf-8",
+    )
+    docker.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+
+    if restarted:
+        post._restart_receiver()
+    else:
+        with pytest.raises(post.IngestCredentialError, match="was not restarted"):
+            post._restart_receiver()
+
+    asked, *ran = calls.read_text(encoding="utf-8").splitlines()
+    assert asked.startswith("compose ps ") and asked.endswith(" dfe-receiver")
+    assert ran == restarted

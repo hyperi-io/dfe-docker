@@ -25,7 +25,7 @@ docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:compose up -d
 docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:compose run --rm secrets-init login
 ```
 
-The default stack idles at about 2.5 GB of RAM. Its memory limits are sized for a 16 GB box, see [configuration](docs/configuration.md).
+The default stack idles at about 2.5 GB of RAM. From a checkout its memory limits are sized for a 16 GB box. The published file raises the broker's ceiling to `8G`, so its limits add up to more, see [configuration](docs/configuration.md).
 
 Point your browser to http://localhost:3000 and log in with the name and password the second command prints. The console makes you change it at first login. To choose your own, see [evaluating](docs/evaluating.md). The demo is a throwaway stack of its own that seeds its sources and streams firewall syslog through them beside two fetchers:
 

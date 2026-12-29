@@ -24,8 +24,8 @@ docker inspect --format '{{.HostConfig.NanoCpus}}' dfe-archiver   # 1500000000 =
 
 Put `DFE_SERVICE_CPUS` back to 2.0 or above and recreate the service. To confirm the diagnosis without touching the ceiling, set `TOKIO_WORKER_THREADS=4` in `env/<service>.env` and recreate. If it answers, it was starvation and not a shortage of CPU.
 
-`make check-compose` blocks a sub-2.0 ceiling on any service that gates on
-`/readyz`, so this should only reach you via a hand-edited override.
+`make check-compose` blocks a sub-2.0 ceiling on any service whose healthcheck asks
+`/livez` or `/readyz`, so this should only reach you via a hand-edited override.
 
 ## The self test fails on the console login
 

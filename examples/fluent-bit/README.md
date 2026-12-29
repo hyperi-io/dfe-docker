@@ -66,7 +66,7 @@ docker exec dfe-clickhouse clickhouse-client --query "
 
 `_timestamp` is the `timestamp` field from each line. The parser in [fluent-bit.yaml](fluent-bit.yaml) leaves it in the record on purpose, and DFE reads the event time from there. Lines without one take the time they were loaded.
 
-Already running Fluent Bit in a container on this host? Add the `forward` output from [fluent-bit.yaml](fluent-bit.yaml) beside the outputs you have, naming `dfe-receiver` and matching the tags you want in DFE. Every output whose `match` fits a record gets a copy of it. Then join the container to the stack's network:
+Already running Fluent Bit in a container on this host? Add the `forward` output from [fluent-bit.yaml](fluent-bit.yaml) beside the outputs you have, naming `dfe-receiver` and matching the tags you want in DFE. Every output whose `match` fits a record gets a copy of it. Then join the container to the stack's network. On it, that container can reach every service in the stack, Kafka and Kafbat among them, which ask for no login by default:
 
 ```bash
 docker network connect "$(docker inspect -f '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}}{{end}}' dfe-receiver)" <your container>

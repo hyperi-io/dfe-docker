@@ -34,6 +34,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -41,6 +42,7 @@ import sys
 import tempfile
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
+from types import FrameType
 
 # Bytecode goes to .tmp/pycache, as it does under make
 sys.pycache_prefix = str(Path(__file__).resolve().parent.parent / ".tmp" / "pycache")
@@ -79,6 +81,18 @@ BLOCK_END = "## END dfe-docker"
 # The compose profile only `--profile '*'` activates
 PARKED_PROFILE = "off"
 OVERLAY = Path(".tmp") / "docker-compose.image.yml"
+# The files the last copy of the tree installed, one to a line
+INSTALLED_LIST = Path(".tmp") / "installed-files"
+# What init writes beside the tree, so a failed upgrade puts it back too
+_WRITTEN_BY_INIT = (
+    Path(".env"),
+    Path("env"),
+    Path("access-summary.md"),
+    PROFILE_MK.relative_to(REPO_ROOT),
+    OVERLAY,
+    INSTALLED_LIST,
+    Path(stack.UPDATE_PENDING_NAME),
+)
 # The COMPOSE_FILE separator, also set in .env for Windows
 PATH_SEPARATOR = ":"
 COMPOSE_TIMEOUT_SECONDS = 120
@@ -195,25 +209,19 @@ def _bootstrap(*, args: argparse.Namespace, argv: Sequence[str]) -> int:
     )
 
     _become_owner(groups=groups, target=target)
-    if args.command == "init":
-        _say(
-            msg=f"{'Upgrading' if args.upgrade else 'Setting up'} the DFE install in this folder"
-        )
-        _copy_tree(target=target)
-    home = tempfile.mkdtemp(prefix="dfe-home-")
-    try:
-        done = subprocess.run(
-            [sys.executable, str(target / "scripts" / Path(__file__).name), *argv],
-            check=False,
-            cwd=target,
-            env={**os.environ, "HOME": home, PHASE_KEY: WORK_PHASE, IMAGE_KEY: image},
-        )
-    finally:
-        shutil.rmtree(home, ignore_errors=True)
-    if done.returncode != 0 and args.command == "init" and state == "empty":
+    if args.command != "init":
+        return _run_copy(argv=argv, image=image, target=target)
+    _say(
+        msg=f"{'Upgrading' if args.upgrade else 'Setting up'} the DFE install in this folder"
+    )
+    if state == "install":
+        return _upgrade(argv=argv, image=image, target=target)
+    _copy_tree(target=target)
+    code = _run_copy(argv=argv, image=image, target=target)
+    if code != 0:
         _empty(target=target)
         _say(msg="init did not finish, so the folder is empty again")
-    return done.returncode
+    return code
 
 
 def _check_demo(*, command: str, image: str, target: Path) -> list[int]:
@@ -233,13 +241,22 @@ def _check_demo(*, command: str, image: str, target: Path) -> list[int]:
 
 
 def _copy_tree(*, target: Path) -> None:
-    """Copy this tree into the folder, replacing the files it ships and leaving every other one."""
+    """Copy this tree into the folder, removing what the last copy installed and this one does not ship."""
+    for name in _stale_files(target=target):
+        (target / name).unlink(missing_ok=True)
+        _prune_emptied(keep=set(), path=target / name, target=target)
     for entry in sorted(REPO_ROOT.iterdir()):
         destination = target / entry.name
         if entry.is_dir():
             shutil.copytree(entry, destination, dirs_exist_ok=True)
         else:
             shutil.copy2(entry, destination)
+    listed = target / INSTALLED_LIST
+    listed.parent.mkdir(exist_ok=True)
+    listed.write_text(
+        "".join(f"{name.as_posix()}\n" for name in _tree_files(root=REPO_ROOT)),
+        encoding="utf-8",
+    )
 
 
 def _demo(*, command: str, image: str) -> None:
@@ -276,6 +293,12 @@ def _empty(*, target: Path) -> None:
             shutil.rmtree(entry)
         else:
             entry.unlink()
+
+
+def _exit_on_signal(signum: int, _frame: FrameType | None) -> None:
+    # A second signal must not cut the restore short
+    signal.signal(signum, signal.SIG_IGN)
+    raise SystemExit(128 + signum)
 
 
 def _host_path(*, target: Path) -> str:
@@ -506,6 +529,31 @@ def _run(
     return result
 
 
+def _prune_emptied(*, keep: set[Path], path: Path, target: Path) -> None:
+    """Remove the directories under `target` that removing `path` left empty, sparing `keep`."""
+    for parent in path.parents:
+        if parent == target or parent in keep:
+            return
+        try:
+            parent.rmdir()
+        except OSError:
+            return
+
+
+def _run_copy(*, argv: Sequence[str], image: str, target: Path) -> int:
+    """Run the folder's own copy of this script, returning its exit code."""
+    home = tempfile.mkdtemp(prefix="dfe-home-")
+    try:
+        return subprocess.run(
+            [sys.executable, str(target / "scripts" / Path(__file__).name), *argv],
+            check=False,
+            cwd=target,
+            env={**os.environ, "HOME": home, PHASE_KEY: WORK_PHASE, IMAGE_KEY: image},
+        ).returncode
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
 def _say(*, msg: str) -> None:
     """One line of progress for the person who ran the image."""
     print(msg, flush=True)
@@ -534,6 +582,72 @@ def _settings_only() -> Iterator[str]:
     except BaseException:
         write_dotenv(path=DOTENV_FILE, text=before)
         raise
+
+
+def _stale_files(*, target: Path) -> list[Path]:
+    """Return what the last copy installed that this tree no longer ships, nothing when it left no list."""
+    listed = target / INSTALLED_LIST
+    if not (listed.is_file()):
+        return []
+    installed = {
+        Path(line) for line in listed.read_text(encoding="utf-8").splitlines() if line
+    }
+    return sorted(
+        name
+        for name in installed - set(_tree_files(root=REPO_ROOT))
+        if not (name.is_absolute() or ".." in name.parts)
+    )
+
+
+def _tree_files(*, root: Path) -> list[Path]:
+    """Return every file and link under `root`, relative to it."""
+    return sorted(
+        path.relative_to(root)
+        for path in root.rglob("*")
+        if path.is_symlink() or not (path.is_dir())
+    )
+
+
+def _upgrade(*, argv: Sequence[str], image: str, target: Path) -> int:
+    """Copy the tree in and run it, putting the folder back as it was unless both succeed."""
+    with tempfile.TemporaryDirectory(prefix="dfe-upgrade-") as kept:
+        touched = _upgrade_paths(target=target)
+        saved = [name for name in touched if (target / name).is_file()]
+        stood = {parent for name in touched for parent in (target / name).parents}
+        stood = {parent for parent in stood if parent.is_dir()}
+        for name in saved:
+            (Path(kept) / name).parent.mkdir(exist_ok=True, parents=True)
+            shutil.copy2(target / name, Path(kept) / name)
+        code = 1
+        # `docker stop` sends SIGTERM, which skips `finally` unless it raises
+        previous = signal.signal(signal.SIGTERM, _exit_on_signal)
+        try:
+            _copy_tree(target=target)
+            code = _run_copy(argv=argv, image=image, target=target)
+        finally:
+            if code != 0:
+                # init mints new files under env/, which only a second look finds
+                for name in {*touched, *_upgrade_paths(target=target)} - set(saved):
+                    if (target / name).is_file():
+                        (target / name).unlink()
+                        _prune_emptied(keep=stood, path=target / name, target=target)
+                for name in saved:
+                    (target / name).parent.mkdir(exist_ok=True, parents=True)
+                    shutil.copy2(Path(kept) / name, target / name)
+                _say(msg="the upgrade did not finish, so the folder is as it was")
+            signal.signal(signal.SIGTERM, previous)
+    return code
+
+
+def _upgrade_paths(*, target: Path) -> list[Path]:
+    """Return every file an upgrade may write or remove, relative to `target`."""
+    paths = {*_tree_files(root=REPO_ROOT), *_stale_files(target=target)}
+    for name in _WRITTEN_BY_INIT:
+        if (target / name).is_dir():
+            paths |= {name / held for held in _tree_files(root=target / name)}
+        else:
+            paths.add(name)
+    return sorted(paths)
 
 
 def _socket_groups() -> list[int]:

@@ -21,8 +21,6 @@ clean run: the goals that need the origin are the goals that need a resolved
 profile too, and a lone Makefile has no scripts/ to resolve one with.
 """
 
-from __future__ import annotations
-
 import os
 import shutil
 import subprocess
@@ -57,6 +55,9 @@ def makefile(tmp_path: Path) -> Path:
     """A copy of the Makefile, with an empty .env, in a directory of its own."""
     shutil.copy(REPO_ROOT / "Makefile", tmp_path / "Makefile")
     (tmp_path / ".env").write_text("", encoding="utf-8", newline="\n")
+    # `ci` takes the stack lock before anything else it runs
+    (tmp_path / "scripts").mkdir()
+    shutil.copy(REPO_ROOT / "scripts" / "_stack_lock.py", tmp_path / "scripts")
     return tmp_path
 
 

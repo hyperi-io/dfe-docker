@@ -526,9 +526,12 @@ dev-build: ## Build local DFE images from source (no start; honours LOCAL). Clon
 
 # A registry stack runs no local image, so the record of the last dev build goes, or `make apply` would put an instance back on it.
 # Pull before down, so a failed pull leaves the running stack up.
+# A hand run takes the stack lock, so no update tick or proof runs over it. A holder's own run already has it, and an updater from an older release says so with DFE_UPDATE_RUNNING alone.
 .PHONY: ci
 ci: env-files storage-dirs  ## Pull and start infra and registry DFE images. Prints no credentials -- run `make creds` for those
-ifeq ($(STACK_IS_DOWN),)
+ifeq ($(strip $(STACK_IS_DOWN)$(DFE_STACK_LOCK_HELD)$(DFE_UPDATE_RUNNING)),)
+	@python3 scripts/_stack_lock.py $(MAKE) --no-print-directory ci
+else ifeq ($(STACK_IS_DOWN),)
 	@rm -f $(LOCAL_OVERLAY)
 	docker compose -f docker-compose.yml $(STORAGE_FLAGS) $(UI_FLAGS) $(PROFILE_FLAGS) pull
 	docker compose -f docker-compose.yml $(STORAGE_FLAGS) $(UI_FLAGS) $(PROFILE_FLAGS) pull $(ACTIVE_SERVICES)
@@ -538,6 +541,7 @@ else
 	python3 scripts/port_check.py -- -f docker-compose.yml $(STORAGE_FLAGS) $(UI_FLAGS) $(PROFILE_FLAGS)
 	docker compose -f docker-compose.yml $(STORAGE_FLAGS) $(UI_FLAGS) $(PROFILE_FLAGS) up -d $(ACTIVE_SERVICES)
 	@$(MAKE) --no-print-directory post || { echo "post: SELF TEST FAILED -- the stack is up, but it did not prove it moves data. Run 'make post' for detail."; exit 1; }
+	@env DFE_POST_SERVICES='$(strip $(SERVICES))' python3 scripts/stack.py --settled
 endif
 
 # `make up` is a clone's one command: scripts/quickstart.py makes .env, picks the profile and pins the newest published stack, then the sub-make starts it. A sub-make because .tmp/profile.mk is resolved when make parses, before any recipe could write the profile into .env. PROFILE= and VERSION= count only from the make line, so a PROFILE in the shell's environment never moves the stack
@@ -623,7 +627,9 @@ check-python: ## Lint the helper scripts (config in ruff.toml)
 PYTEST_VERSION := 9.2.0
 # The seed tests parse resources/seed with the PyYAML scripts/seed.py pins. scripts/tests/test_script_locks.py holds the two pins equal
 PYYAML_VERSION := 6.0.4
-PYTEST ?= uvx --with pyyaml==$(PYYAML_VERSION) pytest@$(PYTEST_VERSION)
+# The demo tests run scripts/demo.py's deploy repo scripts over a real repo
+DULWICH_VERSION := 1.2.22
+PYTEST ?= uvx --python 3.15 --with pyyaml==$(PYYAML_VERSION) --with dulwich==$(DULWICH_VERSION) pytest@$(PYTEST_VERSION)
 
 .PHONY: print-pytest-version
 print-pytest-version:
@@ -632,6 +638,10 @@ print-pytest-version:
 .PHONY: print-pyyaml-version
 print-pyyaml-version:
 	@echo $(PYYAML_VERSION)
+
+.PHONY: print-dulwich-version
+print-dulwich-version:
+	@echo $(DULWICH_VERSION)
 
 .PHONY: check-tests
 check-tests: ## Run the helper-script unit tests (scripts/tests)
@@ -836,13 +846,25 @@ demo: ## Start the stack when it is not running, then stream live firewall syslo
 	@python3 scripts/quickstart.py running || { $(MAKE) --no-print-directory ci && python3 scripts/creds.py --write; }
 	@$(MAKE) --no-print-directory demo-run
 
+# Under the stack lock, so no update tick or proof takes the stack down while the pack goes in
 .PHONY: demo-run
 demo-run: env-files
+ifeq ($(DFE_STACK_LOCK_HELD),)
+	@python3 scripts/_stack_lock.py $(MAKE) --no-print-directory demo-run
+else
 	@python3 ./scripts/demo.py --container '$(DEMO_CONTAINER)' --generator '$(DEMO_GENERATOR)' --image '$(DEMO_PYTHON_IMAGE)' --protocol '$(DEMO_PROTOCOL)' --pruner '$(DEMO_PRUNER)' --rate '$(DEMO_RATE)' $(if $(strip $(DEV)),--dev)
+endif
+
+DEMO_REMOVE = python3 ./scripts/demo.py --remove --container '$(DEMO_CONTAINER)' --pruner '$(DEMO_PRUNER)' --image '$(DEMO_PYTHON_IMAGE)' $(if $(strip $(DEV)),--dev)
 
 .PHONY: demo-stop
 demo-stop: ## Remove the `make demo` pack: the stream, the archive pruner, its hunts and rules, the sources it created, the console dashboards and searches, and the archived files (the tables, the setup org, the ops and demo-analyst accounts stay)
-	@python3 ./scripts/demo.py --remove --container '$(DEMO_CONTAINER)' --pruner '$(DEMO_PRUNER)' --image '$(DEMO_PYTHON_IMAGE)' $(if $(strip $(DEV)),--dev) || echo 'demo-stop: part of the demo pack was not removed, see above. `make down` goes on regardless'
+	@$(DEMO_REMOVE)
+
+# The stack comes down whatever the demo leaves behind, so `down` and `clean` drop the exit code `demo-stop` passes on
+.PHONY: demo-clear
+demo-clear:
+	@$(DEMO_REMOVE) || echo 'demo-stop: part of the demo pack was not removed, see above. `make down` and `make clean` go on regardless'
 
 # ---------------------------------------------------------------------------
 # Lifecycle
@@ -854,16 +876,21 @@ ps: ## Show running containers, and warn about a deleted source's container stil
 	docker compose ps
 	@python3 scripts/instances.py --stale -- $(APPLY_FLAGS) $(PROFILE_FLAGS)
 
+# A demo the daemon updater did not see fails that update, which would otherwise remove it. A failed listing may hide one
+.PHONY: demo-hold
+demo-hold:
+	@if [ "$${DFE_UPDATE_RUNNING:-}" = 1 ]; then found="$$(docker ps --quiet --filter 'name=^$(DEMO_CONTAINER)$$')" || { echo 'demo-hold: containers cannot be listed, so a demo may be running and the stack stays up'; exit 1; }; if [ -n "$$found" ] && [ "$$found" != "$${DFE_UPDATE_DEMO_LEFT:-}" ]; then echo 'demo-hold: $(DEMO_CONTAINER) started during this update, so the stack stays up'; exit 1; fi; fi
+
 # Tears down every profile and keeps volumes. `make clean` deletes data.
 .PHONY: down
-down: demo-stop ## Stop and remove containers across all profiles and the `make demo` pack (keeps volumes)
+down: demo-hold demo-clear ## Stop and remove containers across all profiles and the `make demo` pack (keeps volumes)
 	docker compose -f docker-compose.yml --profile "*" down --remove-orphans
 
-# The engine's volume goes with its sources, so the instance indexes it wrote into env/ and the record of what `make demo` installed go too.
+# The volumes take the engine's sources and every table, so what env/ and .tmp/ record about them goes too.
 .PHONY: clean
-clean: demo-stop ## Stop and remove all containers and volumes across every profile, the `make demo` pack and dfe-engine's per-source instance indexes
+clean: demo-hold demo-clear ## Stop and remove all containers and volumes across every profile, the `make demo` pack and dfe-engine's per-source instance indexes
 	docker compose -f docker-compose.yml --profile "*" down -v --remove-orphans
-	rm -f env/*.instances .tmp/demo/installed.json
+	rm -f env/*.instances .tmp/demo/installed.json .tmp/seed-refused-sources.json
 
 # ---------------------------------------------------------------------------
 # Help

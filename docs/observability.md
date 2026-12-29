@@ -22,10 +22,7 @@ Ingested data is a different question - [troubleshooting.md](troubleshooting.md)
 
 ## The health surface is three paths, with no aliases
 
-Every DFE service serves `/livez`, `/readyz` and `/metrics` on its observability
-port and nothing else. `/healthz` and the `/health/*` paths are retired and
-**404 on every image pinned here**. `make check-compose` rejects any healthcheck
-aimed at one.
+The DFE apps serve `/livez`, `/readyz` and `/metrics`, except `dfe-hunt-runner`, which has no listener, and `dfe-hyperdx`, which keeps upstream HyperDX's `/health`. `/healthz` and the `/health/*` paths are retired on them and 404, bar dfe-ui ([below](#the-health-surface-is-three-paths-with-no-aliases)). `make check-compose` rejects a DFE healthcheck aimed at `/healthz`, `/health/live`, `/health/ready` or `/health/startup`, and no other path.
 
 | Service | Host port | Notes |
 |---|---|---|
@@ -35,34 +32,42 @@ aimed at one.
 | dfe-ui | none | all three on `:3000`, alongside the app |
 | dfe-proxy | 3000 | `/livez`, answered by Envoy itself |
 | otel-collector | 13133 | the `health_check` extension |
-| dfe-hyperdx | 8000 | `/health`, upstream HyperDX's own convention |
+| dfe-hyperdx | 8000, through dfe-hyperdx-proxy | `/health`. Under `auth`, `oauth2-proxy-hyperdx-api` holds the port and asks for a login |
 
-The metrics ports bind `DFE_BIND_HOST` and the engine, proxy and dfe-hyperdx ports `DFE_UI_BIND_HOST`, both `127.0.0.1` by default, so curl them from the box, not your laptop.
+The metrics ports bind `DFE_BIND_HOST` and the engine, proxy and dfe-hyperdx ports `DFE_UI_BIND_HOST`, both `127.0.0.1` by default, so curl them from the box, not your laptop. A `make` start has [console TLS](configuration.md#console-tls) on by default, so curl ports 3000 and 8000 over https with `--cacert certs/ca.crt`.
 
 On dfe-ui, an unknown path returns the 200 app shell rather than a 404 - Next.js routes anything it doesn't recognise to the page. Only the three paths above are served there.
 
 ## Compose gates on readiness, so the gated services report it
 
-Compose has no readiness condition. `depends_on: service_healthy` is the only
-startup gate, so anything others wait on must report READINESS.
+Compose has no readiness condition. `depends_on: service_healthy` is the only startup gate, so a DFE app others wait on reports readiness. `dfe-ui` is the exception: `dfe-proxy` waits on its `/livez`.
 
-| Service | Path | Why |
+| Service | Check | Waited on by |
 |---|---|---|
-| dfe-loader | `/readyz` | receiver and fetcher wait on it |
-| dfe-engine | `/readyz` | loader and proxy wait on it, and it provisions their schema |
-| dfe-proxy, dfe-hyperdx-proxy | Envoy admin `/ready` on 9901 | no curl in the image, so bash `/dev/tcp` sends the request |
-| dfe-hyperdx | `/health` on 8000 | its own convention, through `node`, as the image has no curl |
-| everything else | `/livez` | only dfe-ui is waited on, by dfe-proxy |
-| otel-collector | none | distroless, so nothing inside can probe `:13133` |
+| dfe-loader | `/readyz` | receiver and fetcher |
+| dfe-engine | `/readyz` | apps bar dfe-ui and dfe-hyperdx, proxy, collector |
+| ClickHouse | `SELECT 1` | engine, loader, hunt runner, dfe-hyperdx and the collector |
+| Kafka, either backend | ApiVersions or `rpk cluster health` | engine, collector, `kafka-redpanda-config` |
+| hyperdx-documentdb | its own script | dfe-hyperdx |
+| dfe-ui | `/livez` | dfe-proxy |
+| dfe-hyperdx | `/health` on 8000 | the HyperDX gates under `auth` |
+| dfe-receiver, archiver, fetcher and transforms | `/livez` | nothing |
+| dfe-proxy, dfe-hyperdx-proxy | Envoy admin `/ready` on 9901 | nothing |
+| gnmic | `/api/v1/healthz` | nothing |
+| otel-collector | none, as the image is distroless | nothing |
+
+dfe-engine provisions the schema. Kafka's check on Apache Kafka is an ApiVersions request answered with error code 0, and on Redpanda `rpk cluster health`.
+
+Only dfe-engine's image has curl, so the other checks on DFE apps and on Envoy go through bash `/dev/tcp`, or `node` in dfe-ui and dfe-hyperdx.
 
 A loader gated on liveness reports healthy while unable to reach ClickHouse, and
 the receiver starts against it.
 
 Kubernetes has separate probes and ignores `HEALTHCHECK`, so it never chooses.
 
-## Self-telemetry is pushed, bar four pulls
+## Self-telemetry is mostly pushed
 
-The stack's own telemetry leaves by a different door from the data it ingests, so a broken ingest pipeline can't take the reporting on it down. Services push to the collector, the collector pulls ClickHouse and the host and dfe-hyperdx queries what it writes.
+The stack's own telemetry leaves by a different door from the data it ingests, so a broken ingest pipeline can't take the reporting on it down. Services push to the collector, the collector pulls ClickHouse, the host and any broker, and dfe-hyperdx queries what it writes.
 
 ```mermaid
 ---
@@ -115,7 +120,7 @@ config:
 ---
 flowchart TB
     accTitle: L4 Detail -- Self-telemetry
-    accDescr: DFE services push metrics and traces over OTLP to the otel-collector. Docker's log driver forwards the stdout of the DFE containers to it while container log shipping is on. The collector pulls ClickHouse's system tables and the host's CPUs itself. It writes logs, metrics and traces to the dfe.otel_ tables, which dfe-hyperdx queries.
+    accDescr: DFE services push metrics and traces over OTLP to the otel-collector. Docker's log driver forwards the stdout of the DFE containers to it while container log shipping is on. The collector pulls ClickHouse's system tables, the host's CPUs and, on a profile with a broker, Kafka's metrics itself. It writes logs, metrics and traces to the dfe.otel_ tables, which dfe-hyperdx queries.
     subgraph pushed["Pushed"]
         direction LR
         apps("<b>DFE services</b><br/><span>OTLP :4317</span>")
@@ -125,6 +130,7 @@ flowchart TB
         direction LR
         chsys[("<b>ClickHouse</b><br/><span>system tables</span>")]
         host("<b>Host /proc</b>")
+        broker("<b>Kafka</b><br/><span>profiles with a broker</span>")
     end
     subgraph collect["Collect and query"]
         direction LR
@@ -138,6 +144,7 @@ flowchart TB
     pulled -->|scraped| collect
     class apps,col part
     class driver,host ext
+    class broker bus
     class chsys,otel store
     class hdx ui
   classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
@@ -162,7 +169,9 @@ Services PUSH. dfe-hyperdx reads ClickHouse rather than receiving anything -- th
 fork ships no OTLP receiver, so the collector's exporter writes the tables it
 queries. This is the same chain Kubernetes runs.
 
-Four of the collector's inputs are PULLS, because their sources cannot push. `host_metrics` reads the docker host's CPUs for the usage readings below. `sql_query` reads ClickHouse's own `system.metrics`, `system.events` and `system.parts` on a 30s interval - the `:9363` Prometheus endpoint is not exposed by the stack's image and these system tables are readable on any provider, managed ClickHouse included. The `prometheus` receiver scrapes the collector's own `service.telemetry` endpoint on 127.0.0.1:8888, which puts queue depth and refused/failed counts (`otelcol_*`) into the same pipeline and dfe-hyperdx's API at `dfe-hyperdx:8000`. `sql_query/usage` is the fourth, below.
+## What the collector pulls
+
+Some of the collector's inputs are PULLS, because their sources can't push. `host_metrics` reads the docker host's CPUs for the usage readings below. `sql_query` reads ClickHouse's own `system.metrics`, `system.events` and `system.parts` on a 30s interval - the `:9363` Prometheus endpoint is not exposed by the stack's image and these system tables are readable on any provider, managed ClickHouse included. The `prometheus` receiver scrapes the collector's own `service.telemetry` endpoint on 127.0.0.1:8888, which puts queue depth and refused/failed counts (`otelcol_*`) into the same pipeline and dfe-hyperdx's API at `dfe-hyperdx:8000`. `sql_query/usage` is below. On a profile with a broker, `kafka_metrics` also reads brokers, topics and consumer groups every 30s.
 
 The DFE ClickHouse Health and DFE Pipeline Health dashboards read `sql_query` and `prometheus`. DFE Kafka reads `kafka_metrics`, on a profile with a broker ([configuration](configuration.md)).
 
@@ -180,7 +189,7 @@ All three have `k8s.node.name`, the docker host's name, which joins a service's 
 
 - Compose sets CPU limits where Kubernetes counts requests, so a service counts its ceiling. When limits add up to more than the host has, cores deployed reads higher than worker-node cores.
 - A one-shot (`restart: "no"`) exits once its job is done and doesn't count. A service with no CPU limit (`DFE_SERVICE_CPUS=0`, say) counts every core on the host.
-- `make dev`, `ci`, `up`, `infra` and `apply` read the limits from the compose model of what `up` starts and hand them to the collector as `DFE_USAGE_CPU_LIMITS` and `DFE_USAGE_NODE_NAME`. A collector started by a plain `docker compose up` has neither, so cores deployed reads as not measured. `make apply` recreates the collector when an added or deleted source moved them.
+- `make dev`, `ci`, `up`, `infra` and `apply` read the limits from the compose model of what `up` starts and hand them to the collector as `DFE_USAGE_CPU_LIMITS` and `DFE_USAGE_NODE_NAME`. A plain `docker compose up` has them only in a folder the dfe-docker image set up, whose `.env` holds them as its `init` or `apply` last wrote them. Anywhere else, the published OCI compose files included, cores deployed reads as not measured. `make apply` recreates the collector when an added or deleted source moved them.
 
 ## What reports, and turning it off
 

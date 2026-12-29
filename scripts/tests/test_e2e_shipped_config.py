@@ -119,6 +119,30 @@ def test_a_rendered_service_still_runs_the_file_the_engine_renders(
 
 
 @pytest.mark.parametrize(
+    "environment,embedded",
+    [(test_e2e.HYPERDX_ENGINE_ENVIRONMENT, True), ({}, False)],
+    ids=["from-search", "no-dfe-hyperdx"],
+)
+def test_the_console_embeds_dfe_hyperdx_whenever_the_test_runs_it(
+    run_dir: Path, environment: dict[str, str], embedded: bool
+) -> None:
+    written = test_e2e.generate_compose_override(
+        engine_environment=environment,
+        engine_volumes=[],
+        rendered_services=(),
+        services={},
+    )
+    services = yaml.safe_load(Path(written).read_text(encoding="utf-8"))["services"]
+    compose = test_e2e.PROJECT_DIR / "docker-compose.yml"
+    ui = yaml.safe_load(compose.read_text(encoding="utf-8"))["services"]["dfe-ui"]
+    # The value compose gives dfe-ui once make has exported the dfe-hyperdx URL
+    on = ui["environment"]["HYPERDX_PORT"].partition(":+")[2].removesuffix("}")
+
+    expected = {"environment": {"HYPERDX_PORT": on}} if embedded else None
+    assert (services or {}).get("dfe-ui") == expected
+
+
+@pytest.mark.parametrize(
     "volumes,named",
     [
         (["./config/absent-by-test.yaml:/etc/dfe/loader.yaml:ro"], 1),

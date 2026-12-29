@@ -20,9 +20,9 @@ The hunts target also creates the orgs and rules, because the engine refuses a h
 
 Each sources, rules, hunts, orgs or accounts file is the body the engine's create route takes, named for the object it creates. An account file carries no password. A new account gets the one env/engine.env already records for it as DFE_SEED_ACCOUNT_<USERNAME>_PASSWORD. Without one it gets a fresh 32-character password, recorded there before the account is created. So a volume wipe brings the account back on the same password, which `make creds` hands over. No password is ever printed. An object the engine already holds is left as it is, so a re-run creates only what is missing. The one exception is a held source that was never deployed, which is deployed. A source whose fetcher or transform app the profile does not run is skipped, and so is one the shared fetcher cannot take beside the others, with the engine's reason. The sources end with a request for the engine to bring every app in step with them, which retries a deploy whose apps did not follow. A restart the engine asks for is printed, not run: `make apply` on a `make dev` stack needs DEV=1, which this script cannot know.
 
-Each events file is a list of records for the source it is named for. They go to dfe-receiver, which routes them by `_source` over whichever transport the stack runs, and the run waits until the source's table holds them. Events for a source the profile cannot run are skipped. Every run sends them again, and needs no login.
+Each events file is a list of records for the source it is named for. They go to dfe-receiver, which routes them by `_source` over whichever transport the stack runs, and the run waits until the source's table holds them. Events for a source the profile cannot run are skipped, and so are those of a source the last sources run could not create. Every run sends them again.
 
-The other targets log in as the bootstrap admin with the password in env/engine.env. Once the engine has retired that admin, they ask at the terminal for an account that can write what the target seeds and keep that login only for the run.
+Every target logs in as the bootstrap admin with the password in env/engine.env. Once the engine has retired that admin, they ask at the terminal for an account that can write what the target seeds and keep that login only for the run.
 
 Exit codes:
   0  every object the target creates exists, or every event landed
@@ -35,6 +35,7 @@ import getpass
 import http.client
 import json
 import re
+import secrets
 import subprocess
 import sys
 import time
@@ -50,6 +51,7 @@ from _common import (  # noqa: E402
     FETCHER_SERVICE,
     PER_SOURCE_APP_KEYS,
     PER_SOURCE_APPS_VAR,
+    REPO_ROOT,
     SEED_DIR,
     SHARED_REFUSAL,
     SOURCE_NAME,
@@ -66,7 +68,7 @@ from _common import (  # noqa: E402
 )
 import _reauth  # noqa: E402
 from _reauth import Session  # noqa: E402
-from _pipeline import ch_int, escape_literal, http_post  # noqa: E402
+from _pipeline import ch_int, ch_marker_count, escape_literal, http_post  # noqa: E402
 from init import _LEN_CREDENTIAL, _generate_secret  # noqa: E402
 from post import (  # noqa: E402
     ADMIN_NAME_KEY,
@@ -121,6 +123,8 @@ KINDS = {
 }
 LANDING_INTERVAL_SECONDS = 3.0
 LANDING_TIMEOUT_SECONDS = 60.0
+# The sources the last `make sources` could not create, each with the engine's reason
+REFUSED_SOURCES_FILE = REPO_ROOT / ".tmp" / "seed-refused-sources.json"
 # A hunt's `global_source_table_name`, the `<database>.<source>` table a source's deploy creates.
 HUNT_TABLE = re.compile(
     rf"(?P<database>[A-Za-z_][A-Za-z0-9_]*)\.(?P<table>{SOURCE_NAME.pattern})"
@@ -159,24 +163,24 @@ def _action(*, status: int) -> str:
     return "fault"
 
 
-def _await_landing(*, expected: int, source: str) -> None:
-    """Wait until the source's table holds expected rows, which proves the receiver routed the events there."""
+def _await_landing(*, expected: int, marker: str, source: str) -> None:
+    """Wait until the source's table holds this run's expected rows, which proves the receiver routed them there."""
     deadline = time.monotonic() + LANDING_TIMEOUT_SECONDS
     while True:
-        count = _row_count(source=source)
+        count = ch_marker_count(TARGET_DB, f"`{source}`", marker)
         if count is not None and count >= expected:
             return
         if time.monotonic() >= deadline:
             raise SeedError(
-                f"{TARGET_DB}.{source} holds {count} of the {expected} rows expected after "
-                f"{LANDING_TIMEOUT_SECONDS:.0f}s, so the receiver did not route the events "
+                f"{TARGET_DB}.{source} shows {count or 0} of the {expected} rows this run sent "
+                f"after {LANDING_TIMEOUT_SECONDS:.0f}s, so the receiver did not route them "
                 f"there; run `make events` again once the engine has pushed the source's route"
             )
         time.sleep(LANDING_INTERVAL_SECONDS)
 
 
-def _create(*, base: str, body: dict, kind: str, name: str, session: Session) -> None:
-    """Create one object, deploying it when it is a source and handing over its password when it is an account."""
+def _create(*, base: str, body: dict, kind: str, name: str, session: Session) -> str:
+    """Create one object, deploying a source and handing over an account's password, and return the engine's reason for a source it cannot take."""
     route = KINDS[kind].route
     headers = (
         _reauth.account_grant(account=name, base=base, session=session)
@@ -189,7 +193,7 @@ def _create(*, base: str, body: dict, kind: str, name: str, session: Session) ->
     detail = answer.get("detail", answer) if isinstance(answer, dict) else answer
     if kind == "sources" and status == 422 and SHARED_REFUSAL in str(detail):
         _print(msg=f"WARNING source {name!r} is skipped: {detail}")
-        return
+        return str(detail)
     if status != 201:
         fault = f"POST {route!r} returned HTTP {status}: {answer}"
         # A refusal can echo the request, the account's password included
@@ -207,6 +211,7 @@ def _create(*, base: str, body: dict, kind: str, name: str, session: Session) ->
             f"{engine_env}, which `make creds` hands over"
         )
         _refresh_access_summary()
+    return ""
 
 
 def _deploy(*, base: str, name: str, token: str) -> None:
@@ -232,8 +237,8 @@ def _deployed(*, body: object) -> bool:
     return isinstance(body, dict) and bool(body.get("deployed_version"))
 
 
-def _ensure(*, base: str, body: dict, kind: str, name: str, session: Session) -> None:
-    """Create one object unless the engine holds it, and deploy a source it holds undeployed."""
+def _ensure(*, base: str, body: dict, kind: str, name: str, session: Session) -> str:
+    """Create one object unless the engine holds it, deploy a source it holds undeployed, and return why it cannot take a source."""
     if kind == "accounts" and "password" in body:
         raise SeedError(
             f"{name!r} sets a password, which a seed file must not carry: `make "
@@ -248,15 +253,15 @@ def _ensure(*, base: str, body: dict, kind: str, name: str, session: Session) ->
         missing = _missing_table(body=body)
         if missing:
             _print(msg=f"SKIP {KINDS[kind].noun} {name!r}: {missing}")
-            return
+            return ""
     if action == "create" and kind == "accounts":
         body = {**body, "password": _account_password(username=name)}
     if action == "create":
-        _create(base=base, body=body, kind=kind, name=name, session=session)
-        return
+        return _create(base=base, body=body, kind=kind, name=name, session=session)
     _print(msg=f"{KINDS[kind].noun} {name!r} already exists")
     if kind == "sources" and not (_deployed(body=answer)):
         _deploy(base=base, name=name, token=session.token)
+    return ""
 
 
 def _events(*, directory: Path) -> list[tuple[str, list[dict]]]:
@@ -284,6 +289,11 @@ def _hunt_table(*, body: dict) -> tuple[str, str]:
             f"global_source_table_name {value!r} is not a <database>.<source> table"
         )
     return found["database"], found["table"]
+
+
+def _one_line(*, error: BaseException) -> str:
+    """An error's message on one line, since docker's own text can run over several."""
+    return " ".join(str(error).split())
 
 
 def _missing_table(*, body: dict) -> str:
@@ -468,6 +478,23 @@ def _refusal(*, fault: str, prompted: bool, status: int) -> str:
     return f"{fault}; {step}" if step else fault
 
 
+def _record_refused(*, refused: dict[str, str]) -> None:
+    """Replace the record of the sources this run could not create."""
+    REFUSED_SOURCES_FILE.parent.mkdir(exist_ok=True, parents=True)
+    REFUSED_SOURCES_FILE.write_text(
+        json.dumps(obj=refused), encoding="utf-8", newline="\n"
+    )
+
+
+def _refused_sources() -> dict[str, str]:
+    """The sources the last sources run could not create, empty when there is no readable record."""
+    try:
+        refused = json.loads(REFUSED_SOURCES_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return refused if isinstance(refused, dict) else {}
+
+
 def _row_count(*, source: str) -> int | None:
     """The rows in one source's table, or None when the table cannot be read."""
     return ch_int(sql=f"SELECT count() FROM {TARGET_DB}.`{source}`")
@@ -483,13 +510,18 @@ def _seed_kind(
 ) -> int:
     """Create every object of one kind the engine lacks and this stack can run, and return how many failed."""
     failed = 0
+    refused = {}
     for name, body in objects:
         try:
             reason = skip_reason(body=body, kind=kind, per_source_apps=per_source_apps)
             if reason:
                 _print(msg=f"SKIP {KINDS[kind].noun} {name!r}: {reason}")
                 continue
-            _ensure(base=base, body=body, kind=kind, name=name, session=session)
+            detail = _ensure(
+                base=base, body=body, kind=kind, name=name, session=session
+            )
+            if detail:
+                refused[name] = detail
         except (*ENGINE_FAULTS, SeedError) as error:
             _print(msg=f"FAIL {KINDS[kind].noun} {name!r}: {error}")
             failed += 1
@@ -499,11 +531,16 @@ def _seed_kind(
         except (*ENGINE_FAULTS, SeedError) as error:
             _print(msg=f"FAIL {error}")
             failed += 1
+        try:
+            _record_refused(refused=refused)
+        except OSError as error:
+            _print(msg=f"FAIL the skipped sources were not recorded: {error}")
+            failed += 1
     return failed
 
 
-def _send(*, base: str, records: list[dict], source: str, token: str) -> None:
-    """Post each record to the receiver labelled for its source, and wait until all of them land in its table."""
+def _send(*, base: str, records: list[dict], session: Session, source: str) -> None:
+    """Post each record to the receiver labelled for its source and this run, and wait until all of them land in its table."""
     if not (_profile_mk_value(key=APP_CONFIG_DIR_KEY)):
         raise SeedError(
             f"this profile's apps read a committed config, so the receiver has no "
@@ -511,7 +548,9 @@ def _send(*, base: str, records: list[dict], source: str, token: str) -> None:
         )
     service, url = _ingest_target(table=source)
     try:
-        bearer = ingest_token(base=base, ingest_url=url, token=token)
+        bearer = ingest_token(
+            base=base, ingest_url=url, password=session.password, token=session.token
+        )
     except IngestCredentialError as error:
         raise SeedError(str(error)) from error
     if service != "dfe-receiver":
@@ -519,18 +558,17 @@ def _send(*, base: str, records: list[dict], source: str, token: str) -> None:
             f"events go through dfe-receiver, which routes them by _source, and this "
             f"profile's ingest edge is {service!r}"
         )
-    before = _row_count(source=source)
-    if before is None:
+    if _row_count(source=source) is None:
         raise SeedError(
             f"{TARGET_DB}.{source} cannot be read; run `make sources` first"
         )
+    marker = secrets.token_hex(8)
     for record in records:
-        status = http_post(
-            body=_tagged(record=record, source=source), token=bearer, url=url
-        )
+        body = _tagged(record=record, marker=marker, source=source)
+        status = http_post(body=body, token=bearer, url=url)
         if (status < 200) or (status >= 300):
             raise SeedError(f"{url!r} answered HTTP {status} for source {source!r}")
-    _await_landing(expected=before + len(records), source=source)
+    _await_landing(expected=len(records), marker=marker, source=source)
     _print(msg=f"sent {len(records)} event(s) to {TARGET_DB}.{source}")
 
 
@@ -539,10 +577,12 @@ def _send_events(
     base: str,
     events: list[tuple[str, list[dict]]],
     per_source_apps: list[str],
+    session: Session,
     sources: dict[str, dict],
-    token: str,
 ) -> int:
     """Send every events file's records whose source this stack can run, and return 1 at the first that cannot be sent or seen to land."""
+    refused = _refused_sources()
+    source = ""
     try:
         for source, records in events:
             reason = skip_reason(
@@ -550,20 +590,36 @@ def _send_events(
                 kind="sources",
                 per_source_apps=per_source_apps,
             )
+            # A source added since that run takes its events, and a table outlives its source
+            if (
+                not reason
+                and source in refused
+                and not _source_deployed(base=base, name=source, token=session.token)
+            ):
+                reason = refused[source]
             if reason:
                 _print(msg=f"SKIP events for source {source!r}: {reason}")
                 continue
-            _send(base=base, records=records, source=source, token=token)
+            _send(base=base, records=records, session=session, source=source)
     except (
+        *ENGINE_FAULTS,
         http.client.HTTPException,
         IngestNotReady,
         NoIngestComponent,
-        OSError,
         SeedError,
     ) as error:
-        _print(msg=f"FAIL {error}")
+        _print(msg=f"FAIL events for source {source!r}: {_one_line(error=error)}")
         return 1
     return 0
+
+
+def _source_deployed(*, base: str, name: str, token: str) -> bool:
+    """Whether the engine holds one source and has deployed it."""
+    path = f"{KINDS['sources'].route}/{quote(safe='', string=name)}"
+    status, answer = _api_get_json(token=token, url=f"{base}{path}")
+    if status not in (200, 404):
+        raise SeedError(f"GET {path!r} returned HTTP {status}: {answer}")
+    return status == 200 and _deployed(body=answer)
 
 
 def _source_apps(*, body: dict) -> list[str]:
@@ -591,9 +647,10 @@ def _table_exists(*, database: str, table: str) -> bool:
     return count > 0
 
 
-def _tagged(*, record: dict, source: str) -> str:
-    """The JSON body for one record, labelled with the source the receiver routes it to."""
-    return json.dumps(obj={**record, "_source": source})
+def _tagged(*, record: dict, marker: str, source: str) -> str:
+    """The JSON body for one record, labelled with the source the receiver routes it to and the run's marker."""
+    tags = {**(record.get("_tags") or {}), "marker": marker}
+    return json.dumps(obj={**record, "_source": source, "_tags": tags})
 
 
 def _session(*, base: str) -> Session:
@@ -672,14 +729,14 @@ def main() -> int:
         try:
             session = _session(base=base)
         except (*ENGINE_FAULTS, SeedError) as error:
-            _print(msg=f"FAIL {error}")
+            _print(msg=f"FAIL {_one_line(error=error)}")
             return 1
         return _send_events(
             base=base,
             events=events,
             per_source_apps=per_source_apps,
+            session=session,
             sources=dict(sources),
-            token=session.token,
         )
 
     try:

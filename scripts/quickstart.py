@@ -45,7 +45,7 @@ from _common import (  # noqa: E402
     _print,
     write_dotenv,
 )
-from _registry import RegistryError  # noqa: E402
+from _registry import DISCOVERY_WORDS, RegistryError  # noqa: E402
 from _sources import enabled_apps  # noqa: E402
 
 PROFILE_KEY = resolve_profile.PROFILE_ENV_VAR
@@ -75,6 +75,17 @@ def _check_demo(
         raise QuickstartError(
             f"a stack is running here and PROFILE={args.profile!r} would move it to "
             "another profile. Run `make down` first"
+        )
+    wanted = args.version.strip()
+    pinned = dotenv.get(stack.STACK_VERSION_KEY, "").strip()
+    # A discovery word can resolve to a newer stack than the one running
+    moves = wanted in DISCOVERY_WORDS or wanted.removeprefix("v") != (
+        pinned.removeprefix("v")
+    )
+    if up and wanted and moves:
+        raise QuickstartError(
+            f"a stack is running here and VERSION={wanted!r} would pin it off "
+            f"{pinned or 'the images it runs'!r}. Run `make down` first"
         )
     reason = _refusal(
         apps=enabled_apps(profile_name=name, text=profiles_text),

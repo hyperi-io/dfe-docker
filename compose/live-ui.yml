@@ -29,6 +29,7 @@ services:
       COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
       COREPACK_HOME: /src/.yarn/corepack
       HOME: /tmp
+      NPM_CONFIG_CACHE: /src/.yarn/npm
       NEXT_PUBLIC_API_URL: ""
       NEXT_TELEMETRY_DISABLED: "1"
       NODE_ENV: development

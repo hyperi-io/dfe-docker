@@ -11,13 +11,16 @@
 Internal support module - imported by the runnable scripts, not executed directly. Resolves the repo root once and exposes the well-known file/dir locations the scripts read and write so every script agrees on where things live. Add further shared locations here, alphabetical by name.
 """
 
+import contextlib
 import datetime
+import errno
 import json
 import os
 import re
 import stat
 import subprocess
 import sys
+import tempfile
 import typing
 from pathlib import Path
 
@@ -36,6 +39,12 @@ def __find_repo_root(*, marker: str = _REPO_MARKER) -> Path:
 
 # Basic constants
 FALSY = {"", "0", "false", "no", "off"}
+
+# The self test's switches, which `make ci` reads again before it settles an update
+POST_ENABLED_KEY = "DFE_POST_ENABLED"
+INGEST_ONLY_KEY = "DFE_POST_INGEST_ONLY"
+# The services `make` was given in SERVICES, empty for the whole profile
+POST_SERVICES_ENV = "DFE_POST_SERVICES"
 
 # The key naming the address a BROWSER reaches this deployment on, and the values
 # of it that resolve on the box the stack runs on and nowhere else.
@@ -284,25 +293,52 @@ def write_private(*, path: Path, text: str, mode: int = 0o600) -> None:
 def write_dotenv(*, path: Path, text: str) -> None:
     """Write .env, or an env/<service>.env, for a checkout one user or a group runs.
 
+    The text goes to a file beside the target, which is then renamed over it, so
+    a write that fails or is killed leaves the old content whole. A link stays a
+    link, and a file the caller may not write is refused.
+
     A new file is DOTENV_MODE, or DOTENV_CEILING when the checkout's root directory
     is setgid, which is how a checkout shared with a daemon user is marked (env/ is
     setgid on every checkout, so its own bit says nothing). An existing file keeps
     the bits it has within DOTENV_CEILING, so a group-writable file stays writable
     by the group that shares it and a bit for others is dropped.
     """
-    if path.exists():
-        mode = stat.S_IMODE(path.stat().st_mode) & DOTENV_CEILING
+    target = path.resolve()
+    before = target.stat() if target.exists() else None
+    if before is not None:
+        # A rename needs only the directory, so it would take over a file this user cannot write
+        if not (os.access(target, os.W_OK)):
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(target))
+        mode = stat.S_IMODE(before.st_mode) & DOTENV_CEILING
     elif REPO_ROOT.stat().st_mode & stat.S_ISGID:
         mode = DOTENV_CEILING
     else:
         mode = DOTENV_MODE
-    write_private(mode=mode, path=path, text=text)
+    fd, name = tempfile.mkstemp(
+        dir=target.parent, prefix=f"{target.name}.", suffix=".tmp"
+    )
+    staged = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            os.fchmod(fd=fd, mode=mode)
+            if before is not None:
+                # Only root, or the owner for a group of its own, may hand a file on
+                with contextlib.suppress(PermissionError):
+                    os.fchown(fd, -1, before.st_gid)
+                with contextlib.suppress(PermissionError):
+                    os.fchown(fd, before.st_uid, -1)
+            handle.write(text)
+            handle.flush()
+            os.fsync(fd)
+        staged.replace(target)
+    finally:
+        staged.unlink(missing_ok=True)
 
 
-def _compose_env() -> dict[str, str]:
+def _compose_env(*, files: tuple[Path, ...] = (COMPOSE_FILE,)) -> dict[str, str]:
     """Return the environment with every mandatory compose key set, a placeholder filling the unset ones."""
     env = dict(os.environ)
-    for name in _required_compose_vars():
+    for name in _required_compose_vars(files=files):
         if not (env.get(name, "").strip()):
             env[name] = _COMPOSE_PLACEHOLDER
     return env

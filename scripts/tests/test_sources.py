@@ -25,6 +25,7 @@ import check_compose
 import instances
 import resolve_profile
 from _common import COMPOSE_FILE, REPO_ROOT, SERVICE_PROFILES_FILE
+from tool_gate import need_tools
 
 E2E_TESTS_FILE = REPO_ROOT / "tests" / "e2e" / "e2e-tests.yaml"
 # The ECS layers dfe-engine's elastic catalogue builds a filebeat.cisco_ios.default table on
@@ -304,6 +305,7 @@ ENGINE_ENVIRONMENT_CASES = [
         expected={
             **_ENGINE_PATHS,
             "DFE_ENGINE_KAFKA_BOOTSTRAP_SERVERS": "kafka:9092",
+            "DFE_ENGINE_DEPLOYMENT_PROFILE": "docker-single",
             "DFE_ENGINE_PROFILE": "docker-single",
             "DFE_ENGINE_TRANSPORT_BUS_PRESENT": "true",
             "DFE_ENGINE_TRANSPORT_DEFAULT": "bus",
@@ -315,6 +317,7 @@ ENGINE_ENVIRONMENT_CASES = [
         expected={
             **_ENGINE_PATHS,
             "DFE_ENGINE_KAFKA_BOOTSTRAP_SERVERS": "",
+            "DFE_ENGINE_DEPLOYMENT_PROFILE": "docker-slim",
             "DFE_ENGINE_PROFILE": "docker-slim",
             "DFE_ENGINE_TRANSPORT_BUS_PRESENT": "false",
             "DFE_ENGINE_TRANSPORT_DEFAULT": "direct",
@@ -949,6 +952,27 @@ class TestEngineEnvironment:
 
         assert set(environment) <= declared
 
+    def test_every_setting_compose_feeds_from_the_tier_is_one_a_test_overrides(
+        self,
+    ) -> None:
+        tier = resolve_profile.engine_tier(
+            configured_broker="",
+            profile_name="single",
+            renders=True,
+            transport="kafka",
+        )
+        fed = {
+            setting
+            for setting, value in _engine_service()["environment"].items()
+            if (found := re.match(r"\$\{(\w+)", str(value))) and found[1] in tier
+        }
+
+        environment = _sources.engine_environment(
+            profile_name="single", transport="kafka"
+        )
+
+        assert set(environment) == fed
+
     @pytest.mark.parametrize(
         ("variable", "setting"), sorted(_sources.ENGINE_SETTINGS.items())
     )
@@ -1315,8 +1339,7 @@ class TestSuiteEnvTree:
     """The suite's engine writes its instance index and custom keys outside the checkout's env/."""
 
     def test_the_engine_mounts_the_env_tree_it_is_given(self, tmp_path: Path) -> None:
-        if shutil.which("docker") is None:
-            pytest.skip("`docker compose config` renders the model this asserts on")
+        need_tools("docker")
         env_dir = tmp_path / "suite-env"
         override = "services:\n" + _sources.engine_override(
             environment={},
@@ -1372,11 +1395,15 @@ class TestSuiteCustomKeys:
     def test_the_apps_read_custom_keys_from_the_suite_tree(
         self, tmp_path: Path, service: str, keys: dict[str, str]
     ) -> None:
-        if shutil.which("docker") is None:
-            pytest.skip("`docker compose config` renders the model this asserts on")
-        found = REPO_ROOT / "env" / "dfe-loader.custom.env"
-        if found.exists():
-            pytest.skip(f"{found} already exists in this checkout")
+        need_tools("docker")
+        # A copy of the project, so no env file of the checkout is written
+        project = tmp_path / "project"
+        shutil.copytree(REPO_ROOT / "compose", project / "compose")
+        shutil.copy(COMPOSE_FILE, project)
+        (project / "env").mkdir()
+        (project / "env" / "dfe-loader.custom.env").write_text(
+            "FOUND_KEY=found\n", encoding="utf-8"
+        )
         suite_env = tmp_path / "suite-env"
         suite_env.mkdir()
         (suite_env / "dfe-loader.custom.env").write_text("SUITE_KEY=suite\n", "utf-8")
@@ -1385,24 +1412,16 @@ class TestSuiteCustomKeys:
         )
         fragment = tmp_path / "instances.yml"
         instances.write({"dfe-loader": ["a"]}, env_dir=suite_env, path=fragment)
-        made_dir = not found.parent.exists()
-        found.parent.mkdir(parents=True, exist_ok=True)
-        found.write_text("FOUND_KEY=found\n", encoding="utf-8")
-        try:
-            override = _sources.suite_env_override(
-                compose_text=COMPOSE_FILE.read_text(encoding="utf-8"),
-                env_dir=suite_env,
-            )
-            environ, _ = check_compose._check_env()
-            model = check_compose._config_json(
-                env=environ,
-                files=[COMPOSE_FILE.name, str(fragment)],
-                fragment=override,
-            )
-        finally:
-            found.unlink()
-            if made_dir:
-                found.parent.rmdir()
+        override = _sources.suite_env_override(
+            compose_text=COMPOSE_FILE.read_text(encoding="utf-8"),
+            env_dir=suite_env,
+        )
+        environ, _ = check_compose._check_env()
+        model = check_compose._config_json(
+            env=environ,
+            files=[str(project / COMPOSE_FILE.name), str(fragment)],
+            fragment=override,
+        )
 
         assert model is not None
         environment = model["services"][service]["environment"]

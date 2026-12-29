@@ -19,6 +19,9 @@ from pathlib import Path
 
 import pytest
 
+import demo
+import seed
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 # Written only when it differs, as the real resolver does: make re-reads a
@@ -55,9 +58,9 @@ def _copy_makefile(*, resolver: str, root: Path) -> Path:
         resolver, encoding="utf-8", newline="\n"
     )
     # The goals that reuse a live network run it while make parses, and a precheck that cannot run refuses the start.
-    shutil.copy(
-        REPO_ROOT / "scripts" / "proxy_tls.py", root / "scripts" / "proxy_tls.py"
-    )
+    # `ci` takes the stack lock before anything else it runs
+    for name in ("_stack_lock.py", "proxy_tls.py"):
+        shutil.copy(REPO_ROOT / "scripts" / name, root / "scripts" / name)
     return root
 
 
@@ -277,6 +280,7 @@ def test_a_start_goal_over_the_demo_starts_what_the_demo_left(
         "port_check",
         "post",
         "quickstart",
+        "stack",
     ):
         (root / "scripts" / f"{name}.py").touch()
     (root / "scripts" / "demo.py").write_text(_DEMO_REMOVE, encoding="utf-8")
@@ -297,3 +301,92 @@ def test_a_start_goal_over_the_demo_starts_what_the_demo_left(
     (up,) = [call for call in calls if " up -d " in call]
     assert "docker-compose.instances.yml" not in up
     assert " up -d dfe-loader COMPOSE_FILE=" in up
+
+
+@pytest.mark.parametrize(
+    ("goal", "passes"),
+    [
+        pytest.param("demo-stop", False, id="demo-stop"),
+        pytest.param("down", True, id="down"),
+        pytest.param("clean", True, id="clean"),
+    ],
+)
+def test_a_demo_left_behind_fails_demo_stop_alone(
+    checkout: Path, goal: str, passes: bool
+) -> None:
+    (checkout / "scripts" / "demo.py").write_text(
+        "raise SystemExit(1)\n", encoding="utf-8"
+    )
+    docker = checkout / "bin" / "docker"
+    docker.parent.mkdir()
+    docker.write_text('#!/bin/sh\necho "$@" >> docker.log\n', encoding="utf-8")
+    docker.chmod(0o755)
+
+    result = _make(args=[goal], cwd=checkout, path=docker.parent)
+
+    assert (result.returncode == 0) is passes, result.stdout + result.stderr
+    if passes:
+        log = (checkout / "docker.log").read_text(encoding="utf-8")
+        assert any(" down" in line for line in log.splitlines())
+
+
+@pytest.mark.parametrize(
+    ("left", "listing", "passes"),
+    [
+        pytest.param(
+            "0123456789ab",
+            "echo 0123456789ab",
+            True,
+            id="the-one-the-tick-could-not-remove",
+        ),
+        pytest.param(
+            "ba9876543210", "echo 0123456789ab", False, id="one-started-since"
+        ),
+        pytest.param(
+            "", "echo 0123456789ab", False, id="one-started-where-none-was-left"
+        ),
+        pytest.param("", "exit 1", False, id="containers-cannot-be-listed"),
+    ],
+)
+def test_an_update_stays_up_for_a_demo_started_during_it(
+    checkout: Path, left: str, listing: str, passes: bool
+) -> None:
+    docker = checkout / "bin" / "docker"
+    docker.parent.mkdir()
+    docker.write_text(f"#!/bin/sh\n{listing}\n", encoding="utf-8")
+    docker.chmod(0o755)
+
+    args = ["demo-hold", "DFE_UPDATE_RUNNING=1", f"DFE_UPDATE_DEMO_LEFT={left}"]
+    result = _make(args=args, cwd=checkout, path=docker.parent)
+
+    assert (result.returncode == 0) is passes, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    ("goal", "kept"),
+    [pytest.param("clean", False, id="clean"), pytest.param("down", True, id="down")],
+)
+def test_only_a_volume_wipe_removes_the_records_of_the_stack(
+    checkout: Path, goal: str, kept: bool
+) -> None:
+    records = [
+        checkout / path.relative_to(REPO_ROOT)
+        for path in (demo.INSTALLED_FILE, seed.REFUSED_SOURCES_FILE)
+    ]
+    records.append(checkout / "env" / "dfe-loader.instances")
+    for record in records:
+        record.parent.mkdir(exist_ok=True, parents=True)
+        record.touch()
+    docker = checkout / "bin" / "docker"
+    docker.parent.mkdir()
+    docker.write_text('#!/bin/sh\necho "$@" >> docker.log\n', encoding="utf-8")
+    docker.chmod(0o755)
+
+    result = _make(args=[goal], cwd=checkout, path=docker.parent)
+
+    assert result.returncode == 0, result.stderr
+    assert [record.exists() for record in records] == [kept] * len(records)
+    log = (checkout / "docker.log").read_text(encoding="utf-8")
+    (down,) = [call.split() for call in log.splitlines() if " down " in call]
+    wipes = {"-v", "--volumes"} & set(down)
+    assert bool(wipes) is not kept

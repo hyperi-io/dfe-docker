@@ -1,3 +1,13 @@
+<!--
+Project:   dfe-docker
+File:      docs/profiles.md
+Purpose:   What each profile runs and the memory it takes
+Language:  Markdown
+
+License:   BUSL-1.1
+Copyright: (c) 2026 HYPERI PTY LIMITED
+-->
+
 # Profiles
 
 This repo owns every profile in `service_profiles.yaml`. Nothing generates them.
@@ -11,7 +21,7 @@ Pick one with `make up PROFILE=<profile>`, which writes it to `.env` as `DFE_PRO
 | `slim`   | gRPC      |              |     X      |      X       |             |                       |                      |                   |
 | `single` | Kafka     |      X       |     X      |      X       |      X      |           X           |          X           |         X         |
 
-dfe-fetcher runs one container for every fetcher source. The three transforms run one container per source once a source created through the engine binds one. dfe-engine runs a fetcher or a transform for a source on Kafka only, so `slim` runs neither and there is no gRPC profile that does.
+One dfe-fetcher container runs every fetcher source. The three transforms run one container per source once a source created through the engine binds one. dfe-engine runs a fetcher or a transform for a source on Kafka only, so `slim` runs neither and there is no gRPC profile that does.
 
 Every profile runs the engine, the UI, dfe-hyperdx and the self-monitoring collector, from its `core`, `hyperdx` and `otel` footprint keys. `single` adds the broker and Kafbat. The matching `.env` flag overrides each key and a profile that leaves a key out gets its default:
 
@@ -35,7 +45,7 @@ Each profile's working set and sum of container limits are in the [README](../RE
 
 ## Memory per container
 
-Measured on 2026-11-24 with stack 2.2.3 on a 32-thread Linux host. `make up PROFILE=<profile>` started the stack, then `make post` ran while `docker stats --no-stream` sampled every container eight times, 3 seconds apart. Each figure is the container's peak across the eight samples. No source is bound and nothing else is sent, so this is a light load.
+These are the figures of one run of each profile, and another host or stack reads differently. `make up PROFILE=<profile>` started the stack, then `make post` ran while `docker stats --no-stream` sampled every container eight times, 3 seconds apart. Each figure is the container's peak across the eight samples. No source is bound and nothing else is sent, so this is a light load.
 
 | Container | `slim` peak (MiB) | `single` peak (MiB) | Limit (MiB) |
 |---|---:|---:|---:|

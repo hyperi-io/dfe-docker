@@ -184,3 +184,17 @@ def test_an_overlay_of_nothing_built_leaves_the_stack_images_alone() -> None:
     text = build_dev_images.overlay_text(components=[])
 
     assert "DFE_ENGINE_STACK_IMAGES" not in text
+
+
+def test_a_failed_clone_names_the_url_without_its_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Nothing listens on port 1, so the clone fails at once
+    monkeypatch.setenv("DFE_SRC_REMOTE", "http://user:s3cr@t@127.0.0.1:1")
+    monkeypatch.setenv("DFE_SRC_CACHE", str(tmp_path))
+
+    with pytest.raises(build_dev_images._BuilderError) as raised:
+        build_dev_images._cached_clone(repo_dir="dfe-loader", service="dfe-loader")
+
+    assert "http://127.0.0.1:1/dfe-loader.git" in raised.value.msg
+    assert "s3cr" not in raised.value.msg

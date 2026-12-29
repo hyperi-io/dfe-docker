@@ -78,6 +78,9 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
+      - name: Pull Docker Hub images through Google's public mirror
+        uses: ./.github/actions/hub-mirror
+
       # Each step runs the make target `make check` runs locally (docs/checks.md).
       - name: Validate compose
         run: make check-compose
@@ -100,12 +103,12 @@ jobs:
         run: make check-python RUFF=ruff
 
       # Unit tests over the helper scripts, on a tmp_path .env. pipx builds the
-      # venv on the interpreter it is given, and PyYAML is injected for the seed
-      # tests, which parse resources/seed.
+      # venv on the interpreter it is given. PyYAML is injected for the seed
+      # tests, and dulwich for the demo's deploy repo tests.
       - name: Install pytest
         run: |
           pipx install --python "${{ steps.python.outputs.python-path }}" "pytest==$(make -s print-pytest-version)"
-          pipx inject pytest "pyyaml==$(make -s print-pyyaml-version)"
+          pipx inject pytest "pyyaml==$(make -s print-pyyaml-version)" "dulwich==$(make -s print-dulwich-version)"
 
       # The zero_ok tile test reads the ClickHouse pin through oras
       - name: Install oras
@@ -272,6 +275,20 @@ jobs:
             !${{ env.WORK }}/default/access-summary.md
           retention-days: 1
 
+      # No other job starts this broker
+      - name: Start the Apache Kafka broker and make a topic
+        timeout-minutes: 10
+        run: |
+          export PATH="$DOCKER_ONLY"
+          cd "$WORK/default"
+          topics() { docker compose exec -T kafka-apache /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 "$@" --topic ci-smoke; }
+          docker compose up -d --wait --wait-timeout 300 kafka-apache
+          topics --create
+          # A second start finds the volume already formatted
+          docker compose up -d --wait --wait-timeout 300 --force-recreate --no-deps kafka-apache
+          topics --describe
+          docker compose rm --stop --force kafka-apache kafka-apache-init
+
       - name: Start the default profile and reach the console
         timeout-minutes: 20
         run: |
@@ -304,6 +321,7 @@ jobs:
           # A full runner disk stops writes, so a rowless demo shows it
           df -h "$(docker info --format '{{.DockerRootDir}}')" || true
           docker compose exec -T kafka-redpanda rpk cluster health || true
+          docker compose --profile kafka-apache logs --no-color --tail 100 kafka-apache kafka-apache-init || true
 
       - name: Tear the stack down
         if: always()
@@ -402,6 +420,7 @@ jobs:
 
       # The demo file holds the whole stack plus the demo
       - name: Start the demo and reach the console
+        id: demo
         timeout-minutes: 25
         working-directory: ${{ env.COMPOSE_DIR }}
         env:
@@ -463,7 +482,7 @@ jobs:
 
       # The slice's counters cover every container in it
       - name: Check the demo fitted in 8 GiB
-        if: always() && env.COMPOSE_DIR != ''
+        if: always() && steps.demo.outcome != 'skipped'
         run: |
           slice=/sys/fs/cgroup/demo.slice
           limit="$(cat "$slice/memory.max")"
@@ -471,8 +490,14 @@ jobs:
           echo "limit $limit, peak $peak with page cache"
           cat "$slice/memory.events"
           test "$limit" = "$((8 * 1024 ** 3))"
-          # A peak under 1 GiB means the containers ran outside the slice
-          test "$peak" -gt "$((1024 ** 3))"
+          # The counters cover only what ran inside the slice
+          pids="$(docker compose -f "$COMPOSE_DIR/$FILE" ps -q | xargs -r docker inspect --format '{{.State.Pid}}' | grep -vx 0)"
+          for pid in $pids; do
+            if ! grep -q '^0::/demo\.slice/' "/proc/$pid/cgroup"; then
+              echo "::error::a container runs outside demo.slice: $(cat "/proc/$pid/cgroup")"
+              exit 1
+            fi
+          done
           grep -qx 'oom_kill 0' "$slice/memory.events"
 
       - name: Show what did not come up
@@ -563,19 +588,26 @@ jobs:
       - name: Install oras
         uses: oras-project/setup-oras@7aaaa39a92a58d993bf61fb110ec1fe52ce4b965 # v2.0.5
 
-      # The candidate is the newest release, or on a dispatch the newest stack of any kind, and the start the newest release below it, both run by this commit's compose
+      # The candidate is the newest release, on a release dispatch the stack it ships, on another dispatch the newest stack of any kind, and the start the newest release below it, both run by this commit's compose
       - name: Pick the two stacks
         timeout-minutes: 5
+        env:
+          RELEASING: ${{ inputs.from-head == 'true' || inputs.tag != '' }}
         run: |
           python3 - <<'PY'
           import os
+          import subprocess
           import sys
           sys.path.insert(0, "scripts")
           import _registry
           repo = _registry.manifest_repo()
           published = {tag for tag in _registry.list_tags(repo=repo) if _registry._SEMVER.match(tag)}
           dispatched = os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch"
-          to = os.environ.get("UPGRADE_TO") or _registry.latest_tag(prereleases="include" if dispatched else "exclude", repo=repo)
+          to = os.environ.get("UPGRADE_TO")
+          # A release is judged on the stack it ships, never on a newer candidate
+          if not to and os.environ["RELEASING"] == "true":
+              to = subprocess.run([sys.executable, "scripts/quickstart_json.py", "--print-stack"], check=True, capture_output=True, text=True).stdout.strip()
+          to = to or _registry.latest_tag(prereleases="include" if dispatched else "exclude", repo=repo)
           start = os.environ.get("UPGRADE_FROM")
           for name, value in (("upgrade-from", start), ("upgrade-to", to)):
               if value and value not in published:
@@ -749,8 +781,8 @@ jobs:
   # Tags and publishes on `Release: true` or a dispatch
   release:
     name: Release
-    # An image that fails CI never gets a tag
-    needs: [compose, dockerfile, image, image-windows, published]
+    # Nothing is tagged unless every job named here passed
+    needs: [compose, dockerfile, image, image-windows, published, upgrade]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-26.04
     timeout-minutes: 20
@@ -850,7 +882,7 @@ jobs:
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$tag" --generate-notes "${kind[@]}"
 
       # Non-fatal: the release is out, and an old tag commits nothing
-      - name: Commit VERSION and CHANGELOG.md back
+      - name: Commit CHANGELOG.md back
         if: steps.plan.outputs.will-release == 'true' && inputs.tag == ''
         continue-on-error: true
         env:

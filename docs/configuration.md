@@ -39,7 +39,7 @@ The sections follow [.env.example](../.env.example): stack-wide settings first, 
 
 | Variable                                         | Use                                                                                  | Default                                                             |
 |--------------------------------------------------|--------------------------------------------------------------------------------------|---------------------------------------------------------------------|
-| `DFE_CONTAINER_PREFIX`                           | Prepended to every container name, for a second stack on this host. It changes names only, so set `COMPOSE_PROJECT_NAME` and new host ports with it | empty                                                               |
+| `DFE_CONTAINER_PREFIX`                           | Prepended to every container name, for a second stack on this host. It changes names only, so set `COMPOSE_PROJECT_NAME`, new host ports and, under console TLS, `DFE_NETWORK_SUBNET` with it | empty                                                               |
 
 ### Profile selection
 
@@ -51,13 +51,15 @@ The sections follow [.env.example](../.env.example): stack-wide settings first, 
 | `DFE_HYPERDX_ENABLED`                            | Toggle to start dfe-hyperdx + its proxy + DocumentDB. Ignored with `DFE_CORE_ENABLED=false`, since dfe-hyperdx signs callers in with the engine's token | unset, the profile decides                                          |
 | `DFE_OTEL_ENABLED`                               | Toggle to start the collector                                                        | unset, the profile decides                                          |
 | `DFE_GNMIC_ENABLED`                              | Toggle to start gnmic, which streams gNMI telemetry to the collector. Needs the collector. [gnmi.md](gnmi.md) | `false`                                                             |
+| `DFE_GNMIC_USERNAME`                             | Login for a gNMI target that names none of its own                                                            | unset                                                               |
+| `DFE_GNMIC_PASSWORD`                             | Password for that login                                                                                       | unset                                                               |
+| `DFE_GNMIC_CONFIG`                               | The gnmic config file, a path under `config/`                                                                 | `gnmic/gnmic.yaml`                                                  |
+| `DFE_GNMIC_VERSION`                              | gnmic image tag and digest                                                                                    | pinned in `docker-compose.yml`                                      |
 | `KAFBAT_ENABLED`                                 | Toggle to turn on Kafbat                                                             | `true`                                                              |
 
 ### Host exposure
 
-Which interface each published port binds. Ports are grouped by audience --
-The per-port
-table and the UI classes are in [operating.md](operating.md#port-exposure-is-split-by-audience).
+Which interface each published port binds. The per-port table and the UI classes are in [operating.md](operating.md#port-exposure-is-split-by-audience).
 
 | Variable                                         | Use                                                                                  | Default                                                             |
 |--------------------------------------------------|--------------------------------------------------------------------------------------|---------------------------------------------------------------------|
@@ -78,9 +80,7 @@ It defaults to `https://localhost`, or `http://localhost` with `DFE_PROXY_TLS=fa
 
 [Console TLS](#console-tls) is on by default, so it must start with `https://` unless `DFE_PROXY_TLS=false`.
 
-The ancestors list keeps `http://localhost` and `http://127.0.0.1` at the UI port
-alongside it, so setting an origin never takes the console away from an operator
-working on the box itself.
+The embedded views also allow `localhost` and `127.0.0.1` at the UI port, over `http` and `https`.
 
 | Variable                                         | Use                                                                                  | Default                                                             |
 |--------------------------------------------------|--------------------------------------------------------------------------------------|---------------------------------------------------------------------|
@@ -134,7 +134,7 @@ Ceilings, not reservations, sized for the default profile on a 16 GB box. `make 
 | Variable                                         | Use                                                                                  | Default                                                             |
 |--------------------------------------------------|--------------------------------------------------------------------------------------|---------------------------------------------------------------------|
 | `DFE_BROKER_CPUS`                                | CPU ceiling of the broker                                                            | `1.5`                                                               |
-| `DFE_BROKER_MEMORY`                              | Memory ceiling of the broker. Keep it above `REDPANDA_MEMORY` or the broker is OOM-killed. A published file fixes it at `8G` and takes an override file, see [evaluating](evaluating.md#raising-the-brokers-memory) | `2560M`                                                             |
+| `DFE_BROKER_MEMORY`                              | Memory ceiling of the broker. Redpanda starts with less than `REDPANDA_MEMORY` where the limit can't hold it, see [broker](broker.md). A published file fixes it at `8G` and takes an override file, see [evaluating](evaluating.md#raising-the-brokers-memory) | `2560M`                                                             |
 | `DFE_CLICKHOUSE_CPUS`                            | CPU ceiling of ClickHouse                                                            | `2.0`                                                               |
 | `DFE_CLICKHOUSE_MEMORY`                          | Memory ceiling of ClickHouse                                                         | `3G`                                                                |
 | `DFE_HYPERDX_MEMORY`                             | Memory ceiling of dfe-hyperdx, which needs more than the service tier's | `2G`                                                                |
@@ -203,7 +203,6 @@ Compose maps them onto scalo's `version_check.enabled` and `version_check.send_i
 | `CLICKHOUSE_EXTERNAL_NATIVE_PORT`                | Native port the collector dials on an external `CLICKHOUSE_HOST`. Leave unset for the bundled container | `9000`                                                              |
 | `CLICKHOUSE_SECURE`                              | TLS to an external `CLICKHOUSE_HOST` for dfe-engine, dfe-hunt-runner and the connection the engine hands dfe-hyperdx (`https://`), on `true`, `1` or `yes`. The collector and the loader do not read it | `false`                                                             |
 | `CLICKHOUSE_KEEP_FREE_SPACE_BYTES`               | Free disk the bundled ClickHouse keeps. Below it an insert fails with `NOT_ENOUGH_SPACE` rather than fill the disk it shares with the broker. The server stays up. 5 GiB fits a laptop. A host with a large data disk raises it, for example to 21474836480 (20 GiB) | `5368709120` |
-| `CLICKHOUSE_DB`                                  | Database dfe-engine provisions and connects to                                       | `default`                                                           |
 | `CLICKHOUSE_USERNAME`                            | ClickHouse admin username, which only dfe-engine connects as                         | `default`                                                           |
 | `CLICKHOUSE_PASSWORD`                            | ClickHouse admin password, which only dfe-engine connects with                       | generated                                                           |
 | `CLICKHOUSE_KEEPER_PASSWORD`                     | The bundled ClickHouse's embedded Keeper identity, which every znode is created under and which is fixed for the life of the `clickhouse-data` volume. Compose will not start without it | generated                                                           |
@@ -429,6 +428,7 @@ The same toggle points the engine at dfe-hyperdx: with it on, the engine receive
 | `DFE_HYPERDX_VERSION`                            | Version of the dfe-hyperdx fork image to use                                         | pinned by `make stack` from the SSoT (fail-loud, like every image)  |
 | `DFE_HYPERDX_API_PORT`                           | dfe-hyperdx API host port, on `dfe-hyperdx-proxy`                                        | `8000`                                                              |
 | `DFE_HYPERDX_APP_PORT`                           | dfe-hyperdx App UI host port, on `dfe-hyperdx-proxy`                                     | `8090`                                                              |
+| `DFE_HYPERDX_EMBED_PORT`                         | Host port of the dfe-hyperdx embed the console frames, on `dfe-proxy`                    | `8091`                                                              |
 | `DFE_HYPERDX_APP_URL`                            | Scheme and host only, no port, the browser uses to reach dfe-hyperdx, overrides `DFE_EXTERNAL_ORIGIN` | follows `DFE_EXTERNAL_ORIGIN`                                       |
 | `DFE_HYPERDX_BASE_URL`                           | Where the ENGINE reaches dfe-hyperdx, name an external one here                          | `http://dfe-hyperdx:8000`                                           |
 | `DFE_HYPERDX_TEAM`                               | Team name when the token has no group claim                                      | `dfe`                                                               |
@@ -533,7 +533,7 @@ The DFE images are published from the component repos and `make stack` pins each
 - `ghcr.io/hyperi-io/dfe-transform-vrl`
 - `ghcr.io/hyperi-io/dfe-ui`
 
-This repo publishes `ghcr.io/hyperi-io/dfe-docker`, the image that sets up a folder and the compose files under its `compose`, `demo` and `demo-<pack>` tags. The third-party images are `clickhouse/clickhouse-server`, `quay.io/strimzi/kafka`, `redpandadata/redpanda`, `ghcr.io/kafbat/kafka-ui`, `envoyproxy/envoy`, `otel/opentelemetry-collector-contrib`, `ghcr.io/documentdb/documentdb/documentdb-local` and `quay.io/oauth2-proxy/oauth2-proxy`. The compose files name each with the variable that pins it.
+This repo publishes `ghcr.io/hyperi-io/dfe-docker`, the image that sets up a folder and the compose files under its `compose`, `demo` and `demo-<pack>` tags. The third-party images are `clickhouse/clickhouse-server`, `quay.io/strimzi/kafka`, `redpandadata/redpanda`, `ghcr.io/kafbat/kafka-ui`, `envoyproxy/envoy`, `otel/opentelemetry-collector-contrib`, `ghcr.io/openconfig/gnmic`, `ghcr.io/documentdb/documentdb/documentdb-local` and `quay.io/oauth2-proxy/oauth2-proxy`. The compose files name each with the variable that pins it.
 
 
 ## Related

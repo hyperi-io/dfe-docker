@@ -9,8 +9,8 @@
 
 """Assert that no document links at a file that is not there.
 
-The docs are audience-scoped documents under `docs/` plus the README that routes
-between them. They cross-link heavily and the README's whole job is to send
+The docs are audience-scoped documents under `docs/`, the worked examples under
+`examples/` and the README that routes between them. They cross-link heavily and the README's whole job is to send
 people elsewhere, so a deleted or renamed file is a silent breakage: the link
 still looks like a link, and the reader finds out, not the author.
 
@@ -21,8 +21,6 @@ Scope, so a green run is not read as more than it earns:
 - The FILE half of a link is resolved, not the `#anchor`. A link to a real file
   with a stale anchor still passes here.
 """
-
-from __future__ import annotations
 
 import re
 import sys
@@ -58,9 +56,10 @@ _ROOT_DOCS = ("README.md",)
 def _documents() -> list[Path]:
     """Return every document that ships prose, root files included."""
     docs = sorted((REPO_ROOT / "docs").glob("*.md"))
+    examples = sorted((REPO_ROOT / "examples").rglob("*.md"))
     required = [REPO_ROOT / name for name in _ROOT_DOCS]
     optional = [REPO_ROOT / name for name in _OPTIONAL]
-    return [*required, *(p for p in optional if p.is_file()), *docs]
+    return [*required, *(p for p in optional if p.is_file()), *docs, *examples]
 
 
 def _broken_links(path: Path) -> list[str]:

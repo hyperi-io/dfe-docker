@@ -160,6 +160,19 @@ def _tag_order(tag: str) -> tuple:
     return _sort_key(version=tag)
 
 
+def is_downgrade(*, applied: str, target: str) -> bool:
+    """Return whether the target ranks below the applied version, an image mix ranked by the stack under it.
+
+    A pair that cannot be ranked, such as a hand-written state file, is not a downgrade because there is no order to refuse on.
+    """
+    try:
+        return _sort_key(version=target.partition(IMAGES_INFIX)[0]) < _sort_key(
+            version=applied.partition(IMAGES_INFIX)[0]
+        )
+    except RegistryError:
+        return False
+
+
 def images_version(*, pins: Iterable[str], version: str) -> str:
     """Return a version naming the set of image pins laid over it, whatever their order."""
     joined = "\n".join(sorted(pins))

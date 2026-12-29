@@ -15,7 +15,7 @@ console never gets its dfe-hyperdx view, and the engine answers 503 `hyperdx_abs
 Its session signing key comes from `make init`, or the fork signs with a key
 published upstream; so does its token encryption key, in a format it parses.
 
-Read the way compose reads it: the `.tmp/profile.mk` values resolve_profile writes for a profile, expanded over the `${NAME:-default}` and `${NAME:+value}` forms docker-compose.yml uses.
+Read off `docker compose config` over the `.tmp/profile.mk` values resolve_profile writes for a profile.
 """
 
 import re
@@ -23,10 +23,12 @@ from pathlib import Path
 
 import pytest
 
+import check_compose
 import init
 import post
 import resolve_profile
 from _common import COMPOSE_FILE, RENDERED_PROFILES, REPO_ROOT
+from tool_gate import need_tools
 
 _CONSOLE_SERVICE = "dfe-ui"
 _ENGINE_SERVICE = "dfe-engine"
@@ -40,12 +42,12 @@ _HEX_AES256 = re.compile(r"[0-9a-f]{64}")
 _IN_STACK_HYPERDX = "http://dfe-hyperdx:8000"
 _JWKS_URL = "http://dfe-engine:8000/.well-known/jwks.json"
 
-_INTERPOLATION = re.compile(r"\$\{([A-Z0-9_]+):([-+])([^{}]*)\}")
-
 # Every key a profile resolution must decide for itself, whatever the developer's
 # own environment says.
 _FOOTPRINT_KEYS = (
     "DFE_PROFILE",
+    "DFE_CORE_ENABLED",
+    "DFE_HYPERDX_EMBED_PORT",
     "DFE_HYPERDX_ENABLED",
     "DFE_HYPERDX_BASE_URL",
     "DFE_HYPERDX_RESOLVED",
@@ -65,46 +67,16 @@ _PROXY_CONFIGS = (
 )
 
 
-def _service_environment(*, service: str) -> dict[str, str]:
-    """Return one service's `environment:` block as {key: compose template}."""
-    found: dict[str, str] = {}
-    in_service = False
-    in_environment = False
-    for raw in COMPOSE_FILE.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not (line) or line.startswith("#"):
-            continue
-        indent = len(raw) - len(raw.lstrip())
-        if indent == 2:
-            in_service = line == f"{service}:"
-            in_environment = False
-            continue
-        if not (in_service):
-            continue
-        if indent == 4:
-            in_environment = line == "environment:"
-            continue
-        if in_environment and indent == 6:
-            key, _, value = line.partition(": ")
-            found[key] = value
-    if not (found):
-        raise AssertionError(
-            f"{COMPOSE_FILE.name} gives {service} no environment block"
-        )
-    return found
-
-
-def _expand(*, template: str, values: dict[str, str]) -> str:
-    """Resolve `${NAME:-default}` and `${NAME:+value}` innermost first, as compose interpolates them."""
-    while (match := _INTERPOLATION.search(template)) is not None:
-        name, operator, word = match.groups()
-        value = values.get(name, "").strip()
-        if operator == "-":
-            replacement = value or word
-        else:
-            replacement = word if value else ""
-        template = template[: match.start()] + replacement + template[match.end() :]
-    return template
+def _service_environment(
+    *, service: str, values: dict[str, str] | None = None
+) -> dict[str, str]:
+    """Return the `environment:` compose gives one service with these variables set and no env file."""
+    need_tools("docker")
+    env, _ = check_compose._check_env()
+    env.update(values or {})
+    config = check_compose._scratch_config(env=env, env_files={})
+    assert config is not None, "the registry compose path did not resolve"
+    return config["services"][service]["environment"]
 
 
 def _exports(
@@ -136,17 +108,17 @@ def _exports(
 
 def _engine_hyperdx(*, exports: dict[str, str]) -> tuple[str, str]:
     """Return the (enabled, base URL) the engine container receives."""
-    environment = _service_environment(service=_ENGINE_SERVICE)
+    environment = _service_environment(service=_ENGINE_SERVICE, values=exports)
     return (
-        _expand(template=environment["DFE_ENGINE_HYPERDX_ENABLED"], values=exports),
-        _expand(template=environment["DFE_ENGINE_HYPERDX_BASE_URL"], values=exports),
+        environment["DFE_ENGINE_HYPERDX_ENABLED"],
+        environment["DFE_ENGINE_HYPERDX_BASE_URL"],
     )
 
 
 def _console_hyperdx_port(*, exports: dict[str, str]) -> str:
     """Return the embed port dfe-ui receives, which it reads as dfe-hyperdx being there."""
-    environment = _service_environment(service=_CONSOLE_SERVICE)
-    return _expand(template=environment["HYPERDX_PORT"], values=exports)
+    environment = _service_environment(service=_CONSOLE_SERVICE, values=exports)
+    return environment["HYPERDX_PORT"]
 
 
 @pytest.mark.parametrize("profile", RENDERED_PROFILES)
@@ -211,14 +183,18 @@ def test_an_external_hyperdx_is_the_one_the_engine_is_given(
     )
 
     assert _engine_hyperdx(exports=exports) == ("true", external)
+    assert _console_hyperdx_port(exports=exports) == "8091"
 
 
 def test_hyperdx_verifies_the_engines_token() -> None:
-    environment = _service_environment(service=_HYPERDX_SERVICE)
+    # Literals, so no .env value can switch the mode or move the keys
+    environment = _service_environment(
+        service=_HYPERDX_SERVICE,
+        values={"DFE_AUTH_MODE": "none", "DFE_ENGINE_JWKS_URL": "http://other/jwks"},
+    )
 
-    # A literal, so no .env or env/hyperdx.env value can switch the mode
     assert environment["DFE_AUTH_MODE"] == "oidc-proxy"
-    assert _expand(template=environment["DFE_ENGINE_JWKS_URL"], values={}) == _JWKS_URL
+    assert environment["DFE_ENGINE_JWKS_URL"] == _JWKS_URL
 
 
 @pytest.mark.parametrize("key", [_SESSION_KEY, _TOKEN_KEY])

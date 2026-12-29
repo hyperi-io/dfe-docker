@@ -31,6 +31,8 @@ that fires with nothing new does not take the standing stack away. A failed
 version runs again on the next fire. A checkout with no pinned version always
 runs. Under `latest` or `rc` the word names no fixed images, so a pass also records a digest of the pins and a new image set is proven again.
 
+A streaming `make demo` pack, or a failed container listing, fails the run before any step.
+
 One run at a time. The proof holds the checkout's stack lock (.dfe-stack.lock,
 shared with the daemon updater) for its whole run, so an update tick that fires
 mid-proof skips itself rather than running ``make ci`` over the e2e stack. A
@@ -73,6 +75,7 @@ Usage:
 """
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -107,12 +110,13 @@ ACCEPTANCE_REQUIREMENTS = Path("scripts") / "acceptance" / "requirements.txt"
 CHROME_NAMES = ("google-chrome", "google-chrome-stable", "chrome")
 
 
-def _proven_key(*, version: str) -> str:
+def _proven_key(*, env_file: Path | None = None, version: str) -> str:
     """Return what a pass is recorded against: the version, plus the pins' digest under a discovery word."""
-    if (version not in _registry.DISCOVERY_WORDS) or not (ENV_FILE.is_file()):
+    env_file = env_file or ENV_FILE
+    if (version not in _registry.DISCOVERY_WORDS) or not (env_file.is_file()):
         return version
     values = _common._parse_dotenv(
-        text=ENV_FILE.read_text(encoding="utf-8", errors="replace")
+        text=env_file.read_text(encoding="utf-8", errors="replace")
     )
     pins = [
         f"{key}={value}" for key, value in values.items() if key.endswith("_VERSION")
@@ -369,6 +373,44 @@ def source_step(work: Path, env: dict[str, str]) -> bool:
     return all(passed)
 
 
+def demo_problem() -> str | None:
+    """Why `make ci` could remove a `make demo` pack, or None when none is streaming."""
+    named = _capture(
+        argv=["make", "--silent", "--no-print-directory", "print-demo-container"]
+    )
+    name = named.stdout.strip()
+    if named.returncode != 0 or not name:
+        return f"`make print-demo-container` failed: {named.stderr.strip()!r}"
+    listed = _capture(
+        argv=[
+            "docker",
+            "ps",
+            "--quiet",
+            "--filter",
+            "status=running",
+            "--filter",
+            f"name=^{re.escape(name)}$",
+        ]
+    )
+    if listed.returncode != 0:
+        return f"containers can't be listed, so a demo may be running: {listed.stderr.strip()!r}"
+    if listed.stdout.strip():
+        return f"the `make demo` pack is streaming ({name}), run `make demo-stop` first"
+    return None
+
+
+def _capture(*, argv: list[str]) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        argv,
+        capture_output=True,
+        check=False,
+        cwd=PROJECT_DIR,
+        encoding="utf-8",
+        errors="replace",
+        text=True,
+    )
+
+
 def read_marker(path: Path) -> str:
     return path.read_text(encoding="utf-8").strip() if path.is_file() else ""
 
@@ -398,6 +440,11 @@ def run_proof() -> int:
     if version and not skip and not force and read_marker(PROVEN_MARKER) == proven:
         log(f"SKIP {proven} is already proven, DFE_PROOF_FORCE=1 runs it again")
         return 0
+    # Asked under the stack lock, which `make demo` needs too
+    problem = demo_problem()
+    if problem is not None:
+        log(f"FAIL {problem}; nothing was run")
+        return 1
     results: dict[str, bool] = {}
     work = Path(tempfile.mkdtemp(prefix="dfe-proof-"))
     try:

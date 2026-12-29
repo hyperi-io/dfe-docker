@@ -33,8 +33,6 @@ transport the profile runs. The transport comes from ``service_profiles.yaml``,
 which is where every other tool here reads it from.
 """
 
-from __future__ import annotations
-
 import argparse
 import os
 import subprocess

@@ -12,6 +12,7 @@ The suite's steps around the stacks are stood in for at the suite's own function
 boundaries, and every command it would run is recorded in order.
 """
 
+import contextlib
 import ipaddress
 import json
 import subprocess
@@ -23,17 +24,40 @@ import yaml
 import test_e2e
 
 
-def test_a_leftover_suite_project_is_removed_before_any_test(
+_HERE = f"{test_e2e.PROJECT_DIR}\n"
+
+
+@pytest.mark.parametrize(
+    ("containers", "volumes", "recorded", "removed"),
+    [
+        pytest.param("", "", None, True, id="nothing-held"),
+        pytest.param(_HERE, "data\n", "dfe-e2e", True, id="a-killed-run"),
+        pytest.param("", "data\n", "dfe-e2e", True, id="volumes-of-a-killed-run"),
+        pytest.param("", "data\n", None, False, id="someone-elses-volumes"),
+        pytest.param(_HERE, "", None, False, id="not-made-by-the-suite"),
+        pytest.param("/elsewhere\n", "", "dfe-e2e", False, id="another-directory"),
+    ],
+)
+def test_only_a_suite_project_of_this_checkout_is_removed(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    containers: str,
+    volumes: str,
+    recorded: str | None,
+    removed: bool,
 ) -> None:
     steps: list[object] = []
+    record = tmp_path / "suite-project"
+    if recorded:
+        record.write_text(recorded, encoding="utf-8")
+    listings = {("docker", "ps"): containers, ("docker", "volume"): volumes}
 
     def _run_cmd(args, capture=False, cwd=None):
         steps.append(list(args))
-        return subprocess.CompletedProcess(
-            args=args, returncode=0, stdout="", stderr=""
-        )
+        out = listings.get(tuple(args[:2]), "")
+        return subprocess.CompletedProcess(args=args, returncode=0, stdout=out)
 
+    monkeypatch.setattr(test_e2e, "SUITE_PROJECT_FILE", record)
     monkeypatch.setattr(test_e2e, "run_cmd", _run_cmd)
     monkeypatch.setattr(test_e2e, "project_containers", lambda: [])
     monkeypatch.setattr(test_e2e, "running_engine_environment", lambda: {})
@@ -53,9 +77,10 @@ def test_a_leftover_suite_project_is_removed_before_any_test(
     for key in ("COMPOSE_PROJECT_NAME", "DFE_CONTAINER_PREFIX"):
         monkeypatch.delenv(key, raising=False)
 
-    test_e2e.run_suite(
-        test_e2e.TestContext(), "ci", [_Test()], persistent_services=["clickhouse"]
-    )
+    with contextlib.nullcontext() if removed else pytest.raises(SystemExit):
+        test_e2e.run_suite(
+            test_e2e.TestContext(), "ci", [_Test()], persistent_services=["clickhouse"]
+        )
 
     leftover = [
         "docker",
@@ -68,8 +93,26 @@ def test_a_leftover_suite_project_is_removed_before_any_test(
         "--volumes",
         "--remove-orphans",
     ]
-    assert leftover in steps
-    assert steps.index(leftover) < steps.index("test") < steps.index("put_back")
+    if removed:
+        assert steps.index(leftover) < steps.index("test") < steps.index("put_back")
+    else:
+        assert leftover not in steps
+        assert "test" not in steps
+
+
+def test_a_listing_docker_cannot_inspect_is_not_read_as_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _run_cmd(args, capture=False, cwd=None):
+        failed = args[1] == "inspect"
+        out = "" if failed else "a\n"
+        return subprocess.CompletedProcess(
+            args=args, returncode=int(failed), stderr="", stdout=out
+        )
+
+    monkeypatch.setattr(test_e2e, "run_cmd", _run_cmd)
+
+    assert test_e2e.project_containers() is None
 
 
 def test_stack_down_reaches_the_profiles_services_inherit(

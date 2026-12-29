@@ -17,11 +17,10 @@
 #    LOG_LEVEL=debug ./scripts/test-e2e.py                       # Verbose service logs
 
 # /// script
-# requires-python = ">=3.12"
+# requires-python = ">=3.15"
 # dependencies = [
 #     "playwright==1.63.0",
 #     "pyyaml==6.0.4",
-#     "zstandard==0.25.0",
 # ]
 # ///
 
@@ -116,6 +115,8 @@ RUN_ID = f"e2e-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
 TMP_DIR = PROJECT_DIR / ".tmp" / "e2e" / RUN_ID
 # The test engine's custom keys and instance indexes, kept out of the found stack's env/
 SUITE_ENV_DIR = TMP_DIR / "env"
+# Names the compose project this checkout's suite made, until its volumes are removed
+SUITE_PROJECT_FILE = PROJECT_DIR / ".tmp" / "e2e" / "suite-project"
 # What the client reads of it: the engine writes on the daemon's side of that bind, so each read starts from a copy taken out of the engine container
 SUITE_ENV_MIRROR = TMP_DIR / "env-mirror"
 
@@ -330,6 +331,8 @@ HYPERDX_ENGINE_ENVIRONMENT = {
     "DFE_ENGINE_HYPERDX_ENABLED": "true",
     "DFE_ENGINE_HYPERDX_BASE_URL": "http://dfe-hyperdx:8000",
 }
+# Compose leaves dfe-ui's embed port empty unless make exported the dfe-hyperdx URL
+HYPERDX_UI_ENVIRONMENT = {"HYPERDX_PORT": "${DFE_HYPERDX_EMBED_PORT:-8091}"}
 # dfe-hyperdx seeds a team's sources on the first request that carries an identity.
 HYPERDX_READY_TIMEOUT = 180
 # The source the search runs on, which is the table the rule has to scan.
@@ -786,6 +789,10 @@ def generate_compose_override(
         service=SCHEMA_AUTHORITY_SERVICE,
         volumes=engine_volumes,
     )
+    if engine_environment.get("DFE_ENGINE_HYPERDX_ENABLED") == "true":
+        content += _sources.engine_override(
+            environment=HYPERDX_UI_ENVIRONMENT, service="dfe-ui", volumes=[]
+        )
     if shipped:
         content += "configs:\n"
         for config_name, text in sorted(shipped.items()):
@@ -1222,6 +1229,9 @@ def project_containers():
     if not (ids):
         return []
     inspected = run_cmd(["docker", "inspect", *ids], capture=True)
+    if inspected.returncode != 0:
+        LOGGER.error(f"Could not inspect this project's containers: {inspected.stderr}")
+        return None
     try:
         return _stack_state.containers(json.loads(inspected.stdout or "[]"))
     except ValueError:
@@ -1427,6 +1437,34 @@ def end_isolation():
 
 
 # ------------------------------------------------------------------------------
+# Foreign Suite Project
+# - Why the named project is not this checkout's suite to remove, empty when it
+#   is or when docker holds nothing under the name
+# ------------------------------------------------------------------------------
+def foreign_suite_project(suite_project):
+    label = f"label={_stack_state.PROJECT_LABEL}={suite_project}"
+    owner = f'{{{{.Label "{_stack_state.WORKING_DIR_LABEL}"}}}}'
+    containers = run_cmd(
+        ["docker", "ps", "--all", "--filter", label, "--format", owner], capture=True
+    )
+    volumes = run_cmd(
+        ["docker", "volume", "ls", "--quiet", "--filter", label], capture=True
+    )
+    if containers.returncode != 0 or volumes.returncode != 0:
+        return "docker could not list what it holds"
+    owners = set(containers.stdout.splitlines())
+    if owners - {str(PROJECT_DIR)}:
+        return "it has containers started from another directory"
+    if not (owners) and not (volumes.stdout.split()):
+        return ""
+    try:
+        recorded = SUITE_PROJECT_FILE.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        recorded = ""
+    return "" if recorded == suite_project else "no suite run here made it"
+
+
+# ------------------------------------------------------------------------------
 # Suite Down
 # - Removes the suite's project and its volumes, named so it never reaches the found one
 # ------------------------------------------------------------------------------
@@ -1450,6 +1488,8 @@ def suite_down(suite_project):
         LOGGER.warning(
             f"Compose project '{suite_project}' was not removed: {(result.stderr or result.stdout or '').strip()}"
         )
+        return
+    SUITE_PROJECT_FILE.unlink(missing_ok=True)
 
 
 # ------------------------------------------------------------------------------
@@ -5105,9 +5145,17 @@ def run_suite(ctx, mode, tests, persistent_services):
     expected = expected_hashes(found)
     project = found_project()
     # A killed run leaves its suite project behind, holding the host ports and its old volumes.
-    suite_down(
-        _stack_state.suite_environ(os.environ, project=project)["COMPOSE_PROJECT_NAME"]
-    )
+    name = _stack_state.suite_environ(os.environ, project=project)[
+        "COMPOSE_PROJECT_NAME"
+    ]
+    foreign = foreign_suite_project(name)
+    if foreign:
+        error(
+            msg=f"Nothing was stopped: compose project '{name}' is not removed, as {foreign}. If it is a leftover of this suite, run `docker compose --project-name {name} --profile '*' down --volumes`"
+        )
+    suite_down(name)
+    SUITE_PROJECT_FILE.parent.mkdir(exist_ok=True, parents=True)
+    SUITE_PROJECT_FILE.write_text(name, encoding="utf-8")
     suite_project = None
     signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(128 + signum))
     try:

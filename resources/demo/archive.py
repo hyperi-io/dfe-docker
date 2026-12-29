@@ -9,12 +9,13 @@
 
 """Read and clear the archive volume for `make demo`.
 
-dfe-archiver files each source's lines under <root>/<source>_land/ and has no retention of its own. `make demo` runs this in a throwaway Python container with the volume at /a: `prune` runs in a loop beside the stack so the demo's own files stay small, `count` and `show` back the demo's PASS check, and `purge` empties a source's directory when the demo is removed.
+dfe-archiver files each source's lines under <root>/<source>_land/ and has no retention of its own. `make demo` runs this in a throwaway Python container with the volume at /a: `prune` runs in a loop beside the stack so the demo's own files stay small, `count` and `show` back the demo's PASS check, and `purge` deletes what was created since the demo made a source, when the demo is removed.
 
 Standard library only.
 """
 
 import argparse
+import os
 import sys
 import time
 from pathlib import Path
@@ -23,8 +24,10 @@ LAND_SUFFIX = "_land"
 SAMPLE_CHARS = 200
 
 
-def objects(*, root: Path, sources: list[str]) -> list[Path]:
-    """Every file under root, or under the named sources' directories, oldest first."""
+def objects(
+    *, root: Path, sources: list[str], written_since: float = 0.0
+) -> list[Path]:
+    """Every file under root, or under the named sources' directories, modified since `written_since`, oldest first."""
     bases = [root / f"{name}{LAND_SUFFIX}" for name in sources] if sources else [root]
     found = []
     for base in bases:
@@ -32,11 +35,47 @@ def objects(*, root: Path, sources: list[str]) -> list[Path]:
             for path in base.rglob("*"):
                 # The archiver rolls files away while this scans, so one that has gone is skipped
                 try:
-                    if path.is_file():
+                    if path.is_file() and path.stat().st_mtime >= written_since:
                         found.append((path.stat().st_mtime, path))
                 except FileNotFoundError:
                     continue
     return [path for _, path in sorted(found)]
+
+
+def born(*, path: Path) -> float:
+    """When the file was created, refused where the filesystem keeps no such time."""
+    found = os.statx(path, os.STATX_BTIME)
+    if not found.stx_mask & os.STATX_BTIME:
+        raise OSError(f"{path} has no creation time, so it may predate the demo")
+    return found.stx_btime
+
+
+def made_since(
+    *, root: Path, since: dict[str, float] | None, sources: list[str]
+) -> list[Path]:
+    """Each named source's files created since its time, oldest first, or all of them when no times are given. A source with no time has none."""
+    if since is None:
+        return objects(root=root, sources=sources)
+    # The archiver appends to a file it opened earlier, so only its creation time says whose it is
+    found = [
+        path
+        for name in sources
+        if name in since
+        for path in objects(root=root, sources=[name])
+        if born(path=path) >= since[name]
+    ]
+    return sorted(found, key=lambda path: path.stat().st_mtime)
+
+
+def empty_directories(*, root: Path, sources: list[str]) -> None:
+    """Remove each directory under the named sources that holds nothing. The archiver recreates one it rolls into again."""
+    for name in sources:
+        base = root / f"{name}{LAND_SUFFIX}"
+        for directory in sorted(
+            (path for path in base.rglob("*") if path.is_dir()), reverse=True
+        ):
+            if not any(directory.iterdir()):
+                directory.rmdir()
 
 
 def prune(
@@ -45,15 +84,16 @@ def prune(
     max_bytes: int,
     now: float,
     root: Path,
+    since: dict[str, float] | None = None,
     sources: list[str],
 ) -> int:
     """Delete the named sources' files older than the age, then the oldest until the rest fit the cap, and return how many went."""
     removed = 0
-    for path in objects(root=root, sources=sources):
+    for path in made_since(root=root, since=since, sources=sources):
         if now - path.stat().st_mtime > max_age_seconds:
             path.unlink()
             removed += 1
-    kept = objects(root=root, sources=sources)
+    kept = made_since(root=root, since=since, sources=sources)
     total = sum(path.stat().st_size for path in kept)
     for path in kept:
         if total <= max_bytes:
@@ -61,32 +101,23 @@ def prune(
         total -= path.stat().st_size
         path.unlink()
         removed += 1
-    # A directory the archiver rolls into again is recreated, so emptied ones can go
-    for name in sources:
-        base = root / f"{name}{LAND_SUFFIX}"
-        for directory in sorted(
-            (path for path in base.rglob("*") if path.is_dir()), reverse=True
-        ):
-            if not any(directory.iterdir()):
-                directory.rmdir()
+    empty_directories(root=root, sources=sources)
     return removed
 
 
-def purge(*, root: Path, sources: list[str]) -> int:
-    """Delete everything the named sources' directories hold, and the directories, and return how many files went."""
-    removed = 0
+def purge(
+    *, root: Path, since: dict[str, float] | None = None, sources: list[str]
+) -> int:
+    """Delete the named sources' files created since their times, then each directory left empty, and return how many files went."""
+    found = made_since(root=root, since=since, sources=sources) if sources else []
+    for path in found:
+        path.unlink()
+    empty_directories(root=root, sources=sources)
     for name in sources:
         base = root / f"{name}{LAND_SUFFIX}"
-        if not base.is_dir():
-            continue
-        for path in sorted(base.rglob("*"), reverse=True):
-            if path.is_file():
-                path.unlink()
-                removed += 1
-            else:
-                path.rmdir()
-        base.rmdir()
-    return removed
+        if base.is_dir() and not any(base.iterdir()):
+            base.rmdir()
+    return len(found)
 
 
 def sample(*, path: Path) -> str:
@@ -125,18 +156,35 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("action", choices=("count", "show", "prune", "purge"))
     parser.add_argument("--root", default="/a", type=Path)
     parser.add_argument("--sources", default="", help="comma-separated source names")
+    parser.add_argument(
+        "--since",
+        help="comma-separated <source>=<epoch seconds>, before which prune and purge leave files",
+    )
+    parser.add_argument(
+        "--written-since",
+        default=0.0,
+        help="epoch seconds, before which count ignores a file",
+        type=float,
+    )
     parser.add_argument("--limit", default=3, type=int)
     parser.add_argument("--max-age-minutes", default=15.0, type=float)
     parser.add_argument("--max-megabytes", default=200.0, type=float)
     parser.add_argument("--interval-minutes", default=0.0, type=float)
     args = parser.parse_args(argv)
     sources = [name for name in args.sources.split(",") if name]
+    since = None
+    if args.since is not None:
+        pairs = (pair.rpartition("=") for pair in args.since.split(",") if pair)
+        since = {name: float(when) for name, _, when in pairs}
     if args.action == "count":
-        print(len(objects(root=args.root, sources=sources)))
+        found = objects(
+            root=args.root, sources=sources, written_since=args.written_since
+        )
+        print(len(found))
     elif args.action == "show":
         print("\n".join(show(limit=args.limit, root=args.root, sources=sources)))
     elif args.action == "purge":
-        print(purge(root=args.root, sources=sources))
+        print(purge(root=args.root, since=since, sources=sources))
     else:
         # With an interval this is the demo's pruner, which runs until its container is removed
         while True:
@@ -145,6 +193,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_bytes=int(args.max_megabytes * 1024 * 1024),
                 now=time.time(),
                 root=args.root,
+                since=since,
                 sources=sources,
             )
             print(f"pruned {removed} file(s)", flush=True)
@@ -155,4 +204,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except OSError as error:
+        sys.exit(str(error))

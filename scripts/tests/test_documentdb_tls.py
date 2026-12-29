@@ -14,6 +14,7 @@ Removing a directory leaves a running container holding the deleted one, so dfe-
 import hashlib
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -29,7 +30,11 @@ ONE_SHOTS = Path(__file__).resolve().parents[2] / "compose" / "one-shots.yml"
 FILES = ("ca/ca.crt", "server/tls.key", "server/tls.crt")
 REWRITE = "wrote a new CA and gateway certificate"
 
-pytestmark = pytest.mark.skipif(shutil.which("openssl") is None, reason="needs openssl")
+# The script passes -noenc, which macOS's own openssl lacks
+pytestmark = pytest.mark.skipif(
+    sys.platform != "linux" or shutil.which("openssl") is None,
+    reason="needs Linux and its openssl",
+)
 
 
 class _Tags(yaml.SafeLoader):
@@ -51,9 +56,9 @@ def _run(*, shims: Path, tls: Path) -> str:
     services = yaml.load(ONE_SHOTS.read_text(encoding="utf-8"), Loader=_Tags)[
         "services"
     ]
-    script = services["hyperdx-documentdb-tls"]["command"][0].replace(
-        "cd /tls", f"cd {tls}"
-    )
+    command = services["hyperdx-documentdb-tls"]["command"][0]
+    # compose reads $$ as $
+    script = command.replace("cd /tls", f"cd {tls}").replace("$$", "$")
     result = subprocess.run(
         ["sh", "-c", script],
         capture_output=True,
@@ -88,15 +93,30 @@ def test_a_valid_pair_is_left_alone(tls: tuple[Path, Path]) -> None:
     assert _digests(tls=volume) == before
 
 
-@pytest.mark.parametrize("broken", FILES, ids=["no-ca", "no-key", "no-leaf"])
-def test_a_missing_file_renews_the_pair_in_the_same_directories(
-    tls: tuple[Path, Path], broken: str
+@pytest.mark.parametrize(
+    ("broken", "anothers"),
+    [
+        pytest.param("ca/ca.crt", False, id="no-ca"),
+        pytest.param("server/tls.key", False, id="no-key"),
+        pytest.param("server/tls.crt", False, id="no-leaf"),
+        pytest.param("ca/ca.crt", True, id="another-ca"),
+        pytest.param("server/tls.key", True, id="another-key"),
+    ],
+)
+def test_a_broken_set_is_renewed_in_the_same_directories(
+    tls: tuple[Path, Path], tmp_path: Path, broken: str, anothers: bool
 ) -> None:
     volume, shims = tls
     _run(shims=shims, tls=volume)
     inodes = {name: (volume / name).stat().st_ino for name in ("ca", "server")}
+    content = b""
+    if anothers:
+        other = tmp_path / "other"
+        other.mkdir()
+        _run(shims=shims, tls=other)
+        content = (other / broken).read_bytes()
     before = _digests(tls=volume)
-    (volume / broken).write_bytes(b"")
+    (volume / broken).write_bytes(content)
 
     said = _run(shims=shims, tls=volume)
     assert {name: (volume / name).stat().st_ino for name in ("ca", "server")} == inodes

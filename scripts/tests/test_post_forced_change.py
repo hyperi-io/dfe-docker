@@ -16,7 +16,12 @@ password the engine holds, whatever the change answered, because nothing else
 records it.
 """
 
+import errno
+import json
+import os
 import stat
+import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -463,8 +468,74 @@ def test_a_refused_login_skips_the_hunt_claim_once_the_admin_is_retired(
     assert "SKIP  the bootstrap admin is retired" in capsys.readouterr().err
 
 
-def test_a_change_with_no_answer_and_no_login_after_keeps_the_new_password(
+def _no_response(args: list[str], timeout: float) -> subprocess.CompletedProcess:
+    return subprocess.CompletedProcess(args, 1, "", "TimeoutError: timed out")
+
+
+def _exec_hangs(args: list[str], timeout: float) -> subprocess.CompletedProcess:
+    raise subprocess.TimeoutExpired(args, timeout)
+
+
+def _exec_cannot_start(args: list[str], timeout: float) -> subprocess.CompletedProcess:
+    raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM))
+
+
+_UNANSWERED = pytest.mark.parametrize(
+    "unanswered",
+    [_no_response, _exec_hangs, _exec_cannot_start],
+    ids=["no-response", "exec-hung", "exec-not-started"],
+)
+
+
+def _over_the_transport(
+    monkeypatch: pytest.MonkeyPatch,
+    serve: Callable[[str, dict, str], tuple[int, object] | None],
+    unanswered: Callable[[list[str], float], subprocess.CompletedProcess],
+) -> None:
+    """Carry each request through the real transport, `serve` giving None for one that gets no answer."""
+
+    def _run(args: list[str], **kwargs):
+        spec = json.loads(kwargs["env"][post.API_REQUEST_KEY])
+        answer = serve(spec["url"], json.loads(spec["body"]), spec["token"])
+        if answer is None:
+            return unanswered(args, kwargs["timeout"])
+        status, body = answer
+        return subprocess.CompletedProcess(args, 0, f"{status}\n{json.dumps(body)}", "")
+
+    monkeypatch.setattr(post.subprocess, "run", _run)
+    monkeypatch.setattr(post, "in_stack", lambda: True)
+
+
+def test_a_change_that_never_started_puts_dotenv_back(
     issued: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The engine was never asked, so it still holds the issued password even with every later request unanswered."""
+    engine = _Engine(password=_ISSUED, sends_flag=True)
+    calls: list[str] = []
+
+    def _logged_in_then_nothing(url: str, payload: dict, token: str):
+        calls.append(url)
+        if len(calls) == 1:
+            return engine.post_json(url, payload, token=token)
+        return None
+
+    _over_the_transport(monkeypatch, _logged_in_then_nothing, _exec_cannot_start)
+
+    login = post.login(base=_BASE)
+
+    assert login.token == ""
+    assert "did not take the new one" in login.fault
+    assert issued.read_text(encoding="utf-8") == _ENV
+    assert engine.password == _ISSUED
+
+
+@pytest.mark.parametrize(
+    "unanswered", [_no_response, _exec_hangs], ids=["no-response", "exec-hung"]
+)
+def test_a_change_with_no_answer_and_no_login_after_keeps_the_new_password(
+    issued: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    unanswered: Callable[[list[str], float], subprocess.CompletedProcess],
 ) -> None:
     """With neither answer the engine may hold the new password, so env/engine.env keeps it."""
     summary = post.ACCESS_SUMMARY_FILE
@@ -472,42 +543,45 @@ def test_a_change_with_no_answer_and_no_login_after_keeps_the_new_password(
     engine = _Engine(password=_ISSUED, sends_flag=True)
     calls: list[str] = []
 
-    def _applied_then_silent(
-        url: str, payload: dict, token: str = "", timeout: int = 30
-    ):
+    def _applied_then_silent(url: str, payload: dict, token: str):
         calls.append(url)
         if len(calls) == 1:
-            return engine.post_json(url, payload, token=token, timeout=timeout)
+            return engine.post_json(url, payload, token=token)
         if url.endswith(post.CHANGE_PASSWORD_PATH):
-            engine.post_json(url, payload, token=token, timeout=timeout)
-        raise post.ApiUnreachable(f"POST {url} from dfe-engine: timed out")
+            engine.post_json(url, payload, token=token)
+        return None
 
-    monkeypatch.setattr(post, "_api_post_json", _applied_then_silent)
+    _over_the_transport(monkeypatch, _applied_then_silent, unanswered)
 
     login = post.login(base=_BASE)
 
     assert login.token == ""
     assert _recorded(issued) == engine.password != _ISSUED
     assert "access-summary.md still holds the old one" in login.fault
+    assert "import urllib" not in login.fault
     assert _ISSUED in summary.read_text(encoding="utf-8")
 
 
+@_UNANSWERED
 def test_a_lost_change_the_engine_did_not_take_puts_dotenv_back(
-    issued: Path, monkeypatch: pytest.MonkeyPatch
+    issued: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    unanswered: Callable[[list[str], float], subprocess.CompletedProcess],
 ) -> None:
     """The issued password still logs in, which settles that the change never landed."""
     engine = _Engine(password=_ISSUED, sends_flag=True)
 
-    def _lost(url: str, payload: dict, token: str = "", timeout: int = 30):
+    def _lost(url: str, payload: dict, token: str):
         if url.endswith(post.CHANGE_PASSWORD_PATH):
-            raise post.ApiUnreachable(f"POST {url} from dfe-engine: timed out")
-        return engine.post_json(url, payload, token=token, timeout=timeout)
+            return None
+        return engine.post_json(url, payload, token=token)
 
-    monkeypatch.setattr(post, "_api_post_json", _lost)
+    _over_the_transport(monkeypatch, _lost, unanswered)
 
     login = post.login(base=_BASE)
 
     assert login.token == ""
+    assert "import urllib" not in login.fault
     assert issued.read_text(encoding="utf-8") == _ENV
     assert engine.password == _ISSUED
 

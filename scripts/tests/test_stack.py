@@ -19,13 +19,16 @@ The repin itself is asserted against fixed releases and digests, so what is pinn
 
 import hashlib
 import json
+import os
 import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
+import _common
 import _registry
 import stack
 from _common import COMPOSE_FILE, COMPOSE_ONE_SHOTS_FILE
@@ -240,11 +243,24 @@ def _digest_of(tag: str) -> str:
 # The stack-manifest's real tag shape: semver beside `sha256-<digest>` tags.
 _MANIFEST_TAGS = "2.1.0\n2.2.0-rc.12\nsha256-99ba56dfc0cc\n2.2.0-rc.13\n"
 
+_COMPOSE_IMAGE_KEYS = sorted(
+    key
+    for key in _common._required_compose_vars(
+        files=(COMPOSE_FILE, COMPOSE_ONE_SHOTS_FILE)
+    )
+    if key.endswith("_VERSION")
+)
+
 _FRAGMENT = (
     "# rendered for docker\n"
     f"DFE_ENGINE_VERSION=v1.22.8@sha256:{'a' * 64}  # ghcr.io/hyperi-io/dfe-engine\n"
     f"CLICKHOUSE_VERSION=25.8@sha256:{'b' * 64}\n"
     f"DFE_CULVERT_VERSION=v2.1.28@sha256:{'c' * 64}\n"
+    f"APACHE_KAFKA_VERSION=4.3.2@sha256:{'d' * 64}\n"
+) + "".join(
+    f"{key}=1.0.0@sha256:{'e' * 64}\n"
+    for key in _COMPOSE_IMAGE_KEYS
+    if key not in ("CLICKHOUSE_VERSION", "DFE_ENGINE_VERSION")
 )
 
 
@@ -329,6 +345,7 @@ def test_a_discovery_word_resolves_with_no_gh_and_no_token(
     assert f"DFE_STACK_VERSION={word}\n" in written
     assert "HTTP_PORT=8080" in written
     assert "DFE_CULVERT_VERSION" not in written
+    assert "APACHE_KAFKA_VERSION" not in written
 
 
 def test_the_github_release_repin_runs_only_when_asked(
@@ -352,6 +369,30 @@ def test_the_github_release_repin_runs_only_when_asked(
     assert asked == ["fallback"]
 
 
+@pytest.mark.parametrize("updating", [True, False])
+def test_the_updaters_record_names_the_image_mix_that_was_pinned(
+    anonymous_oras: Path,
+    dotenv: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    updating: bool,
+) -> None:
+    """The releases are resolved again here, and may have moved since the updater looked."""
+    pins = {"DFE_ENGINE_VERSION": f"DFE_ENGINE_VERSION=v9.9.9@sha256:{'c' * 64}"}
+    path = dotenv.parent / stack.UPDATE_PENDING_NAME
+    raw = {"attempts": 1, "images": [], "last_try": "2026-01-02T00:00:00+00:00"}
+    path.write_text(json.dumps(raw | {"source": None, "target": "2.1.0"}), "utf-8")
+    monkeypatch.setattr(stack, "_latest_image_pins", lambda *, prereleases: pins)
+    monkeypatch.setenv(stack.REPIN_ENV, "1")
+    monkeypatch.setenv(stack.UPDATE_RUNNING_ENV, "1" if updating else "")
+    monkeypatch.setattr(sys, "argv", ["stack.py", "latest"])
+
+    assert stack.main() == 0
+
+    mix = _registry.images_version(pins=pins.values(), version="2.1.0")
+    target = json.loads(path.read_text(encoding="utf-8"))["target"]
+    assert (target == mix) is updating
+
+
 def test_an_explicit_version_never_repins(
     anonymous_oras: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -365,6 +406,71 @@ def test_an_explicit_version_never_repins(
     monkeypatch.setattr(sys, "argv", ["stack.py", "2.2.0-rc.13"])
 
     assert stack.main() == 0
+
+
+@pytest.mark.parametrize(
+    "before",
+    [
+        pytest.param("DFE_LOADER_VERSION=old\n", id="env-kept"),
+        pytest.param(None, id="no-env-made"),
+    ],
+)
+def test_a_stack_missing_an_image_pins_nothing(
+    anonymous_oras: Path,
+    capsys: pytest.CaptureFixture[str],
+    dotenv: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    before: str | None,
+) -> None:
+    fragment = anonymous_oras.parent / "fragment.txt"
+    kept = [
+        line
+        for line in fragment.read_text(encoding="utf-8").splitlines()
+        if not line.startswith("DFE_LOADER_VERSION=")
+    ]
+    fragment.write_text("\n".join(kept) + "\n", encoding="utf-8")
+    if before is None:
+        dotenv.unlink()
+    else:
+        dotenv.write_text(before, encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["stack.py", "2.2.0-rc.13"])
+
+    assert stack.main() == 1
+
+    assert "no image for DFE_LOADER_VERSION" in "".join(capsys.readouterr())
+    after = dotenv.read_text(encoding="utf-8") if dotenv.exists() else None
+    assert after == before
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        pytest.param(
+            "CLICKHOUSE_VERSION=1\nA=1\nCLICKHOUSE_VERSION=0\n",
+            "CLICKHOUSE_VERSION=2\nA=1\nCLICKHOUSE_VERSION=2\n",
+            id="every-assignment",
+        ),
+        pytest.param(
+            "export CLICKHOUSE_VERSION=1\n  CLICKHOUSE_VERSION := 0\n",
+            "CLICKHOUSE_VERSION=2\nCLICKHOUSE_VERSION=2\n",
+            id="export-and-make-forms",
+        ),
+        pytest.param(
+            "# CLICKHOUSE_VERSION=\nCLICKHOUSE_VERSION=1\n",
+            "# CLICKHOUSE_VERSION=\nCLICKHOUSE_VERSION=2\n",
+            id="placeholder-above-an-assignment",
+        ),
+        pytest.param(
+            "# CLICKHOUSE_VERSION=\nA=1\n# CLICKHOUSE_VERSION=\n",
+            "CLICKHOUSE_VERSION=2\nA=1\n# CLICKHOUSE_VERSION=\n",
+            id="placeholder-alone",
+        ),
+    ],
+)
+def test_a_pin_replaces_what_the_stack_would_read(before: str, after: str) -> None:
+    pins = {"CLICKHOUSE_VERSION": "CLICKHOUSE_VERSION=2"}
+
+    assert stack._merge_into_env(before, pins) == after
 
 
 def test_print_writes_one_pin_value_and_leaves_env_alone(
@@ -427,14 +533,14 @@ def test_print_refuses_a_key_the_stack_does_not_pin(
     monkeypatch.setattr(
         name="argv",
         target=sys,
-        value=["stack.py", "--print", "DFE_PROXY_VERSION", "2.2.0-rc.13"],
+        value=["stack.py", "--print", "DFE_UNPINNED_VERSION", "2.2.0-rc.13"],
     )
 
     assert stack.main() == 1
 
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert "pins no 'DFE_PROXY_VERSION'" in captured.err
+    assert "pins no 'DFE_UNPINNED_VERSION'" in captured.err
 
 
 def test_the_committed_dial_pins_a_stack_version() -> None:
@@ -674,31 +780,182 @@ def test_a_refused_signature_names_the_ref_the_signer_and_the_escape(
         f"could not verify {pinned} against {stack.DEFAULT_SIGNER_IDENTITY}: "
         "no matching signatures"
     ) in err
-    assert f"{stack.VERIFY_ENV}=false" in err
+    assert stack.VERIFY_ENV not in err
+
+
+_PINNED = "DFE_STACK_VERSION=2.2.1\nDFE_ENGINE_VERSION=v1@sha256:a\n"
 
 
 @pytest.mark.parametrize(
-    ("running", "kept"),
+    ("argument", "env", "pinned", "kept"),
     [
-        pytest.param("", False, id="by-hand"),
-        pytest.param("1", True, id="the-updaters-own-run"),
+        pytest.param("latest", {}, _PINNED, True, id="a-pin-starts-nothing"),
+        pytest.param("--settled", {}, _PINNED, False, id="by-hand"),
+        pytest.param(
+            "--settled",
+            {stack.UPDATE_RUNNING_ENV: "0"},
+            _PINNED,
+            False,
+            id="updater-flag-off",
+        ),
+        pytest.param(
+            "--settled",
+            {stack.UPDATE_RUNNING_ENV: "1"},
+            _PINNED,
+            True,
+            id="the-updaters-own-run",
+        ),
+        pytest.param(
+            "--settled",
+            {"DFE_POST_SERVICES": "dfe-ui"},
+            _PINNED,
+            True,
+            id="part-of-the-stack",
+        ),
+        pytest.param(
+            "--settled",
+            {"DFE_POST_ENABLED": "false"},
+            _PINNED,
+            True,
+            id="self-test-off",
+        ),
+        pytest.param(
+            "--settled",
+            {},
+            _PINNED + "DFE_POST_ENABLED=false\n",
+            True,
+            id="self-test-off-in-dotenv",
+        ),
+        pytest.param(
+            "--settled",
+            {"DFE_POST_INGEST_ONLY": "1"},
+            _PINNED,
+            True,
+            id="ingest-only",
+        ),
+        pytest.param("--settled", {}, "", True, id="no-version-named"),
+        pytest.param(
+            "--settled",
+            {},
+            "DFE_STACK_VERSION=latest\n",
+            True,
+            id="a-discovery-word",
+        ),
+        pytest.param(
+            "--settled",
+            {"DFE_ENGINE_VERSION": "v2"},
+            _PINNED,
+            True,
+            id="the-shell-overrides-a-pin",
+        ),
+        pytest.param(
+            "--settled",
+            {},
+            "DFE_STACK_VERSION=2.2.0\n",
+            True,
+            id="gone-back-below-the-failed-stack",
+        ),
+        pytest.param(
+            "--settled",
+            {},
+            "DFE_STACK_VERSION=2.2.2\n",
+            False,
+            id="gone-past-the-failed-stack",
+        ),
     ],
 )
-def test_a_pin_by_hand_drops_the_updaters_unfinished_record(
+def test_only_a_settled_stack_drops_the_unfinished_record(
     anonymous_oras: Path,
     dotenv: Path,
     monkeypatch: pytest.MonkeyPatch,
-    running: str,
+    argument: str,
+    env: dict[str, str],
+    pinned: str,
     kept: bool,
 ) -> None:
+    dotenv.write_text(pinned, encoding="utf-8")
     record = dotenv.parent / stack.UPDATE_PENDING_NAME
-    record.write_text("{}\n", encoding="utf-8")
-    monkeypatch.setenv(stack.UPDATE_RUNNING_ENV, running)
-    monkeypatch.setattr(sys, "argv", ["stack.py", "latest"])
+    record.write_text('{"target": "2.2.1"}\n', encoding="utf-8")
+    for key in [key for key in os.environ if key.startswith("DFE_")]:
+        monkeypatch.delenv(key)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(sys, "argv", ["stack.py", argument])
 
     assert stack.main() == 0
 
     assert record.exists() is kept
+
+
+def test_a_record_that_cannot_be_removed_fails_the_settle(
+    anonymous_oras: Path, dotenv: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dotenv.write_text(_PINNED, encoding="utf-8")
+    # No unlink removes a directory, whoever runs the test
+    (dotenv.parent / stack.UPDATE_PENDING_NAME).mkdir()
+    for key in [key for key in os.environ if key.startswith("DFE_")]:
+        monkeypatch.delenv(key)
+    monkeypatch.setattr(sys, "argv", ["stack.py", "--settled"])
+
+    assert stack.main() == 1
+
+
+@pytest.mark.parametrize(
+    ("before", "record", "requested", "running", "expected"),
+    [
+        pytest.param(
+            "2.1.0", None, "2.2.0-rc.12", "", ("2.1.0", "2.2.0-rc.12"), id="upgrade"
+        ),
+        pytest.param(
+            "", None, "2.2.0-rc.12", "", (None, "2.2.0-rc.12"), id="first-pin"
+        ),
+        pytest.param("2.1.0", None, "2.1.0", "", None, id="the-same-stack"),
+        pytest.param("2.1.0", None, "2.2.0-rc.12", "1", None, id="the-updaters-pin"),
+        pytest.param("2.1.0", None, "latest", "", None, id="a-discovery-word"),
+        pytest.param(
+            "2.2.0-rc.12",
+            ("2.1.0", "2.2.0-rc.12"),
+            "2.2.0-rc.13",
+            "",
+            ("2.1.0", "2.2.0-rc.13"),
+            id="a-higher-pin-raises-the-floor",
+        ),
+        pytest.param(
+            "2.2.0-rc.12",
+            ("2.1.0", "2.2.0-rc.12"),
+            "2.1.0",
+            "",
+            ("2.1.0", "2.2.0-rc.12"),
+            id="going-back-keeps-it",
+        ),
+    ],
+)
+def test_a_pin_by_hand_is_on_record_until_it_starts(
+    anonymous_oras: Path,
+    dotenv: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    before: str,
+    record: tuple[str, str] | None,
+    requested: str,
+    running: str,
+    expected: tuple[str | None, str] | None,
+) -> None:
+    dotenv.write_text(f"DFE_STACK_VERSION={before}\n", encoding="utf-8")
+    path = dotenv.parent / stack.UPDATE_PENDING_NAME
+    if record is not None:
+        raw = {"attempts": 1, "images": [], "last_try": "2026-01-02T00:00:00+00:00"}
+        raw |= {"source": record[0], "target": record[1]}
+        path.write_text(json.dumps(raw), encoding="utf-8")
+    monkeypatch.setenv(stack.UPDATE_RUNNING_ENV, running)
+    monkeypatch.setattr(sys, "argv", ["stack.py", requested])
+
+    assert stack.main() == 0
+
+    if expected is None:
+        assert not path.exists()
+        return
+    pending = json.loads(path.read_text(encoding="utf-8"))
+    assert (pending["source"], pending["target"]) == expected
 
 
 def test_the_kafka_broker_and_its_volume_step_run_one_image():
@@ -708,3 +965,60 @@ def test_the_kafka_broker_and_its_volume_step_run_one_image():
 
     assert len(images) == 2
     assert len(set(images)) == 1
+
+
+# `oras manifest fetch` answers with the manifest the test wrote and records the reference asked for
+_FAKE_MANIFEST_ORAS = """#!{python}
+import pathlib, sys
+args = sys.argv[1:]
+if args[:2] != ["manifest", "fetch"]:
+    sys.exit(2)
+pathlib.Path({asked!r}).write_text(args[-1], encoding="utf-8")
+print(pathlib.Path({manifest!r}).read_text(encoding="utf-8"))
+"""
+
+
+@pytest.mark.parametrize(
+    ("recorded", "code"),
+    [("the checkout's own", 0), ("0" * 40, 1), (None, 1)],
+    ids=["the-built-commit", "a-moved-tag", "no-recorded-commit"],
+)
+def test_a_checkout_must_be_the_commit_the_pinned_image_was_built_from(
+    recorded: str | None,
+    code: int,
+    dotenv: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    checkout = tmp_path / "checkout"
+    git = ["git", "-C", str(checkout), "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run(["git", "init", "--quiet", str(checkout)], check=True)
+    subprocess.run([*git, "commit", "--quiet", "--allow-empty", "-m", "x"], check=True)
+    head = subprocess.run(
+        [*git, "rev-parse", "HEAD"], capture_output=True, check=True, text=True
+    ).stdout.strip()
+    if recorded == "the checkout's own":
+        recorded = head
+    annotations = {stack.REVISION_ANNOTATION: recorded} if recorded else {}
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"annotations": annotations}), encoding="utf-8")
+    oras = tmp_path / "bin" / "oras"
+    oras.parent.mkdir()
+    script = _FAKE_MANIFEST_ORAS.format(
+        python=sys.executable,
+        asked=str(tmp_path / "asked.txt"),
+        manifest=str(manifest),
+    )
+    oras.write_text(script, encoding="utf-8", newline="\n")
+    oras.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{oras.parent}{os.pathsep}{os.environ['PATH']}")
+    pin = f"v1.1.37@sha256:{'e' * 64}"
+    argv = ["stack.py", "--verify-source", "DFE_TRANSFORM_ELASTIC_VERSION", pin]
+    monkeypatch.setattr(sys, "argv", [*argv, str(checkout)])
+
+    assert stack.main() == code
+    asked = (tmp_path / "asked.txt").read_text(encoding="utf-8")
+    image = f"ghcr.io/hyperi-io/dfe-transform-elastic@sha256:{'e' * 64}"
+    assert asked == image
+    assert (image in capsys.readouterr().err) is bool(code)

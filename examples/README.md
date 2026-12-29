@@ -20,11 +20,11 @@ Each directory here gets one common source into a local DFE and shows you the ro
 | [otlp](otlp/README.md) | A JSON app log | An OpenTelemetry Collector exporting OTLP/HTTP |
 | [fluent-bit](fluent-bit/README.md) | A JSON app log | Fluent Bit's `forward` output |
 | [entra](entra/README.md) | Entra ID directory audit logs | dfe-fetcher polling Microsoft Graph |
-| [`make demo`](../docs/evaluating.md#raw-syslog-parsed-per-device) | Cisco ASA and FortiGate firewall logs | Raw syslog, parsed per device |
+| [`make demo`](../docs/syslog-demo.md) | Cisco ASA and FortiGate firewall logs | Raw syslog, parsed per device |
 
 ## Before any of them
 
-The Beats and AWS examples and `make demo` parse with dfe-transform-elastic, so run the `single` profile. The rest work on any profile. [evaluating.md](../docs/evaluating.md) covers what each of these does, and `make up` ends with the self test, where `PASS` means data moves.
+`slim` runs no fetcher and no transform, so the Beats, AWS and Entra examples and `make demo` need the `single` profile. The rest work on any profile. [evaluating.md](../docs/evaluating.md) covers what each of these does, and `make up` ends with the self test, where `PASS` means data moves.
 
 ```bash
 make init
@@ -40,6 +40,8 @@ dfe() { docker exec -e DFE_ENGINE_PROFILE= dfe-engine dfe "$@"; }
 dfe login --url http://localhost:8000 --username admin --password "$(sed -n 's/^DFE_ENGINE_AUTH_LOCAL_ADMIN_PASSWORD=//p' env/engine.env)"
 ```
 
+`dfe login` doesn't ask for a password you leave out, so this one goes on the command line, where anyone who can list processes on the host can read it while it runs. Once the first-run wizard has [retired `admin`](../docs/operating.md), log in with your own account.
+
 Rows are read straight out of ClickHouse:
 
 ```bash
@@ -52,16 +54,25 @@ A source deploy or a listener switch prints the command that applies it, such as
 
 ## From other machines
 
-A receiver listener is reachable only from the stack's own network until you publish its port. The port then takes data from any address that can reach the host, and most listeners ask for no credential. So name your senders' networks before you publish one:
+A receiver listener is reachable only from the stack's own network until you publish its port. A published port takes data from any address that can reach the host, and most listeners ask for no credential. So before you publish one, allow only your senders' addresses and the stack network's own subnet. This reads the subnet, which can change after `make down`:
+
+```bash
+docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}} {{end}}' \
+  "$(docker inspect -f '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}}{{end}}' dfe-receiver)"
+```
+
+Put it in the list beside your senders, `192.0.2.10/32` standing for one of them here:
 
 ```bash
 dfe apps config put dfe-receiver default --changes '{
   "config.server.ip_filter.mode": "allowlist",
-  "config.server.ip_filter.cidrs": ["10.0.0.0/8", "172.16.0.0/12"]}'
+  "config.server.ip_filter.cidrs": ["192.0.2.10/32", "<the stack subnet>"]}'
 make apply SERVICES=dfe-receiver
 ```
 
-One filter covers every listener, `/ingest` included, so list each sender. Keep the range your Docker network uses, or the stack's own containers are turned away. The filter doesn't reach the gRPC ports, OTLP's 4317 among them, so leave those unpublished.
+One filter covers the receiver's listeners, `/ingest` included, so list each sender. Leave the stack's subnet out and the stack's own containers are turned away. The filter doesn't reach the gRPC ports, OTLP's 4317 among them, so leave those unpublished. It can't tell pushers apart on [`DFE_RECEIVER_HTTPS_PORT`](../docs/configuration.md), where the receiver sees only dfe-proxy.
+
+Don't rely on the filter where Docker hides the sender's address, as Docker Desktop and rootless Docker can. Restrict the port with a host firewall, or set `DFE_INGRESS_BIND_HOST` in `.env` to an address only your senders can reach. With an address other than `0.0.0.0` or `127.0.0.1`, the self test in `make up`, `make post` and `make events` fail, because they send to `localhost`.
 
 When you finish, take the port's line back out of `.env`, drop the filter and apply:
 
@@ -71,9 +82,13 @@ dfe apps config delete --yes dfe-receiver default \
 make apply SERVICES=dfe-receiver
 ```
 
+If the port was `DFE_RECEIVER_HTTPS_PORT`, dfe-proxy publishes it, so apply that too with `make apply SERVICES='dfe-receiver dfe-proxy'`.
+
 ## Stopping
 
 ```bash
 make down    # stop everything, keep the data
 make clean   # stop everything and delete the volumes
 ```
+
+Both run `make demo-stop` first, which removes only what `make demo` itself created.

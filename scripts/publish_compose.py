@@ -54,6 +54,7 @@ import installer  # noqa: E402
 import instances  # noqa: E402
 import secrets_init  # noqa: E402
 import stack  # noqa: E402
+import usage_cores  # noqa: E402
 from _common import (  # noqa: E402
     DEMO_PACK_NAME,
     FETCHER_SERVICE,
@@ -70,11 +71,11 @@ from _common import (  # noqa: E402
     demo_pack_names,
     demo_pack_tag,
 )
+from post import BROKER_SERVICE  # noqa: E402
 
 STACK_PROJECT = "dfe"
 STACK_FILE = "dfe.yaml"
 DEFAULT_IMAGE = installer.DEFAULT_IMAGE
-BROKER_SERVICE = "kafka-redpanda"
 # A published file takes no limit from the shell, so its broker ceiling has to cover the host's kernel reserve (vm.min_free_kbytes).
 PUBLISHED_BROKER_MEMORY = str(8 * 1024**3)
 LOOPBACK = "127.0.0.1"
@@ -282,9 +283,12 @@ def _file_model(*, path: Path) -> dict:
 
 
 def _generate(
-    *, image: str, out_dir: Path, pack: str = "", stack_version: str
+    *, image: str, out_dir: Path, pack: str = "", release: str = "", stack_version: str
 ) -> dict[str, Path]:
-    """Write the stack and demo files into out_dir or the named pack's file alone and return each one's path by the tag it moves on, refusing one that holds a value the scratch install minted."""
+    """Write the stack and demo files into out_dir or the named pack's file alone and return each one's path by the tag it moves on, refusing one that holds a value the scratch install minted.
+
+    With a `release`, the commands each file prints name that release's own tag.
+    """
     profile = _make_print(goal="print-default-profile")[0]
     stream = _make_print(goal="print-demo-stream")
     root = demo_pack_dir(pack=pack)
@@ -328,7 +332,11 @@ def _generate(
         secured = secure(
             image=image, image_command=commands, minted=minted, model=model
         )
-        text = _render(model=secured, stack_version=stack_version, tag=tag)
+        named = tag
+        if release:
+            named = published_tags(moving=False, release=release, tag=tag)[0]
+            _name_in_commands(model=secured, tag=named)
+        text = _render(model=secured, stack_version=stack_version, tag=named)
         leaked = sorted({key for secret, key in minted.items() if secret in text})
         if leaked:
             raise PublishError(f"{file_name!r} would carry {', '.join(leaked)}")
@@ -418,6 +426,14 @@ def _json_source(*, path: Path) -> bool:
 def _login_command(*, tag: str) -> str:
     """The command that prints the admin login of the file published under `tag`, which the engine's login page tells an operator to run."""
     return f"docker compose -f oci://{DEFAULT_IMAGE}:{tag} {LOGIN_VERB}"
+
+
+def _name_in_commands(*, model: Mapping, tag: str) -> None:
+    """Point the commands the engine prints at `tag`, as a moving tag would recreate services from a later release."""
+    environment = model["services"][ENGINE_SERVICE]["environment"]
+    environment[APPLY_COMMAND_KEY] = _apply_command(tag=tag)
+    environment[CREDENTIAL_COMMAND_KEY] = _login_command(tag=tag)
+    environment[ROTATION_COMMAND_KEY] = _rotation_command(tag=tag)
 
 
 def _make_print(*, goal: str) -> list[str]:
@@ -1045,6 +1061,10 @@ def published(*, container_prefix: str, model: Mapping, name: str, tree: Path) -
         }
         if env_dir:
             environment[APP_ENV_DIR_KEY] = ""
+        # The model holds the limits and name of the machine that publishes
+        if usage_cores.USAGE_LIMITS_VAR in environment:
+            environment[usage_cores.USAGE_LIMITS_VAR] = ""
+            environment[usage_cores.USAGE_NODE_VAR] = usage_cores.DEFAULT_NODE
         if service_name == ENGINE_SERVICE:
             environment[CREDENTIAL_COMMAND_KEY] = _login_command(
                 tag=PUBLISHED_STACK_TAG
@@ -1251,6 +1271,7 @@ def main(*, argv: Sequence[str] | None = None) -> int:
             image=args.image,
             out_dir=args.out_dir,
             pack=args.pack,
+            release=args.release.strip().removeprefix("v"),
             stack_version=(args.stack.strip()) or (stack.release_pin()),
         )
         # Publish only digest-pinned, once every file checks clean

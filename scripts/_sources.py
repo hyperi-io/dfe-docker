@@ -304,7 +304,12 @@ def engine_environment(*, profile_name: str, transport: str) -> dict[str, str]:
         renders=True,
         transport=transport,
     )
-    return {ENGINE_SETTINGS[name]: value for name, value in tier.items()}
+    environment = {ENGINE_SETTINGS[name]: value for name, value in tier.items()}
+    # docker-compose.yml hands dfe-engine the tier under this name too
+    environment["DFE_ENGINE_DEPLOYMENT_PROFILE"] = tier[
+        resolve_profile.STACK_PROFILE_VAR
+    ]
+    return environment
 
 
 def engine_override(

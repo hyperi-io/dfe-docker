@@ -132,10 +132,9 @@ def checkout(tmp_path: Path) -> Path:
         data=_RESOLVER, encoding="utf-8", newline="\n"
     )
     # `make apply` runs it while make parses, and a precheck that cannot run refuses the goal
-    shutil.copy(
-        dst=root / "scripts" / "proxy_tls.py",
-        src=REPO_ROOT / "scripts" / "proxy_tls.py",
-    )
+    # `ci` takes the stack lock before anything else it runs
+    for name in ("_stack_lock.py", "proxy_tls.py"):
+        shutil.copy(dst=root / "scripts" / name, src=REPO_ROOT / "scripts" / name)
     return root
 
 
