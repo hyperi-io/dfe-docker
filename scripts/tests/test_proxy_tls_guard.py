@@ -214,10 +214,8 @@ def makefile(tmp_path: Path) -> Path:
         handle.write(_PRINT_TLS_ENV)
     (tmp_path / ".env").write_text("", encoding="utf-8", newline="\n")
     (tmp_path / "scripts").mkdir()
-    shutil.copy(
-        dst=tmp_path / "scripts" / "proxy_tls.py",
-        src=REPO_ROOT / "scripts" / "proxy_tls.py",
-    )
+    for name in ("_stack_lock.py", "proxy_tls.py"):
+        shutil.copy(dst=tmp_path / "scripts" / name, src=REPO_ROOT / "scripts" / name)
     _resolve_auth(auth=False, cwd=tmp_path)
     (tmp_path / "bin").mkdir()
     (tmp_path / "bin" / "docker").write_text(

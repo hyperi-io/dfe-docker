@@ -28,7 +28,11 @@ main() {
         --default-configs-dir "${KAFKA}/config" \
         --mounted-configs-dir /mnt/shared/config \
         --final-configs-dir "${CONFIG}" 2>&1)"; then
-        [[ "${result}" == *"already formatted"* ]] || die "${result}"
+        # Only this volume, formatted for this cluster, may fail setup and still start.
+        if [[ "${result}" != *"Log directory /var/lib/kafka/data is already formatted."* ]] ||
+            ! grep -qsFx "cluster.id=${CLUSTER_ID:-}" /var/lib/kafka/data/meta.properties; then
+            die "${result}"
+        fi
     fi
     export KAFKA_LOG4J_OPTS="${KAFKA_LOG4J_OPTS:--Dlog4j2.configurationFile=${CONFIG}/log4j2.yaml}"
     exec "${KAFKA}/bin/kafka-server-start.sh" "${CONFIG}/server.properties" "$@"

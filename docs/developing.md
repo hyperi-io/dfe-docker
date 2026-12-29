@@ -26,7 +26,7 @@ exist, and how a profile decides which of them run.
 | Python 3 | the helper scripts under `scripts/` |
 | uv | `make sources`, `make rules`, `make hunts`, `make events`, `make orgs`, `make accounts`, `make test-e2e`, `make test-resilience`, `make test-flows`, `make check-locks` and `make proof`, and `check-python` and `check-tests` fetch their tools with `uvx`. It installs the PyYAML and Playwright those scripts declare inline, hash-checked against the `<script>.lock` beside each |
 | ruff | `make check-python` only |
-| pytest | `make check-tests` only (`uvx` fetches the pin if you have it) |
+| pytest and Python 3.15 | `make check-tests` only (`uvx` fetches both if you have it) |
 | git, to clone the public hyperi-io repos (or `DFE_SRC_ROOT` checkouts) | `make dev` |
 
 ## First run
@@ -36,7 +36,7 @@ make up                    # init, pin the newest stable stack, start, self test
 make up PROFILE=slim VERSION=X.Y.Z   # a profile and a stack of your choosing
 ```
 
-`make up` runs `scripts/quickstart.py`, which makes `.env` when it is missing, writes `PROFILE=` to it as `DFE_PROFILE` and pins `VERSION=` (the newest published stable stack when none is given and the `.env` holds no pins). `DEFAULT_PROFILE` in the Makefile is the profile when none is set. These are its steps and each works on its own and `make help` lists every target:
+`make up` runs `scripts/quickstart.py`, which makes `.env` when it is missing, writes `PROFILE=` to it as `DFE_PROFILE` and pins `VERSION=` (when none is given and the `.env` holds no pins, the newest published release stack, or the newest pre-release where there is no release). `DEFAULT_PROFILE` in the Makefile is the profile when none is set. These are its steps and each works on its own and `make help` lists every target:
 
 ```bash
 make init                  # generate .env and env/<service>.env
@@ -216,7 +216,7 @@ make dev KAFKA_BACKEND=apache         # Apache Kafka instead of Redpanda
 make dev DFE_CORE_ENABLED=false       # skip engine, hunt runner, UI, proxy, dfe-hyperdx and the per-source apps
 make dev DFE_CLICKHOUSE_ENABLED=false # no warehouse container (external instance)
 make dev DFE_HYPERDX_ENABLED=false    # skip the dfe-hyperdx observability stack
-make dev SERVICES="dfe-loader"        # start a subset of the resolved profile
+make dev SERVICES="dfe-loader" DFE_POST_ENABLED=false # a subset, no self test
 ```
 
 `DFE_CLICKHOUSE_ENABLED`, `DFE_CORE_ENABLED`, `KAFBAT_ENABLED`, `DFE_HYPERDX_ENABLED` and `DFE_OTEL_ENABLED` mirror the `clickhouse`, `core`, `kafbat`, `hyperdx` and `otel` keys a profile may declare and they win over it - `.env` is what a deploy writes, the profile is the committed setting. Leave them unset and the profile decides.
@@ -224,6 +224,8 @@ make dev SERVICES="dfe-loader"        # start a subset of the resolved profile
 Two of those need a warning.
 
 `DFE_CORE_ENABLED=false` drops `dfe-engine` and **dfe-engine is the schema authority** - nothing else provisions the ClickHouse tables or registers the schemas the loader pre-warms. Without it the loader holds messages pending-schema and dead-letters them, so the data path looks broken when it is really unprovisioned. Use it when you are working on the receiver or loader against existing tables, not on a fresh stack.
+
+A loader-only subset gives the self test nothing to assert, which it reports as a failure, so the command above switches it off.
 
 `make dev SERVICES="..."` doesn't start a subset on top of a running stack, because `dev` depends on `down`, which tears down every profile first.
 
@@ -244,7 +246,7 @@ On a shared dev host the broker's one host port is `19092` and [common-failures.
 `make dev` and `make ci` try to bind every host port the resolved stack publishes before starting and refuse with the variable to set for each one in use (scripts/port_check.py).
 
 Beside another stack on the same daemon, ports are not enough, because every
-`container_name` is daemon-wide. Set `COMPOSE_PROJECT_NAME`, `DFE_CONTAINER_PREFIX`, which goes on the front of every `container_name`, and the ports above. `DFE_E2E_COMPOSE_FILES` names extra compose files (`:`-separated) the e2e suite chains onto every `up`.
+`container_name` is daemon-wide. Set `COMPOSE_PROJECT_NAME`, `DFE_CONTAINER_PREFIX`, which goes on the front of every `container_name`, and the ports above. With console TLS on (the default), also set `DFE_NETWORK_SUBNET` to a free range such as `10.208.0.0/24`, because both stacks default to `10.207.0.0/24`. `DFE_E2E_COMPOSE_FILES` names extra compose files (`:`-separated) the e2e suite chains onto every `up`.
 
 A build failure in dev mode is usually a component-repo problem. The builder
 compiles from staged source with no `target/` -- it uses a cache mount rather than

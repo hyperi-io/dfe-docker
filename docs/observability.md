@@ -22,7 +22,7 @@ Ingested data is a different question - [troubleshooting.md](troubleshooting.md)
 
 ## The health surface is three paths, with no aliases
 
-The DFE apps serve `/livez`, `/readyz` and `/metrics`, except `dfe-hunt-runner`, which has no listener, and `dfe-hyperdx`, which keeps upstream HyperDX's `/health`. `/healthz` and the `/health/*` paths are retired on them and 404. `make check-compose` rejects a healthcheck of theirs aimed at one.
+The DFE apps serve `/livez`, `/readyz` and `/metrics`, except `dfe-hunt-runner`, which has no listener, and `dfe-hyperdx`, which keeps upstream HyperDX's `/health`. `/healthz` and the `/health/*` paths are retired on them and 404, bar dfe-ui ([below](#the-health-surface-is-three-paths-with-no-aliases)). `make check-compose` rejects a DFE healthcheck aimed at `/healthz`, `/health/live`, `/health/ready` or `/health/startup`, and no other path.
 
 | Service | Host port | Notes |
 |---|---|---|
@@ -45,9 +45,9 @@ Compose has no readiness condition. `depends_on: service_healthy` is the only st
 | Service | Check | Waited on by |
 |---|---|---|
 | dfe-loader | `/readyz` | receiver and fetcher |
-| dfe-engine | `/readyz` | the other DFE apps, dfe-proxy and the collector. It provisions the schema |
+| dfe-engine | `/readyz` | apps bar dfe-ui and dfe-hyperdx, proxy, collector |
 | ClickHouse | `SELECT 1` | engine, loader, hunt runner, dfe-hyperdx and the collector |
-| Kafka, either backend | port 9092 or `rpk cluster health` | engine and the collector |
+| Kafka, either backend | ApiVersions or `rpk cluster health` | engine, collector, `kafka-redpanda-config` |
 | hyperdx-documentdb | its own script | dfe-hyperdx |
 | dfe-ui | `/livez` | dfe-proxy |
 | dfe-hyperdx | `/health` on 8000 | the HyperDX gates under `auth` |
@@ -55,6 +55,8 @@ Compose has no readiness condition. `depends_on: service_healthy` is the only st
 | dfe-proxy, dfe-hyperdx-proxy | Envoy admin `/ready` on 9901 | nothing |
 | gnmic | `/api/v1/healthz` | nothing |
 | otel-collector | none, as the image is distroless | nothing |
+
+dfe-engine provisions the schema. Kafka's check on Apache Kafka is an ApiVersions request answered with error code 0, and on Redpanda `rpk cluster health`.
 
 Only dfe-engine's image has curl, so the other checks on DFE apps and on Envoy go through bash `/dev/tcp`, or `node` in dfe-ui and dfe-hyperdx.
 
@@ -187,7 +189,7 @@ All three have `k8s.node.name`, the docker host's name, which joins a service's 
 
 - Compose sets CPU limits where Kubernetes counts requests, so a service counts its ceiling. When limits add up to more than the host has, cores deployed reads higher than worker-node cores.
 - A one-shot (`restart: "no"`) exits once its job is done and doesn't count. A service with no CPU limit (`DFE_SERVICE_CPUS=0`, say) counts every core on the host.
-- `make dev`, `ci`, `up`, `infra` and `apply` read the limits from the compose model of what `up` starts and hand them to the collector as `DFE_USAGE_CPU_LIMITS` and `DFE_USAGE_NODE_NAME`. A plain `docker compose up` has them only in a folder the dfe-docker image set up, whose `.env` holds them as its `init` or `apply` last wrote them. Anywhere else cores deployed reads as not measured. `make apply` recreates the collector when an added or deleted source moved them.
+- `make dev`, `ci`, `up`, `infra` and `apply` read the limits from the compose model of what `up` starts and hand them to the collector as `DFE_USAGE_CPU_LIMITS` and `DFE_USAGE_NODE_NAME`. A plain `docker compose up` has them only in a folder the dfe-docker image set up, whose `.env` holds them as its `init` or `apply` last wrote them. Anywhere else, the published OCI compose files included, cores deployed reads as not measured. `make apply` recreates the collector when an added or deleted source moved them.
 
 ## What reports, and turning it off
 

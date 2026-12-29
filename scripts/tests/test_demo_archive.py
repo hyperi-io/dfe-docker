@@ -14,6 +14,7 @@ import json
 import os
 import sys
 import threading
+import time
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -123,6 +124,34 @@ def test_purge_empties_only_the_named_sources(tmp_path: Path) -> None:
     assert removed == 2
     assert not (tmp_path / "demo-syslog_land").exists()
     assert kept.exists()
+
+
+@pytest.mark.parametrize("action", ["prune", "purge"])
+def test_files_from_before_the_demo_made_a_source_stay(
+    tmp_path: Path, action: str
+) -> None:
+    earlier = _object(tmp_path, "a_land/earlier.jsonl", age_minutes=20)
+    still_open = _object(tmp_path, "a_land/open.jsonl", age_minutes=20)
+    # A file's creation time cannot be set, so the demo's time falls between real creations
+    time.sleep(0.05)
+    since = {"a": time.time()}
+    time.sleep(0.05)
+    with still_open.open("ab") as handle:
+        handle.write(b"appended by the archiver after the demo began")
+    own = _object(tmp_path, "a_land/own.jsonl", age_minutes=20)
+    unmade = _object(tmp_path, "b_land/theirs.jsonl", age_minutes=20)
+    given = {"root": tmp_path, "since": since, "sources": ["a", "b"]}
+
+    if action == "purge":
+        removed = archive.purge(**given)
+    else:
+        removed = archive.prune(
+            max_age_seconds=15 * 60, max_bytes=0, now=time.time(), **given
+        )
+
+    assert removed == 1
+    kept = [earlier.exists(), still_open.exists(), own.exists(), unmade.exists()]
+    assert kept == [True, True, False, True]
 
 
 def test_show_names_the_newest_objects_and_a_sample_line(tmp_path: Path) -> None:
@@ -316,7 +345,7 @@ class TestManifest:
             ),
         ],
     )
-    def test_installs_hunts_and_warns_rather_than_failing(
+    def test_installs_hunts_or_fails_naming_each_that_did_not_install(
         self,
         monkeypatch: pytest.MonkeyPatch,
         tmp_path: Path,
@@ -333,11 +362,16 @@ class TestManifest:
                 raise demo.ENGINE_FAULTS[0]("dfe-engine: timed out")
             return status, {"detail": f"HTTP {status}"}
 
-        def get_json(**_: object) -> tuple[int, dict]:
+        def get_json(*, url: str, **_: object) -> tuple[int, dict]:
+            if url.rsplit("/", 1)[-1] in made:
+                return 200, made[url.rsplit("/", 1)[-1]]
             return answer(kind="get")
 
-        def post_json(**_: object) -> tuple[int, dict]:
-            return answer(kind="post")
+        def post_json(*, payload: dict, **_: object) -> tuple[int, dict]:
+            status, reply = answer(kind="post")
+            if status == 201:
+                made[payload["name"]] = payload
+            return status, reply
 
         for kind, body in (
             ("rules", {"name": "r", "user_sql": "SELECT 1"}),
@@ -347,6 +381,7 @@ class TestManifest:
             (tmp_path / kind / f"{body['name']}.yaml").write_text(
                 json.dumps(body), encoding="utf-8"
             )
+        made: dict[str, dict] = {}
         answers = {"get": list(gets), "post": list(posts)}
         calls = {"get": 0, "post": 0}
 
@@ -356,10 +391,16 @@ class TestManifest:
         monkeypatch.setattr(demo, "HUNT_INSTALL_INTERVAL_SECONDS", 0.01)
 
         if gets == [200]:
-            demo._record(item="r", kind="rules")
-            demo._record(item="h", kind="hunts")
+            for kind, name in (("rules", "r"), ("hunts", "h")):
+                mark = demo._mark(held={}, kind=kind)
+                demo._record(item=name, kind=kind, mark=mark)
 
-        lines = demo.install_hunts(base="http://engine", root=tmp_path, token="t")
+        if any(line.startswith("WARNING") for line in expected):
+            with pytest.raises(demo.DemoError) as failed:
+                demo.install_hunts(base="http://engine", root=tmp_path, token="t")
+            lines = str(failed.value).splitlines()
+        else:
+            lines = demo.install_hunts(base="http://engine", root=tmp_path, token="t")
 
         assert len(lines) == len(expected)
         for line, start in zip(lines, expected, strict=True):
@@ -501,6 +542,7 @@ class _Engine:
         self.faults: dict[tuple[str, str], int] = {}
         self.held: dict[str, dict] = {}
         self.lost: dict[str, int] = {}
+        self.racing: dict[str, tuple[str, dict]] = {}
         self.url = ""
 
     def answer(self, *, body: dict, method: str, path: str) -> tuple[int, object]:
@@ -519,14 +561,20 @@ class _Engine:
             return 200, {"applied": True}
         if method == "PATCH":
             return 200, {}
+        if path in self.racing:
+            # Another writer takes the name while this create gets no answer
+            theirs, held = self.racing.pop(path)
+            self.held[theirs] = held
+            return 0, {}
         key = (
             f"id-{len(self.asked)}" if console else body.get("name", body.get("source"))
         )
         made = f"{path}/{key}"
         if made in self.held:
             return 409, {"code": "exists"}
-        self.held[made] = {**body, **({"id": key} if console else {})}
-        return self.lost.pop(path, 200 if console else 201), {"id": key}
+        written = {"id": key, "updatedAt": "made"} if console else {}
+        self.held[made] = {**body, **written}
+        return self.lost.pop(path, 200 if console else 201), {"id": key, **written}
 
 
 @pytest.fixture
@@ -625,14 +673,14 @@ TAKEN = {
 }
 
 
-def _install(*, engine: _Engine) -> None:
+def _install(*, engine: _Engine, source: dict = SOURCE) -> None:
     """Create one source, the pack's hunts and rules and its console objects."""
     # The console files name the pack's own sources, which dfe-hyperdx lists
     listed = [*demo._read_manifest(path=demo.MANIFEST_FILE)["sources"], "all_sources"]
     for name in listed:
         engine.held[f"/sources/{name}"] = {"id": name, "connection": "c", "name": name}
     del engine.held["/sources/fortinet"]
-    demo._ensure_source(base=engine.url, body=SOURCE, token="t")
+    demo._ensure_source(base=engine.url, body=source, token="t")
     engine.held["/sources/fortinet"] |= {
         "name": "fortinet",
         "id": "f",
@@ -664,6 +712,64 @@ class TestTakenNames:
         _install(engine=engine)
 
         demo._refuse_taken(base=engine.url, sources=["fortinet"], token="t")
+
+    @pytest.mark.usefixtures("stack")
+    def test_the_install_checks_names_before_it_makes_the_org_and_accounts(
+        self, engine: _Engine, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def made(**_: object) -> None:
+            raise AssertionError("the org and accounts were made first")
+
+        def profile(*, key: str) -> object:
+            apps = [demo.TRANSFORM_APP, demo.FETCHER_SERVICE]
+            return apps if key == demo.PER_SOURCE_APPS_VAR else "rendered"
+
+        engine.held["/sources/fortinet"] = {"source": "fortinet"}
+        monkeypatch.setattr(demo, "_complete_setup", made)
+        monkeypatch.setattr(demo, "_profile_mk_value", profile)
+        monkeypatch.setattr(demo, "_resolve_generator", lambda **_: Path())
+        monkeypatch.setattr(demo, "_network", lambda **_: "network")
+        monkeypatch.setattr(demo, "_check_catalogue", lambda **_: None)
+        manifest = demo._read_manifest(path=demo.MANIFEST_FILE)
+
+        with pytest.raises(demo.TakenError, match="source 'fortinet'"):
+            demo._install(
+                args=argparse.Namespace(**vars(ARGS), generator="g"),
+                manifest=manifest,
+            )
+
+        assert {method for method, _ in engine.asked} == {"GET"}
+
+    def test_a_fetcher_the_engine_never_answers_for_is_skipped(
+        self, engine: _Engine
+    ) -> None:
+        engine.faults["GET", "/sources/fortinet"] = 0
+
+        kept, replies = demo._ensure_fetchers(
+            base=engine.url,
+            fetchers=[SOURCE],
+            per_source_apps=[demo.FETCHER_SERVICE],
+            token="t",
+        )
+
+        assert (kept, replies) == ([], [])
+
+    @pytest.mark.parametrize("deployed", [None, "1.0.0"])
+    def test_the_published_demo_never_deploys_or_enables_a_held_source(
+        self, engine: _Engine, deployed: str | None
+    ) -> None:
+        held = {
+            "source": "fortinet",
+            "display_name": "FortiGate",
+            "state": "dormant",
+            "current": "1.0.0",
+            "deployed_version": deployed,
+        }
+        engine.held["/sources/fortinet"] = held
+
+        demo._ensure_source(base=engine.url, body=SOURCE, published=True, token="t")
+
+        assert {method for method, _ in engine.asked} == {"GET"}
 
     def test_a_source_made_after_the_check_stops_a_fetcher_step_too(
         self, engine: _Engine
@@ -758,6 +864,10 @@ class TestRecord:
             pytest.param("[", id="malformed"),
             pytest.param("[]", id="no-mapping"),
             pytest.param('{"sources": ["fortinet"]}', id="no-created"),
+            pytest.param('{"created": {"sources": "fortinet"}}', id="no-list"),
+            pytest.param('{"created": {"sources": [1]}}', id="no-name"),
+            pytest.param('{"created": {"tables": ["main"]}}', id="unknown-kind"),
+            pytest.param('{"created": {}, "marks": []}', id="no-marks"),
         ],
     )
     @pytest.mark.usefixtures("stack")
@@ -768,14 +878,88 @@ class TestRecord:
         record.write_text(text, encoding="utf-8")
         engine.held["/sources/fortinet"] = {"source": "fortinet"}
 
-        demo._remove_pack(args=ARGS)
+        assert demo._remove_pack(args=ARGS) == 1
 
         assert "/sources/fortinet" in engine.held
+        assert engine.asked == []
+        assert record.read_text(encoding="utf-8") == text
+
+    @pytest.mark.usefixtures("stack")
+    @pytest.mark.parametrize(
+        ("path", "theirs"),
+        [
+            pytest.param("/sources/fortinet", {"display_name": "Mine"}, id="source"),
+            pytest.param(
+                "/rules/demo-asa-logon-failed",
+                {"created_at": "2026-12-30T00:00:00"},
+                id="rule",
+            ),
+            pytest.param(
+                "/hunts/demo-asa-logon-failed", {"cron": "0 * * * *"}, id="hunt"
+            ),
+        ],
+    )
+    def test_an_object_made_again_under_a_demo_name_is_left(
+        self, engine: _Engine, path: str, theirs: dict
+    ) -> None:
+        _install(engine=engine, source=SOURCE | {"archive": True})
+        engine.held[path] = engine.held[path] | theirs
+        replaced = engine.held[path]
+
+        assert demo._remove_pack(args=ARGS) == 1
+        assert engine.held[path] == replaced
+        assert ("DELETE", path) not in engine.asked
+
+        assert demo._remove_pack(args=ARGS) == 0
+        assert engine.held[path] == replaced
+
+    @pytest.mark.parametrize(
+        ("path", "status"),
+        [
+            pytest.param("/dashboards", 0, id="dashboard-no-answer"),
+            pytest.param("/saved-search", 502, id="search-behind-a-5xx"),
+        ],
+    )
+    def test_a_console_create_with_no_clear_answer_is_recorded(
+        self, engine: _Engine, path: str, status: int
+    ) -> None:
+        engine.lost[path] = status
+
+        with pytest.raises((*demo.ENGINE_FAULTS, demo.DemoError)):
+            _install(engine=engine)
+
+        made = [held for held in engine.held if held.startswith(f"{path}/")]
+        ids = demo._recorded()["dashboards"] + demo._recorded()["searches"]
+        assert made
+        assert {held.rsplit("/", 1)[-1] for held in made} <= set(ids)
+
+    def test_another_writers_rule_after_a_lost_try_is_not_claimed(
+        self, engine: _Engine
+    ) -> None:
+        theirs = {"name": "demo-asa-logon-failed", "display_name": "Mine"}
+        engine.racing["/rules"] = ("/rules/demo-asa-logon-failed", theirs)
+
+        with pytest.raises(demo.DemoError, match="demo-asa-logon-failed"):
+            demo.install_hunts(base=engine.url, root=demo.DEMO_DIR, token="t")
+
+        assert "demo-asa-logon-failed" not in demo._recorded()["rules"]
 
 
 class TestRemovePack:
+    @pytest.mark.parametrize(
+        ("archived", "purged"),
+        [
+            pytest.param(True, ["fortinet"], id="archived"),
+            pytest.param(False, [], id="never-archived"),
+        ],
+    )
     def test_deletes_what_it_created_and_leaves_the_rest(
-        self, engine: _Engine, record: Path, stack: list[list[str]]
+        self,
+        engine: _Engine,
+        record: Path,
+        stack: list[list[str]],
+        archived: bool,
+        purged: list,
     ) -> None:
         theirs = {
             "/dashboards/mine": {"id": "mine", "name": "demo-mine"},
@@ -784,7 +968,7 @@ class TestRemovePack:
             "/saved-search/mine": {"id": "mine", "name": "demo-mine"},
         }
         engine.held |= theirs
-        _install(engine=engine)
+        _install(engine=engine, source=SOURCE | {"archive": archived})
         theirs |= {
             path: body
             for path, body in engine.held.items()
@@ -792,7 +976,7 @@ class TestRemovePack:
         }
         engine.asked.clear()
 
-        demo._remove_pack(args=ARGS)
+        assert demo._remove_pack(args=ARGS) == 0
 
         assert engine.held == theirs
         assert not record.exists()
@@ -806,17 +990,137 @@ class TestRemovePack:
         ]
         purges = [args for args in stack if "purge" in args]
         assert ["apply"] in stack
-        assert [args[args.index("--sources") + 1] for args in purges] == ["fortinet"]
+        assert [args[args.index("--sources") + 1] for args in purges] == purged
+        floors = [args[args.index("--since") + 1] for args in purges]
+        assert [floor.split("=")[0] for floor in floors] == purged
 
-    def test_with_nothing_recorded_it_only_stops_its_containers(
-        self, engine: _Engine, stack: list[list[str]]
+    @pytest.mark.parametrize(
+        ("owner", "removed", "code"),
+        [
+            pytest.param(str(REPO_ROOT), ["stream", "pruner"], 0, id="its-own"),
+            pytest.param("", [], 1, id="unlabelled"),
+            pytest.param("/elsewhere", [], 1, id="another-checkouts"),
+            pytest.param(None, [], 0, id="none-runs"),
+        ],
+    )
+    def test_with_nothing_recorded_it_removes_only_containers_it_started(
+        self,
+        engine: _Engine,
+        stack: list[list[str]],
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        owner: str | None,
+        removed: list[str],
+        code: int,
     ) -> None:
         engine.held["/sources/fortinet"] = {"source": "fortinet"}
+        docker = demo._docker
 
-        demo._remove_pack(args=ARGS)
+        def listing(*, args: list[str]) -> demo.subprocess.CompletedProcess:
+            answer = docker(args=args)
+            if args[0] == "ps" and owner is not None:
+                name = args[args.index("--filter") + 1].removeprefix("name=")
+                # docker's name filter also matches a longer name
+                answer.stdout = f"{name}\t{owner}\n{name}-2\t{REPO_ROOT}\n"
+            return answer
+
+        monkeypatch.setattr(demo, "_docker", listing)
+
+        assert demo._remove_pack(args=ARGS) == code
 
         assert engine.asked == []
-        assert stack == [["rm", "--force", "stream"], ["rm", "--force", "pruner"]]
+        assert [args[-1] for args in stack if args[0] == "rm"] == removed
+        said = "".join(capsys.readouterr())
+        assert said.count("so it is left") == (2 if code else 0)
+
+    @pytest.mark.usefixtures("stack")
+    @pytest.mark.parametrize(
+        ("path", "change", "kept"),
+        [
+            pytest.param(
+                "/dashboards", {"updatedAt": "later"}, True, id="dashboard-edited"
+            ),
+            pytest.param(
+                "/saved-search", {"updatedAt": "later"}, True, id="search-edited"
+            ),
+            pytest.param("/saved-search", {"alerts": [{}]}, True, id="search-alert"),
+            pytest.param(
+                "/dashboards",
+                {"tiles": [{"config": {"alert": {"threshold": 1}}}]},
+                True,
+                id="tile-alert",
+            ),
+            pytest.param("/dashboards", {}, False, id="untouched"),
+        ],
+    )
+    def test_a_console_object_a_person_edited_is_left_and_named(
+        self,
+        engine: _Engine,
+        record: Path,
+        capsys: pytest.CaptureFixture[str],
+        path: str,
+        change: dict,
+        kept: bool,
+    ) -> None:
+        _install(engine=engine)
+        held = next(k for k in engine.held if k.startswith(f"{path}/"))
+        engine.held[held] |= change
+        name = engine.held[held]["name"]
+
+        assert demo._remove_pack(args=ARGS) == 0
+
+        left = [k for k in engine.held if k.startswith(("/dashboards/", "/saved-"))]
+        assert left == ([held] if kept else [])
+        assert (f"{name!r}: it was edited" in "".join(capsys.readouterr())) is kept
+        assert not record.exists()
+
+    @pytest.mark.usefixtures("stack")
+    @pytest.mark.parametrize("path", ["/dashboards", "/saved-search"])
+    def test_a_console_object_recorded_with_no_mark_is_deleted(
+        self, engine: _Engine, record: Path, path: str
+    ) -> None:
+        _install(engine=engine)
+        written = json.loads(record.read_text())
+        for kind, *_ in demo.CONSOLE_KINDS:
+            written["marks"].pop(kind, None)
+        record.write_text(json.dumps(written))
+        for key in engine.held:
+            if key.startswith(f"{path}/"):
+                engine.held[key]["updatedAt"] = "later"
+
+        assert demo._remove_pack(args=ARGS) == 0
+
+        assert not [k for k in engine.held if k.startswith(f"{path}/")]
+
+    @pytest.mark.usefixtures("stack")
+    def test_a_second_install_links_an_edited_dashboard_and_keeps_it(
+        self, engine: _Engine
+    ) -> None:
+        _install(engine=engine)
+        held = next(k for k in engine.held if k.startswith("/dashboards/"))
+        engine.held[held] |= {"updatedAt": "later"}
+        edited = dict(engine.held[held])
+
+        links = demo._install_console(token="t")
+
+        assert engine.held[held] == edited
+        names = [v["name"] for k, v in engine.held.items() if k.startswith("/dash")]
+        assert sorted(names) == sorted(set(names))
+        assert any(f"/dashboards/{edited['id']}" in line for line in links)
+        assert edited["id"] in demo._recorded()["dashboards"]
+
+    @pytest.mark.usefixtures("stack")
+    def test_an_edit_that_cannot_be_looked_for_keeps_the_object(
+        self, engine: _Engine
+    ) -> None:
+        _install(engine=engine)
+        recorded = demo._recorded()["dashboards"]
+        engine.faults["GET", "/dashboards"] = 503
+
+        assert demo._remove_pack(args=ARGS) == 1
+
+        assert demo._recorded()["dashboards"] == recorded
+        assert ("DELETE", f"/dashboards/{recorded[0]}") not in engine.asked
 
     @pytest.mark.usefixtures("stack")
     @pytest.mark.parametrize(
@@ -840,14 +1144,14 @@ class TestRemovePack:
         )
         engine.faults["DELETE", f"{route}/{item}"] = status
 
-        demo._remove_pack(args=ARGS)
+        assert demo._remove_pack(args=ARGS) == 1
 
         left = demo._recorded()
         assert left == {**dict.fromkeys(demo.RECORD_KINDS, []), kind: [item]}
         assert engine.asked.count(("DELETE", f"{route}/{item}")) == 1
 
         engine.faults.clear()
-        demo._remove_pack(args=ARGS)
+        assert demo._remove_pack(args=ARGS) == 0
 
         assert f"{route}/{item}" not in engine.held
         assert not record.exists()
@@ -896,11 +1200,73 @@ class TestRemovePack:
             demo._refuse_taken(base=engine.url, sources=["fortinet"], token="t")
         assert demo._recorded()["dashboards"]
 
+    @pytest.mark.parametrize("failing", ["cursors", "purge", "no-engine"])
+    def test_what_stays_fails_the_removal_until_a_later_run_clears_it(
+        self,
+        engine: _Engine,
+        monkeypatch: pytest.MonkeyPatch,
+        record: Path,
+        stack: list[list[str]],
+        failing: str,
+    ) -> None:
+        _install(engine=engine, source=SOURCE | {"archive": True})
+        working = demo._docker
+
+        def broken(*, args: list[str], **given: object):
+            done = working(args=args, **given)
+            word = "purge" if failing == "purge" else demo.CURSOR_REMOVER
+            done.returncode = 1 if word in args else 0
+            return done
+
+        with monkeypatch.context() as patched:
+            if failing == "no-engine":
+                patched.setattr(demo, "_container", lambda **_: "")
+            else:
+                patched.setattr(demo, "_docker", broken)
+
+            assert demo._remove_pack(args=ARGS) == 1
+
+        left = [name for names in demo._recorded().values() for name in names]
+        assert "fortinet" in left
+
+        assert demo._remove_pack(args=ARGS) == 0
+        assert not record.exists()
+
+    @pytest.mark.usefixtures("stack")
+    def test_a_name_recorded_with_no_mark_stays_recorded_and_undeleted(
+        self, engine: _Engine, record: Path
+    ) -> None:
+        engine.held["/sources/fortinet"] = {}
+        record.parent.mkdir()
+        record.write_text(
+            '{"created": {"sources": ["fortinet"]}, "store": "this-stack"}',
+            encoding="utf-8",
+        )
+
+        assert demo._remove_pack(args=ARGS) == 1
+
+        assert "/sources/fortinet" in engine.held
+        assert demo._recorded()["sources"] == ["fortinet"]
+
+    def test_a_new_source_takes_the_store_over_from_a_console_only_record(
+        self, record: Path
+    ) -> None:
+        record.parent.mkdir()
+        record.write_text(
+            '{"created": {"dashboards": ["d"]}, "store": "a-gone-stack"}',
+            encoding="utf-8",
+        )
+
+        demo._record(item="fortinet", kind="sources")
+
+        assert demo._read_record()["store"] == "this-stack"
+
     @pytest.mark.usefixtures("stack")
     def test_one_failed_source_does_not_keep_the_others(self, engine: _Engine) -> None:
         for name in ("first", "second", "third"):
             engine.held[f"/sources/{name}"] = {}
-            demo._record(item=name, kind="sources")
+            mark = demo._mark(held={}, kind="sources")
+            demo._record(item=name, kind="sources", mark=mark)
         engine.faults["DELETE", "/sources/second"] = 0
 
         demo._remove_pack(args=ARGS)

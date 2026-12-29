@@ -120,13 +120,24 @@ Once a transform runs, the loader therefore reads `main_land` until that first w
 
 **Do not close this gap by adding `main_load` to the bootstrap topic set.** The loader auto-discovers topics and scalo suppresses `<base>_land` whenever `<base>_load` exists, on the reasoning that a `_load` topic means a transform has produced the loadable form. Creating `main_load` on every Kafka profile therefore drops `main_land` from the subscription of every loader not running a transform, which is most of them. The symptom is maximally misleading: ingest returns 200, the receiver produces to `main_land`, the topic shows a rising high watermark and no rows reach ClickHouse.
 
-Reverting the change doesn't restore a broker that has the topic. `kafka-apache-data` and `kafka-redpanda-data` outlive the containers, so the topic persists and keeps suppressing `main_land` on every later run. `rpk topic list` in the broker container shows whether it is there. Delete it:
+Reverting the change doesn't restore a broker that has the topic. `kafka-apache-data` and `kafka-redpanda-data` outlive the containers, so the topic persists and keeps suppressing `main_land` on every later run. `rpk topic list` in the broker container shows whether it is there.
+
+Deleting a topic also deletes what the loader has not read. With the loader running, list its offsets and delete only when every `main_load` row shows a `LAG` of 0 or a `LOG-END-OFFSET` of 0:
+
+```bash
+docker compose exec kafka-redpanda rpk group list -X brokers=kafka:9092
+docker compose exec kafka-redpanda rpk group describe <group> -X brokers=kafka:9092
+```
 
 ```bash
 docker compose exec kafka-redpanda rpk topic delete main_load -X brokers=kafka:9092
 ```
 
 On `KAFKA_BACKEND=apache`:
+
+```bash
+docker compose exec kafka-apache /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server kafka:9092 --describe --all-groups
+```
 
 ```bash
 docker compose exec kafka-apache /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --delete --topic main_load

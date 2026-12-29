@@ -6,11 +6,11 @@
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 
-"""The checkout's stack lock, shared by ``make proof`` and the daemon updater.
+"""The checkout's stack lock, shared by ``make ci``, ``make demo``, ``make proof`` and the daemon updater.
 
 ``make proof`` tears the standing stack down and rebuilds it per e2e test, and an
 update tick runs ``make ci``, whose ``down`` removes the stack the proof is
-testing. Both take this lock for their whole run, so only one of them touches the
+testing. Each takes this lock for its whole run, so only one of them touches the
 stack at a time.
 
 The lock is ``flock(2)`` on a file in the checkout. The kernel drops it when the
@@ -24,10 +24,15 @@ Linux and macOS only (``fcntl``); the callers already are.
 import contextlib
 import fcntl
 import os
+import signal
+import subprocess
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 
 LOCK_FILENAME = ".dfe-stack.lock"
+# Set while the lock is held, so the holder's own `make ci` does not ask for it again
+HELD_ENV = "DFE_STACK_LOCK_HELD"
 
 
 @contextlib.contextmanager
@@ -51,6 +56,32 @@ def stack_lock(*, directory: Path) -> Iterator[bool]:
         except BlockingIOError:
             yield False
             return
-        yield True
+        before = os.environ.get(HELD_ENV)
+        os.environ[HELD_ENV] = "1"
+        try:
+            yield True
+        finally:
+            if before is None:
+                os.environ.pop(HELD_ENV, None)
+            else:
+                os.environ[HELD_ENV] = before
     finally:
         os.close(descriptor)
+
+
+def main() -> int:
+    """Run the command in the arguments under the checkout's stack lock."""
+    with stack_lock(directory=Path(__file__).resolve().parent.parent) as held:
+        if not (held):
+            print(
+                f"error: a proof, an update, `make demo` or another `make ci` holds {LOCK_FILENAME}, so nothing was run",
+                file=sys.stderr,
+            )
+            return 1
+        # Ctrl-C reaches the command too, and the lock is held until it has stopped
+        signal.signal(signal.SIGINT, lambda *_: None)
+        return subprocess.run(sys.argv[1:], check=False).returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -19,9 +19,7 @@ Start with the state of the stack, then the [known issues](known-issues.md), the
 
 `docker compose ps` (or `make ps`) is the first call. It shows which containers exist and their health. `make down` tears down every profile, so a switch of profile leaves no stray holding the old ports. `make ps` warns about a per-source container left by a deleted source, which `make apply` removes.
 
-Health endpoints, straight from the host. Every DFE service serves `/livez`,
-`/readyz` and `/metrics` and nothing else -- the retired `/health*` paths 404, so
-a probe left on one reads as a service that never came up.
+Health endpoints, straight from the host. The DFE apps serve `/livez`, `/readyz` and `/metrics`, except `dfe-hunt-runner`, which has no listener, and `dfe-hyperdx`, which serves `/health`. A probe left on a retired `/health*` path reads as a service that never came up.
 
 ```bash
 curl -sf http://localhost:9091/readyz     # loader ready?
@@ -36,7 +34,7 @@ raw `docker exec` / `docker inspect` / `docker logs` below needs that prefix on
 the name -- `docker exec accept-dfe-clickhouse ...`. `docker compose` calls take
 the service key and are unaffected. `ServiceName` in the `otel_logs` query below is the container name, so it takes the prefix too.
 
-With self-monitoring on, DFE's own services log through Docker's `fluentd` driver and `docker compose logs dfe-loader` still reads them back from the daemon's local copy. The same lines are in ClickHouse: search the `otel_logs` source in dfe-hyperdx or read them directly:
+With self-monitoring on, DFE's own services log through Docker's `fluentd` driver and `docker compose logs dfe-loader` still reads them back from the daemon's local copy. The same lines are in ClickHouse: search the `otel_logs` source in dfe-hyperdx or read them directly. The database is `dfe` unless `DFE_OTEL_DATABASE` names another, so query that one:
 
 ```bash
 docker compose exec clickhouse sh -c 'clickhouse-client --password "$CLICKHOUSE_PASSWORD" --query \
@@ -234,9 +232,11 @@ flowchart LR
 ```bash
 docker compose logs dfe-loader | grep "Resolved Kafka topics"
 docker compose exec kafka-redpanda rpk group describe dfe-loader -X brokers=kafka:9092
+# with KAFKA_BACKEND=apache
+docker compose exec kafka-apache /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server kafka:9092 --describe --group dfe-loader
 ```
 
-If the topic the receiver produces to is missing from the resolved list, read the [`main_load` issue](known-issues.md#a-_load-topic-changes-what-the-loader-reads) - a `_load` sibling suppresses the `_land` topic. Kafbat on `:8081` shows the produced-to topic and its high watermark, which is the other half of the picture.
+If the topic the receiver produces to is missing from the resolved list, read the [`main_load` issue](known-issues.md#a-_load-topic-changes-what-the-loader-reads) - a `_load` sibling suppresses the `_land` topic. Kafbat on `:8081`, where enabled, shows the produced-to topic and its high watermark, which is the other half of the picture.
 
 **Then the DLQ**, [below](#dead-letters-are-undelivered-events).
 
@@ -279,7 +279,7 @@ A row ClickHouse rejects with no working DLQ to take it is lost. The loader logs
 
 ## An app stops at a one-shot
 
-`service "config-check-dfe-loader" didn't complete successfully: exit 1` means the loader's config failed its own check and the loader was never started. `docker compose logs config-check-dfe-loader` shows the app's error. Fix the config, then run `make apply SERVICES=dfe-loader`, which runs the check again first.
+`service "config-check-dfe-loader" didn't complete successfully: exit 1` means the loader's config failed its own check and the loader was never started. `docker compose logs config-check-dfe-loader` shows the app's error. Fix the config, then run `make apply SERVICES=dfe-loader`, adding `DEV=1` on a `make dev` stack so the local build stays. It runs the check again first.
 
 dfe-receiver mounts `.secrets/ingest/bearer-tokens` from the `dfe-engine-config` volume as a subpath, which Docker rejects when the path doesn't exist. The `bearer-tokens-init` one-shot creates it first, as uid 1000 and owner-only like the engine's other secrets. It is a directory mount so the engine's token rewrites reach the running receiver.
 

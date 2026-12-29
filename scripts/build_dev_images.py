@@ -25,6 +25,7 @@ Result image tag: <service>:local, which the overlay ``--overlay`` or ``--record
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -298,9 +299,9 @@ def _run(*, args: list[str]) -> None:
     """Run a command, raising _BuilderError on a non-zero exit."""
     result = subprocess.run(args=args, check=False)
     if result.returncode != 0:
-        raise _BuilderError(
-            msg=f"Command failed ({result.returncode}): {' '.join(args)!r}"
-        )
+        # A clone URL may carry credentials
+        command = re.sub(r"(?<=://)[^/\s]*@", "", " ".join(args))
+        raise _BuilderError(msg=f"Command failed ({result.returncode}): {command!r}")
 
 
 def _source_checkout(*, service: str) -> Path:

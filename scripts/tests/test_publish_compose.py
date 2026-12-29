@@ -104,13 +104,17 @@ def _model(*, tree: Path) -> dict:
                 ],
             },
             "otel-collector": {
+                "environment": {
+                    "DFE_USAGE_CPU_LIMITS": '{"clickhouse":4.0}',
+                    "DFE_USAGE_NODE_NAME": "build-runner",
+                },
                 "volumes": [
                     _bind(
                         source=tree / COLLECTOR_CONFIG,
                         target="/etc/otelcol/config.yaml",
                     ),
                     _bind(source="/proc", target="/hostfs/proc"),
-                ]
+                ],
             },
         },
         "volumes": {"dfe-engine-config": {"name": "scratch_dfe-engine-config"}},
@@ -137,6 +141,11 @@ class TestPublished:
         ]
         assert engine["depends_on"] == {"clickhouse": {"condition": "service_healthy"}}
         assert engine["environment"][publish_compose.APP_ENV_DIR_KEY] == ""
+        # A stack that runs the file isn't on the machine that published it
+        assert model["services"]["otel-collector"]["environment"] == {
+            "DFE_USAGE_CPU_LIMITS": "",
+            "DFE_USAGE_NODE_NAME": "docker-host",
+        }
         # No checkout means no `make creds` and no per-source instance
         assert engine["environment"][publish_compose.CREDENTIAL_COMMAND_KEY] == (
             "docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:compose "
@@ -1222,6 +1231,58 @@ class TestDryRunPublish:
         assert seen["publish"]["dry_run"] is True
         assert seen["publish"]["release"] == "dry-run"
         assert seen["publish"]["repository"] == publish_compose.DEFAULT_IMAGE
+
+    @pytest.mark.parametrize("moving", [[], ["--moving"]], ids=["pre-release", "ga"])
+    def test_a_release_file_names_its_own_tag_in_the_commands_it_prints(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, moving: list[str]
+    ) -> None:
+        """A moving tag would recreate a running service from a newer release's file."""
+        environment = {
+            publish_compose.APPLY_COMMAND_KEY: publish_compose._apply_command(
+                tag=publish_compose.PUBLISHED_STACK_TAG
+            )
+        }
+        model = json.dumps({"services": {"dfe-engine": {"environment": environment}}})
+        # Stands in for the scratch install and for compose, which only re-writes the model
+        for name, stub in {
+            "_check": lambda **_: 0,
+            "_compose": lambda *, args, cwd: Path(args[1]).read_text(encoding="utf-8"),
+            "_compose_model": lambda **_: {},
+            "_declare_instances": lambda **_: None,
+            "_install": lambda **_: None,
+            "_make_print": lambda **_: ["apps"],
+            "_stage_tree": lambda **_: None,
+            "demo_overlay": lambda **kwargs: kwargs["model"],
+            "minted_secrets": lambda **_: {},
+            "published": lambda **_: json.loads(model),
+            "secure": lambda **kwargs: kwargs["model"],
+        }.items():
+            monkeypatch.setattr(publish_compose, name, stub)
+        pushed = {}
+        monkeypatch.setattr(
+            publish_compose, "_publish", lambda **kwargs: pushed.update(kwargs["files"])
+        )
+
+        code = publish_compose.main(
+            argv=[
+                "--publish",
+                "registry.example/dfe-docker",
+                "--release",
+                "v1.0.5",
+                "--stack",
+                "2.2.5",
+                "--out-dir",
+                str(tmp_path),
+                *moving,
+            ]
+        )
+
+        assert code == 0
+        assert sorted(pushed) == ["compose", "demo"]
+        for tag, path in pushed.items():
+            text = path.read_text(encoding="utf-8")
+            assert f"dfe-docker:{tag}-1.0.5 up -d --force-recreate" in text
+            assert f"dfe-docker:{tag} " not in text
 
     def test_main_fails_on_a_file_compose_will_not_publish(
         self,

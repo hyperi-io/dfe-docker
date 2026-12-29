@@ -506,7 +506,32 @@ def _over_the_transport(
     monkeypatch.setattr(post, "in_stack", lambda: True)
 
 
-@_UNANSWERED
+def test_a_change_that_never_started_puts_dotenv_back(
+    issued: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The engine was never asked, so it still holds the issued password even with every later request unanswered."""
+    engine = _Engine(password=_ISSUED, sends_flag=True)
+    calls: list[str] = []
+
+    def _logged_in_then_nothing(url: str, payload: dict, token: str):
+        calls.append(url)
+        if len(calls) == 1:
+            return engine.post_json(url, payload, token=token)
+        return None
+
+    _over_the_transport(monkeypatch, _logged_in_then_nothing, _exec_cannot_start)
+
+    login = post.login(base=_BASE)
+
+    assert login.token == ""
+    assert "did not take the new one" in login.fault
+    assert issued.read_text(encoding="utf-8") == _ENV
+    assert engine.password == _ISSUED
+
+
+@pytest.mark.parametrize(
+    "unanswered", [_no_response, _exec_hangs], ids=["no-response", "exec-hung"]
+)
 def test_a_change_with_no_answer_and_no_login_after_keeps_the_new_password(
     issued: Path,
     monkeypatch: pytest.MonkeyPatch,

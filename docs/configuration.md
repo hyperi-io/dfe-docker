@@ -39,7 +39,7 @@ The sections follow [.env.example](../.env.example): stack-wide settings first, 
 
 | Variable                                         | Use                                                                                  | Default                                                             |
 |--------------------------------------------------|--------------------------------------------------------------------------------------|---------------------------------------------------------------------|
-| `DFE_CONTAINER_PREFIX`                           | Prepended to every container name, for a second stack on this host. It changes names only, so set `COMPOSE_PROJECT_NAME` and new host ports with it | empty                                                               |
+| `DFE_CONTAINER_PREFIX`                           | Prepended to every container name, for a second stack on this host. It changes names only, so set `COMPOSE_PROJECT_NAME`, new host ports and, under console TLS, `DFE_NETWORK_SUBNET` with it | empty                                                               |
 
 ### Profile selection
 

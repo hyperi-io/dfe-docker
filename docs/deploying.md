@@ -101,6 +101,8 @@ Starting the unit is the check for the polkit rule. A refusal prints `Interactiv
 
 ClickHouse keeps the default-user password its `clickhouse-data` volume was created with. A `CLICKHOUSE_PASSWORD` that differs from it fails every query with `Authentication failed`, so set the user to the new value once (`ALTER USER default IDENTIFIED BY '<value>'`) or recreate the volume if it holds nothing you need. `make init` never writes a blank one back and `make post` fails a stack on a blank one.
 
+Run `make demo-stop` before you pull if the demo is installed from v1.0.19 or older. The current one keeps a different record of what it made, so it can't remove those pieces and `make demo` stops on their names.
+
 Every port but ingest binds `127.0.0.1` by default. A box reached from elsewhere sets `DFE_BIND_SCOPE=all` (or `docker.bind_scope: all` in the dial) for the UIs and `DFE_BIND_HOST=0.0.0.0` for the operator ports, having read [operating.md](operating.md).
 
 ## Related

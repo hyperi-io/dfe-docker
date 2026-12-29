@@ -114,10 +114,8 @@ def checkout(tmp_path: Path) -> Path:
     root = tmp_path / "checkout"
     (root / "scripts").mkdir(parents=True)
     shutil.copy(dst=root / "Makefile", src=REPO_ROOT / "Makefile")
-    shutil.copy(
-        dst=root / "scripts" / "proxy_tls.py",
-        src=REPO_ROOT / "scripts" / "proxy_tls.py",
-    )
+    for name in ("_stack_lock.py", "proxy_tls.py"):
+        shutil.copy(dst=root / "scripts" / name, src=REPO_ROOT / "scripts" / name)
     (root / "scripts" / "resolve_profile.py").write_text(
         data=_RESOLVER, encoding="utf-8", newline="\n"
     )

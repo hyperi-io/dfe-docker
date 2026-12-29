@@ -41,7 +41,7 @@ runs when you remember to ask for it is not a power-on self test.
 
 `DFE_POST_INGEST_ONLY=1` is what the daemon updater asks of a stack before it
 leaves it: the INGEST claim, plus the secrets and the broker licence violation a
-restack would not repair.
+restack would not repair. `DFE_POST_ENABLED=false` leaves those two checks on.
 
 An engine that issues its bootstrap admin a password to replace at first login
 refuses that account every route but the change itself. POST makes the change,
@@ -88,7 +88,10 @@ from _common import (  # noqa: E402
     DOTENV_FILE,
     ENGINE_COMPONENT,
     FALSY,
+    INGEST_ONLY_KEY,
     INGEST_TOKEN_FILE,
+    POST_ENABLED_KEY,
+    POST_SERVICES_ENV,
     REPO_ROOT,
     _compose_env,
     _env_file,
@@ -102,6 +105,7 @@ from _common import (  # noqa: E402
     in_stack,
 )
 from _common import _resolved_services as _profile_services  # noqa: E402
+from stack import UPDATE_WIPES_ENV  # noqa: E402
 from _pipeline import (  # noqa: E402
     MARKER_EXPRESSIONS,
     _decoded,
@@ -324,9 +328,6 @@ HUNT_EVENTS = {
 ROUTING_SERVICES = ("dfe-engine", "dfe-receiver", "dfe-loader")
 # False keeps a password POST rotates in this process alone: the e2e suite's engines are thrown away and env/engine.env is the found stack's.
 RECORD_ROTATION = True
-# The services `make` was given in SERVICES, set by the post target, empty for the whole profile.
-POST_SERVICES_ENV = "DFE_POST_SERVICES"
-INGEST_ONLY_KEY = "DFE_POST_INGEST_ONLY"
 # A volume keeps the password it was made with, so one `make init` mints for a blank locks the app out
 VOLUME_KEPT_SECRETS = frozenset({"CLICKHOUSE_PASSWORD", "HYPERDX_DOCUMENTDB_PASSWORD"})
 _SECRET_REMEDIES = {
@@ -441,7 +442,7 @@ def _weak_secrets(*, blanks: frozenset[str] | None = None) -> list[tuple[str, st
 
 def _enabled() -> bool:
     """Return False only when POST is explicitly switched off."""
-    raw = os.environ.get("DFE_POST_ENABLED")
+    raw = os.environ.get(POST_ENABLED_KEY)
     if raw is None:
         return True
     return raw.strip().lower() not in FALSY
@@ -449,6 +450,10 @@ def _enabled() -> bool:
 
 class ApiUnreachable(Exception):
     """An API on the compose network could not be reached at all."""
+
+
+class ApiNotSent(ApiUnreachable):
+    """The request's process never started, so the API was never asked."""
 
 
 class BrokerLicenceError(Exception):
@@ -656,9 +661,7 @@ def _exec_request(
             f"{method} {url} from {API_EXEC_SERVICE}: no answer in {error.timeout}s"
         ) from error
     except OSError as error:
-        raise ApiUnreachable(
-            f"{method} {url} from {API_EXEC_SERVICE}: {error}"
-        ) from error
+        raise ApiNotSent(f"{method} {url} from {API_EXEC_SERVICE}: {error}") from error
     if result.returncode != 0:
         raise ApiUnreachable(
             f"{method} {url} from {API_EXEC_SERVICE}: "
@@ -2157,6 +2160,7 @@ def _replace_issued_password(
             f"run only, leaving {shown} as it is"
         )
 
+    sent = True
     try:
         status, body = _api_post_json(
             f"{base}{CHANGE_PASSWORD_PATH}",
@@ -2168,6 +2172,8 @@ def _replace_issued_password(
             if status == 200
             else f"POST {CHANGE_PASSWORD_PATH} returned HTTP {status}: {body}"
         )
+    except ApiNotSent as error:
+        change_fault, sent = str(error), False
     except ApiUnreachable as error:
         change_fault = str(error)
 
@@ -2187,6 +2193,7 @@ def _replace_issued_password(
     if (
         login_fault
         and change_fault
+        and sent
         and not (_logs_in(base=base, username=username, password=current))
     ):
         # Neither password is known to work, so the engine may hold the new one.
@@ -3047,7 +3054,28 @@ def _recorded_ingest_token() -> str:
 
 def _restart_receiver() -> None:
     """Restart dfe-receiver, which reads whether its HTTP listener authenticates only as it starts."""
-    name = _container_name(service="dfe-receiver")
+    # Never by name, which may be another deployment's container
+    try:
+        listed = subprocess.run(
+            ["docker", "compose", "ps", "--quiet", "dfe-receiver"],
+            capture_output=True,
+            check=True,
+            encoding="utf-8",
+            errors="replace",
+            text=True,
+            timeout=API_EXEC_MARGIN_SECONDS,
+        )
+    except subprocess.SubprocessError as error:
+        detail = str(getattr(error, "stderr", "") or error).strip()
+        raise IngestCredentialError(
+            f"dfe-receiver was not restarted, `docker compose ps` failed: {detail}"
+        ) from error
+    ids = listed.stdout.split()
+    if not ids:
+        raise IngestCredentialError(
+            "dfe-receiver was not restarted, this compose project runs none"
+        )
+    name = ids[0]
     _print(
         msg=f"      restarting {name!r} so its HTTP listener takes ingest credentials"
     )
@@ -3236,7 +3264,10 @@ def _stack_faults() -> int:
 def _upgrade_faults() -> int:
     """Check for what a restack would not repair: a secret `make init` cannot put right and a broker in licence violation, or down so it cannot say. 0 when none holds."""
     # The updater's wipe empties every volume, except one bound under DFE_DATA_ROOT
-    flag = os.environ.get("DFE_UPDATE_WIPE_STATE", "").strip()
+    flag = (
+        os.environ.get(UPDATE_WIPES_ENV)
+        or os.environ.get("DFE_UPDATE_WIPE_STATE", "").strip()
+    )
     wipes = flag in ("1", "true", "yes") and not (os.environ.get("DFE_DATA_ROOT"))
 
     weak = _weak_secrets(blanks=frozenset() if wipes else VOLUME_KEPT_SECRETS)
@@ -3272,6 +3303,12 @@ def main() -> int:
     )
     _load_dotenv()
 
+    ingest_only = os.environ.get(INGEST_ONLY_KEY, "").strip().lower() not in FALSY
+
+    # A restack would not repair these, so the updater is told of them with the self test off too
+    if ingest_only and _upgrade_faults():
+        return 1
+
     if not (_enabled()):
         _print(msg="SKIP  DFE_POST_ENABLED is false -- power-on self test disabled")
         return 0
@@ -3279,10 +3316,8 @@ def main() -> int:
     database = os.environ.get("DFE_POST_DATABASE", TARGET_DB)
     table = os.environ.get("DFE_POST_TABLE", TARGET_TABLE)
 
-    ingest_only = os.environ.get(INGEST_ONLY_KEY, "").strip().lower() not in FALSY
-
     # The full checks hold a stack to this checkout's settings, which an older running stack need not match
-    if _upgrade_faults() if ingest_only else _stack_faults():
+    if not (ingest_only) and _stack_faults():
         return 1
 
     try:

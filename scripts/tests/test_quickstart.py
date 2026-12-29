@@ -9,7 +9,10 @@
 """The checks on the one-command quickstart that need no stack: the profile and stack choice, the demo's refusal and the .env line it writes."""
 
 import argparse
+import contextlib
+import os
 import re
+from pathlib import Path
 from typing import TypedDict
 
 import init
@@ -223,6 +226,42 @@ class TestRefusal:
             assert re.search(pattern=case["message"], string=reason), reason
         else:
             assert reason == ""
+
+
+class TestDemoOnARunningStack:
+    @pytest.mark.parametrize(
+        ("version", "refused"),
+        [
+            pytest.param("", False, id="no-version"),
+            pytest.param("2.2.0", False, id="the-pinned-one"),
+            pytest.param("v2.2.0", False, id="the-pinned-one-with-a-v"),
+            pytest.param("2.2.1", True, id="another"),
+            pytest.param("latest", True, id="a-discovery-word"),
+        ],
+    )
+    def test_a_version_that_would_repin_it_is_refused(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        version: str,
+        refused: bool,
+    ) -> None:
+        docker = tmp_path / "docker"
+        docker.write_text("#!/bin/sh\necho 0123456789ab\n", encoding="utf-8")
+        docker.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+        args = argparse.Namespace(dev=False, profile="", version=version)
+
+        refusal = contextlib.nullcontext()
+        if refused:
+            refusal = pytest.raises(quickstart.QuickstartError, match="would pin it")
+        with refusal:
+            quickstart._check_demo(
+                args=args,
+                dotenv={"DFE_STACK_VERSION": "2.2.0"},
+                name="single",
+                profiles_text=SERVICE_PROFILES_FILE.read_text(encoding="utf-8"),
+            )
 
 
 class TestCommittedProfiles:

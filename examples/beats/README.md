@@ -26,11 +26,11 @@ make apply SERVICES=dfe-transform-elastic-nginx-access
 
 ## Client certificates
 
-The listener takes Beats only from a client holding a certificate your CA issued. These commands mint that CA, the receiver's server certificate and Filebeat's client certificate into `certs/beats/`, which git ignores. They need OpenSSL 3.
+The listener takes Beats only from a client holding a certificate your CA issued. These commands mint that CA, the receiver's server certificate and Filebeat's client certificate into `.secrets/beats/`, which git ignores. It sits outside `certs/`, which the stack's proxies mount. They need OpenSSL 3.
 
 ```bash
 (
-umask 077 && mkdir -p certs/beats && cd certs/beats
+umask 077 && mkdir -p .secrets/beats && cd .secrets/beats
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -noenc -days 365 -sha384 \
   -keyout ca.key -out ca.crt -subj "/CN=DFE evaluation CA"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -noenc -days 365 -sha384 \
@@ -49,9 +49,9 @@ The receiver reads its half from `env/receiver.env`, which is yours to edit and 
 pem() { awk '{printf "%s\\n", $0}' "$1"; }
 {
   echo
-  echo "DFE_BEATS_TLS_CA=\"$(pem certs/beats/ca.crt)\""
-  echo "DFE_BEATS_TLS_CERT=\"$(pem certs/beats/receiver.crt)\""
-  echo "DFE_BEATS_TLS_KEY=\"$(pem certs/beats/receiver.key)\""
+  echo "DFE_BEATS_TLS_CA=\"$(pem .secrets/beats/ca.crt)\""
+  echo "DFE_BEATS_TLS_CERT=\"$(pem .secrets/beats/receiver.crt)\""
+  echo "DFE_BEATS_TLS_KEY=\"$(pem .secrets/beats/receiver.key)\""
 } >> env/receiver.env
 ```
 
@@ -74,9 +74,9 @@ Now ship the log. Filebeat runs on the receiver's network with [filebeat.yml](fi
 docker run -d --name evaluate-filebeat --network container:dfe-receiver --user "$(id -u):0" \
   -v "$PWD/examples/beats/filebeat.yml:/usr/share/filebeat/filebeat.yml:ro" \
   -v "$PWD/examples/beats/nginx-access.txt:/samples/nginx-access.txt:ro" \
-  -v "$PWD/certs/beats/ca.crt:/certs/ca.crt:ro" \
-  -v "$PWD/certs/beats/filebeat.crt:/certs/filebeat.crt:ro" \
-  -v "$PWD/certs/beats/filebeat.key:/certs/filebeat.key:ro" \
+  -v "$PWD/.secrets/beats/ca.crt:/certs/ca.crt:ro" \
+  -v "$PWD/.secrets/beats/filebeat.crt:/certs/filebeat.crt:ro" \
+  -v "$PWD/.secrets/beats/filebeat.key:/certs/filebeat.key:ro" \
   docker.elastic.co/beats/filebeat:9.5.5@sha256:4b2042fcbeb781800bc7271d400f764bb7d670310dfd4fe03ade53d6c7ab78aa \
   filebeat -e --strict.perms=false
 ```
@@ -149,7 +149,7 @@ dfe apps config delete --yes dfe-receiver default --path config.lumberjack.enabl
   --path config.lumberjack.tls.key_secret
 ```
 
-Then delete the three `DFE_BEATS_TLS_` lines from `env/receiver.env` before you apply, so the recreated receiver doesn't get the key, and delete `certs/beats/` once you are done with it.
+Then delete the three `DFE_BEATS_TLS_` lines from `env/receiver.env` before you apply, so the recreated receiver doesn't get the key, and delete `.secrets/beats/` once you are done with it.
 
 ```bash
 make apply SERVICES=dfe-receiver

@@ -2538,11 +2538,12 @@ class TestAwaitIngestToken:
 
         docker = tmp_path / "docker"
         docker.write_text(
-            "#!/bin/sh\necho no such container >&2\nexit 1\n", encoding="utf-8"
+            '#!/bin/sh\nif [ "$1" = compose ]; then echo 0123456789ab; exit 0; fi\n'
+            "echo no such container >&2\nexit 1\n",
+            encoding="utf-8",
         )
         docker.chmod(0o755)
         monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
-        monkeypatch.setattr(post, "_container_name", lambda *, service: service)
         monkeypatch.setattr(post, "_ingest_bearer", bearer)
         monkeypatch.setattr(post, "_recorded_ingest_token", lambda: "kept")
 
@@ -2599,3 +2600,34 @@ class TestIngestBearer:
         )
 
         assert bearer == case["expected"]
+
+
+@pytest.mark.parametrize(
+    ("listing", "restarted"),
+    [
+        pytest.param("echo 0123456789ab", ["restart 0123456789ab"], id="ours"),
+        pytest.param("", [], id="none-in-this-project"),
+        pytest.param("exit 1", [], id="compose-cannot-say"),
+    ],
+)
+def test_only_this_projects_receiver_is_restarted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, listing: str, restarted: list[str]
+) -> None:
+    calls = tmp_path / "docker.log"
+    docker = tmp_path / "docker"
+    docker.write_text(
+        f'#!/bin/sh\necho "$@" >> "{calls}"\nif [ "$1" = compose ]; then\n:\n{listing}\nfi\n',
+        encoding="utf-8",
+    )
+    docker.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+
+    if restarted:
+        post._restart_receiver()
+    else:
+        with pytest.raises(post.IngestCredentialError, match="was not restarted"):
+            post._restart_receiver()
+
+    asked, *ran = calls.read_text(encoding="utf-8").splitlines()
+    assert asked.startswith("compose ps ") and asked.endswith(" dfe-receiver")
+    assert ran == restarted

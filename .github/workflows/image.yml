@@ -180,7 +180,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
 
-      # :latest moves only on a release that is not a pre-release
+      # :latest moves only on the highest release that is not a pre-release
       - name: Tag both architectures
         env:
           GH_TOKEN: ${{ github.token }}
@@ -189,7 +189,16 @@ jobs:
           digests="$RUNNER_TEMP/digests"
           docker buildx imagetools create --tag "$REPOSITORY:$version" \
             "$REPOSITORY@$(cat "$digests/pinned-amd64")" "$REPOSITORY@$(cat "$digests/pinned-arm64")"
-          if [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isPrerelease --jq .isPrerelease)" = false ]; then
+          # A rebuild of an older release leaves the moving tags where they are
+          releases="$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases \
+            --limit 1000 --json tagName --jq '.[].tagName')"
+          highest="$(printf '%s\n' "$releases" | sort -V | tail -n 1)"
+          moving=false
+          if [ "$TAG" = "$highest" ]; then
+            moving=true
+          fi
+          echo "MOVING=$moving" >> "$GITHUB_ENV"
+          if [ "$moving" = true ]; then
             docker buildx imagetools create --tag "$REPOSITORY:latest" \
               "$REPOSITORY@$(cat "$digests/latest-amd64")" "$REPOSITORY@$(cat "$digests/latest-arm64")"
           fi
@@ -209,7 +218,7 @@ jobs:
           # The demo's helpers run the image just tagged, by digest
           digest="$(docker buildx imagetools inspect "$REPOSITORY:$version" --format '{{.Manifest.Digest}}')"
           moving=()
-          if [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isPrerelease --jq .isPrerelease)" = false ]; then
+          if [ "$MOVING" = true ]; then
             moving=(--moving)
           fi
           stack="$(python3 scripts/quickstart_json.py --print-stack)"

@@ -588,19 +588,26 @@ jobs:
       - name: Install oras
         uses: oras-project/setup-oras@7aaaa39a92a58d993bf61fb110ec1fe52ce4b965 # v2.0.5
 
-      # The candidate is the newest release, or on a dispatch the newest stack of any kind, and the start the newest release below it, both run by this commit's compose
+      # The candidate is the newest release, on a release dispatch the stack it ships, on another dispatch the newest stack of any kind, and the start the newest release below it, both run by this commit's compose
       - name: Pick the two stacks
         timeout-minutes: 5
+        env:
+          RELEASING: ${{ inputs.from-head == 'true' || inputs.tag != '' }}
         run: |
           python3 - <<'PY'
           import os
+          import subprocess
           import sys
           sys.path.insert(0, "scripts")
           import _registry
           repo = _registry.manifest_repo()
           published = {tag for tag in _registry.list_tags(repo=repo) if _registry._SEMVER.match(tag)}
           dispatched = os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch"
-          to = os.environ.get("UPGRADE_TO") or _registry.latest_tag(prereleases="include" if dispatched else "exclude", repo=repo)
+          to = os.environ.get("UPGRADE_TO")
+          # A release is judged on the stack it ships, never on a newer candidate
+          if not to and os.environ["RELEASING"] == "true":
+              to = subprocess.run([sys.executable, "scripts/quickstart_json.py", "--print-stack"], check=True, capture_output=True, text=True).stdout.strip()
+          to = to or _registry.latest_tag(prereleases="include" if dispatched else "exclude", repo=repo)
           start = os.environ.get("UPGRADE_FROM")
           for name, value in (("upgrade-from", start), ("upgrade-to", to)):
               if value and value not in published:

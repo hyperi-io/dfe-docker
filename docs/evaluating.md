@@ -72,7 +72,7 @@ The demo needs the stack up, the Docker socket and the folder at its own path, b
 docker run --rm -v "${PWD}:${PWD}" -w "${PWD}" -v /var/run/docker.sock:/var/run/docker.sock ghcr.io/hyperi-io/dfe-docker demo
 ```
 
-The same command with `demo-stop` takes it out, which `docker compose down` needs first.
+The same command with `demo-stop` takes it out, which `docker compose down` needs first. It names anything it has to leave.
 
 ## Choosing the admin login
 
@@ -149,7 +149,7 @@ docker exec dfe-clickhouse clickhouse-client --query \
   "SELECT * FROM dfe.main ORDER BY _timestamp_load DESC LIMIT 5 FORMAT Vertical"
 ```
 
-A stack from the published compose files keeps the password in a file in that container, so read it there first:
+A stack from the published compose files keeps the password in a file in that container, so read it there first. The published demo prefixes its containers with `demo-`, so there the name is `demo-dfe-clickhouse`:
 
 ```bash
 docker exec dfe-clickhouse sh -c 'set -a; . /run/dfe-secrets/env

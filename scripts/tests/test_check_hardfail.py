@@ -109,6 +109,10 @@ def test_renovate_leaves_a_database_image_to_a_person(
     [
         ("a.yml", "    image: quay.io/x/proxy:v7.15.4\n", ["quay.io/x/proxy:v7.15.4"]),
         ("a.yml", "    image: ch/server:${CH:?pin it}\n", []),
+        ("a.yml", '    image: "ch/server:${CH:?pin it}"  # pinned\n', []),
+        # A required registry says nothing about the tag
+        ("a.yml", "    image: ${R:?set it}/app:latest\n", ["${R:?set it}/app:latest"]),
+        ("a.yml", f"    image: ${{R:?set it}}/app:v1{_DIGEST}\n", []),
         ("a.yml", f"    image: quay.io/proxy:${{V:-v7{_DIGEST}}}\n", []),
         ("a.yml", "    image: ghcr.io/ui:${V:-latest}\n", ["ghcr.io/ui:${V:-latest}"]),
         # A digest in the registry prefix is not the tag's

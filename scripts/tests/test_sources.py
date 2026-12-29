@@ -12,6 +12,7 @@ The engine names each source's instance `dfe-transform-<engine>-<source>`, binds
 """
 
 import re
+import shutil
 from pathlib import Path
 from typing import TypedDict
 
@@ -1395,9 +1396,14 @@ class TestSuiteCustomKeys:
         self, tmp_path: Path, service: str, keys: dict[str, str]
     ) -> None:
         need_tools("docker")
-        found = REPO_ROOT / "env" / "dfe-loader.custom.env"
-        if found.exists():
-            pytest.skip(f"{found} already exists in this checkout")
+        # A copy of the project, so no env file of the checkout is written
+        project = tmp_path / "project"
+        shutil.copytree(REPO_ROOT / "compose", project / "compose")
+        shutil.copy(COMPOSE_FILE, project)
+        (project / "env").mkdir()
+        (project / "env" / "dfe-loader.custom.env").write_text(
+            "FOUND_KEY=found\n", encoding="utf-8"
+        )
         suite_env = tmp_path / "suite-env"
         suite_env.mkdir()
         (suite_env / "dfe-loader.custom.env").write_text("SUITE_KEY=suite\n", "utf-8")
@@ -1406,24 +1412,16 @@ class TestSuiteCustomKeys:
         )
         fragment = tmp_path / "instances.yml"
         instances.write({"dfe-loader": ["a"]}, env_dir=suite_env, path=fragment)
-        made_dir = not found.parent.exists()
-        found.parent.mkdir(parents=True, exist_ok=True)
-        found.write_text("FOUND_KEY=found\n", encoding="utf-8")
-        try:
-            override = _sources.suite_env_override(
-                compose_text=COMPOSE_FILE.read_text(encoding="utf-8"),
-                env_dir=suite_env,
-            )
-            environ, _ = check_compose._check_env()
-            model = check_compose._config_json(
-                env=environ,
-                files=[COMPOSE_FILE.name, str(fragment)],
-                fragment=override,
-            )
-        finally:
-            found.unlink()
-            if made_dir:
-                found.parent.rmdir()
+        override = _sources.suite_env_override(
+            compose_text=COMPOSE_FILE.read_text(encoding="utf-8"),
+            env_dir=suite_env,
+        )
+        environ, _ = check_compose._check_env()
+        model = check_compose._config_json(
+            env=environ,
+            files=[str(project / COMPOSE_FILE.name), str(fragment)],
+            fragment=override,
+        )
 
         assert model is not None
         environment = model["services"][service]["environment"]

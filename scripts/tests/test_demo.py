@@ -8,6 +8,7 @@
 
 """The checks on `make demo` that need no stack: its committed Sources and events and the pure steps between the engine, the pins and docker."""
 
+import contextlib
 import functools
 import importlib.util
 import json
@@ -15,6 +16,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import TypedDict
 
@@ -23,11 +25,14 @@ import yaml
 
 import demo
 import demo_seed
-from _common import SOURCE_NAME
+import test_seed
+from _common import REPO_ROOT, SOURCE_NAME
+from test_seed import ClickHouse
 
 pytestmark = pytest.mark.usefixtures("engine_python_here")
 
 ENGINE_PYTHON = demo._engine_python
+clickhouse = test_seed.clickhouse
 
 TCP_LISTEN_514 = (
     "   0: 00000000:0202 00000000:0000 0A 00000000:00000000 00:00000000 00000000"
@@ -1027,6 +1032,31 @@ class TestFixturePackage:
             demo.fixture_package(source=case["source"])
 
 
+def _docker_on_path(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    ps: tuple[int, str, str],
+    rm: tuple[int, str, str] = (0, "", ""),
+) -> Path:
+    """Put a docker on PATH that answers `ps` and `rm` as given, and return the file listing the commands it got."""
+    said = tmp_path / "docker.args"
+    docker = tmp_path / "bin" / "docker"
+    docker.parent.mkdir()
+    script = ["#!/bin/sh", f"echo \"$@\" >> '{said}'"]
+    for verb, (code, out, err) in (("ps", ps), ("rm", rm)):
+        (tmp_path / f"{verb}.out").write_text(out, encoding="utf-8")
+        (tmp_path / f"{verb}.err").write_text(err, encoding="utf-8")
+        script.append(
+            f"if [ \"$1\" = {verb} ]; then cat '{tmp_path / verb}.out'; "
+            f"cat '{tmp_path / verb}.err' >&2; exit {code}; fi"
+        )
+    docker.write_text("\n".join([*script, ""]), encoding="utf-8")
+    docker.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{docker.parent}{os.pathsep}{os.environ['PATH']}")
+    return said
+
+
 class TestGeneratorCommand:
     def test_streams_the_generator_detached_and_read_only_on_the_stack_network(
         self,
@@ -1046,6 +1076,8 @@ class TestGeneratorCommand:
         assert command[:4] == ["docker", "run", "--detach", "--init"]
         assert "--rm" not in command
         assert command[command.index("--name") + 1] == "make-demo-demo-syslog-stream"
+        label = f"com.docker.compose.project.working_dir={REPO_ROOT}"
+        assert command[command.index("--label") + 1] == label
         assert command[command.index("--network") + 1] == "make-demo_default"
         assert command[command.index("--volume") + 1] == "/src/feed:/demo:ro"
         assert command[command.index("python3") - 1] == image
@@ -1055,6 +1087,75 @@ class TestGeneratorCommand:
         assert command[command.index("--rate") + 1] == "2.5"
         assert command[command.index("--duration") + 1] == str(demo.STREAM_SECONDS)
         assert "--loop" in command
+
+    @pytest.mark.parametrize(
+        "owner",
+        [
+            pytest.param(None, id="name-free"),
+            pytest.param("/elsewhere", id="another-checkouts-has-it"),
+        ],
+    )
+    def test_the_pruner_starts_labelled_and_replaces_no_other_checkouts(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, owner: str | None
+    ) -> None:
+        listed = "" if owner is None else f"pruner\t{owner}\n"
+        said = _docker_on_path(monkeypatch, tmp_path, ps=(0, listed, ""))
+        outcome = contextlib.nullcontext()
+        if owner is not None:
+            outcome = pytest.raises(demo.DemoError, match="'pruner' is there")
+
+        with outcome:
+            demo._start_pruner(
+                archive=demo._read_manifest(path=demo.MANIFEST_FILE)["archive"],
+                container="pruner",
+                image="image",
+                since={"a": "1.0"},
+                storage="volume",
+            )
+
+        commands = said.read_text(encoding="utf-8").splitlines()
+        assert [line for line in commands if line.startswith("rm ")] == []
+        label = f"--label com.docker.compose.project.working_dir={REPO_ROOT}"
+        started = [line for line in commands if line.startswith("run ")]
+        assert [label in line for line in started] == ([True] if owner is None else [])
+
+    @pytest.mark.parametrize(
+        ("ps", "rm", "gone", "warned"),
+        [
+            pytest.param(
+                (1, "", "no daemon"), (0, "", ""), False, "no daemon", id="ps"
+            ),
+            pytest.param(
+                (0, f"stream\t{REPO_ROOT}\n", ""),
+                (1, "", "device busy"),
+                False,
+                "device busy",
+                id="rm",
+            ),
+            pytest.param(
+                (0, f"stream\t{REPO_ROOT}\n", ""),
+                (1, "", "removal of container stream is already in progress"),
+                True,
+                "",
+                id="already-going",
+            ),
+        ],
+    )
+    def test_a_stop_that_docker_fails_is_said(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        ps: tuple[int, str, str],
+        rm: tuple[int, str, str],
+        gone: bool,
+        warned: str,
+    ) -> None:
+        _docker_on_path(monkeypatch, tmp_path, ps=ps, rm=rm)
+
+        assert demo._stop_stream(container="stream") is gone
+        said = "".join(capsys.readouterr())
+        assert (warned in said) if warned else ("WARNING" not in said)
 
 
 class TestGeneratorTag:
@@ -1850,7 +1951,7 @@ class TestResolveGenerator:
             pytest.param(True, False, True, True, None, id="an-annotated-tag"),
             pytest.param(False, True, True, True, "was built from", id="a-moved-tag"),
             pytest.param(False, False, False, True, "records no", id="no-commit"),
-            pytest.param(False, False, False, False, None, id="no-digest"),
+            pytest.param(False, False, True, False, "no digest", id="no-digest"),
         ],
     )
     def test_a_fetch_must_be_the_commit_the_pinned_image_was_built_from(
@@ -1862,7 +1963,6 @@ class TestResolveGenerator:
         refusal: str | None,
         monkeypatch: pytest.MonkeyPatch,
         tmp_path: Path,
-        capsys: pytest.CaptureFixture[str],
     ) -> None:
         self._upstream(
             annotated=annotated,
@@ -1881,8 +1981,6 @@ class TestResolveGenerator:
             assert not (fetched.exists())
             return
         assert demo._resolve_generator(dev=False, generator=self.GENERATOR) == fetched
-        output = "".join(capsys.readouterr())
-        assert output.count("pins no digest") == (0 if digest else 1)
 
     @pytest.mark.parametrize(
         ("change", "refusal"),
@@ -1891,6 +1989,8 @@ class TestResolveGenerator:
             pytest.param("commit", "cannot read", id="at-another-commit"),
             pytest.param("pin", "cannot read", id="under-another-pin"),
             pytest.param("record", "cannot read", id="never-checked"),
+            pytest.param("edit", "differs from", id="an-edited-script"),
+            pytest.param("add", "differs from", id="an-added-file"),
         ],
     )
     def test_a_reused_checkout_asks_the_registry_only_when_unrecorded(
@@ -1913,11 +2013,16 @@ class TestResolveGenerator:
             monkeypatch.setenv(demo.TRANSFORM_VERSION_KEY, "v1.2.3@sha256:" + "b" * 64)
         elif change == "record":
             (fetched / demo.SOURCE_CHECKED).unlink()
+        elif change == "edit":
+            (fetched / self.GENERATOR).write_text("edited\n", encoding="utf-8")
+        elif change == "add":
+            (fetched / self.GENERATOR).with_name("json.py").write_text("")
 
         if refusal:
             with pytest.raises(demo.DemoError, match=refusal):
                 demo._resolve_generator(dev=False, generator=self.GENERATOR)
-            assert not (fetched.exists())
+            # A checkout at another commit goes, and one holding edits is kept
+            assert fetched.exists() == (change in ("edit", "add"))
             return
         assert demo._resolve_generator(dev=False, generator=self.GENERATOR) == fetched
 
@@ -2057,27 +2162,69 @@ class TestReceiverInstances:
         assert demo.receiver_instances(page=page) == names
 
 
-class TestRowGains:
+class TestThisRunsRows:
     @pytest.mark.parametrize(
-        ("before", "now", "gained"),
+        ("rows", "counted"),
         [
-            pytest.param({"a": 5}, {"a": 12}, {"a": 7}, id="gained"),
-            pytest.param(
-                {"a": None}, {"a": 3}, {"a": 3}, id="table-made-during-the-run"
-            ),
-            pytest.param({"a": 5}, {"a": 5}, {"a": 0}, id="none-landed"),
-            pytest.param({"a": 5}, {"a": None}, {"a": None}, id="unreadable-now"),
-            pytest.param({"a": None}, {"a": None}, {"a": None}, id="never-readable"),
-            pytest.param({"a": 1}, {}, {"a": None}, id="not-counted"),
+            pytest.param([1, 4_999], 0, id="only-an-earlier-run"),
+            pytest.param([1, 5_000, 6_000], 2, id="this-run"),
+            pytest.param(None, None, id="unreadable"),
         ],
     )
-    def test_an_unreadable_count_is_not_a_zero(
+    def test_earlier_rows_are_not_counted(
         self,
-        before: dict[str, int | None],
-        now: dict[str, int | None],
-        gained: dict[str, int | None],
+        clickhouse: ClickHouse,
+        monkeypatch: pytest.MonkeyPatch,
+        rows: list[int] | None,
+        counted: int | None,
     ) -> None:
-        assert demo.row_gains(before=before, now=now) == gained
+        if rows is not None:
+            clickhouse.tables["a"] = [(loaded, "") for loaded in rows]
+        monkeypatch.setattr(demo, "LAND_TIMEOUT_SECONDS", 0)
+
+        gained = demo._await_rows(
+            container="c", since=demo._clock(), tables=["a"], vendors=["a"]
+        )
+
+        assert gained == {"a": counted}
+
+    def test_a_clickhouse_with_no_time_stops_the_demo(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("CLICKHOUSE_URL", "http://127.0.0.1:1")
+
+        with pytest.raises(demo.DemoError, match="did not answer with its time"):
+            demo._clock()
+
+    @pytest.mark.parametrize(("age", "counted"), [(3600, 0), (0, 1)])
+    def test_an_archive_file_from_an_earlier_run_is_not_counted(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        age: int,
+        counted: int,
+    ) -> None:
+        held = tmp_path / "a_land" / "default" / "1.jsonl"
+        held.parent.mkdir(parents=True)
+        held.write_text("{}", encoding="utf-8")
+        started = time.time()
+        os.utime(held, (started - age, started - age))
+        tool = REPO_ROOT / "resources" / "demo" / "archive.py"
+
+        def run_here(*, args: list[str], **_: object) -> subprocess.CompletedProcess:
+            return subprocess.run(
+                [sys.executable, "-I", str(tool), *args, "--root", str(tmp_path)],
+                capture_output=True,
+                check=False,
+                text=True,
+            )
+
+        monkeypatch.setattr(demo, "_archive_storage", lambda: "volume")
+        monkeypatch.setattr(demo, "_archive_tool", run_here)
+        monkeypatch.setattr(demo, "ARCHIVE_TIMEOUT_SECONDS", 0)
+
+        since = int((started - 60) * 1000)
+        assert demo._await_archive(image="i", since=since, sources=["a"]) == counted
 
 
 class TestDemoSeed:

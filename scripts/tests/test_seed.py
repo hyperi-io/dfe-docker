@@ -12,6 +12,9 @@ import json
 import re
 import stat
 import string
+import threading
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TypedDict
 
@@ -732,11 +735,25 @@ class TestSendEvents:
         )
 
     @pytest.mark.parametrize(
-        ("later_held", "table_rows", "sent"),
+        ("added", "later_run", "table_rows", "sent"),
         [
-            pytest.param(False, 0, [], id="left-out"),
-            pytest.param(False, 1, ["aws-guardduty"], id="added-since"),
-            pytest.param(True, 0, ["aws-guardduty"], id="taken-by-a-later-run"),
+            pytest.param(None, False, 0, [], id="left-out"),
+            pytest.param(None, False, 1, [], id="table-left-behind"),
+            pytest.param({}, False, 1, [], id="held-undeployed"),
+            pytest.param(
+                {"deployed_version": "1"},
+                False,
+                1,
+                ["aws-guardduty"],
+                id="added-since",
+            ),
+            pytest.param(
+                {"deployed_version": "1"},
+                True,
+                0,
+                ["aws-guardduty"],
+                id="taken-by-a-later-run",
+            ),
         ],
     )
     def test_leaves_out_a_source_the_sources_run_left_out(
@@ -744,7 +761,8 @@ class TestSendEvents:
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
         tmp_path: Path,
-        later_held: bool,
+        added: dict | None,
+        later_run: bool,
         table_rows: int,
         sent: list[str],
     ) -> None:
@@ -753,7 +771,7 @@ class TestSendEvents:
         posted = []
 
         def get_json(*, token: str, url: str) -> tuple[int, object]:
-            return (200, {"deployed_version": "1"}) if held else (404, {})
+            return (200, held[0]) if held else (404, {})
 
         def post_json(*, url: str, **request: object) -> tuple[int, object]:
             if url.endswith("/reconcile-apps"):
@@ -773,8 +791,9 @@ class TestSendEvents:
             "session": _SESSION,
         }
         seed._seed_kind(**sources_run)
-        if later_held:
-            held.append("aws-guardduty")
+        if added is not None:
+            held.append(added)
+        if later_run:
             seed._seed_kind(**sources_run)
         capsys.readouterr()
 
@@ -789,6 +808,47 @@ class TestSendEvents:
         line = f"SKIP events for source 'aws-guardduty': {refusal.REFUSAL}"
         assert (failed, posted) == (0, sent)
         assert (line in capsys.readouterr().err) is not bool(sent)
+
+    def test_an_unreachable_engine_is_one_line_naming_the_source(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        def ingest_token(**_: str) -> str:
+            raise seed.ApiUnreachable("GET /orgs: Error response\nno container")
+
+        monkeypatch.setattr(seed, "_profile_mk_value", lambda *, key: "apps")
+        monkeypatch.setattr(seed, "_ingest_target", lambda *, table: ("r", "http://r"))
+        monkeypatch.setattr(seed, "ingest_token", ingest_token)
+
+        failed = seed._send_events(
+            base="http://engine.invalid",
+            events=[("syslog", [{"Id": "a"}])],
+            per_source_apps=[],
+            session=_SESSION,
+            sources={},
+        )
+
+        assert failed == 1
+        (line,) = capsys.readouterr().err.splitlines()
+        assert line.endswith(
+            "FAIL events for source 'syslog': GET /orgs: Error response no container"
+        )
+
+    def test_an_engine_unreachable_at_login_is_one_line(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        def retired(**_: str) -> bool:
+            raise seed.ApiUnreachable("GET /setup: Error response\nno container")
+
+        monkeypatch.setattr(seed.sys, "argv", ["seed.py", "events"])
+        monkeypatch.setattr(seed, "_load_env_file", lambda **_: None)
+        monkeypatch.setattr(seed, "_load_dotenv", lambda: None)
+        monkeypatch.setattr(seed, "_resolved_services", lambda: {"dfe-engine"})
+        monkeypatch.setattr(seed, "_profile_mk_value", lambda *, key: [])
+        monkeypatch.setattr(seed, "_admin_retired", retired)
+
+        assert seed.main() == 1
+        (line,) = capsys.readouterr().err.splitlines()
+        assert line.endswith("FAIL GET /setup: Error response no container")
 
     def test_asks_for_the_ingest_token_with_the_session_s_password(
         self, monkeypatch: pytest.MonkeyPatch
@@ -828,14 +888,114 @@ class TestSkipReason:
 
 class TestTagged:
     def test_labels_the_record_with_its_source(self) -> None:
-        body = seed._tagged(record={"Id": "a"}, source="aws-guardduty")
+        body = seed._tagged(
+            record={"Id": "a", "_tags": {"team": "soc"}},
+            marker="run1",
+            source="aws-guardduty",
+        )
 
-        assert json.loads(s=body) == {"Id": "a", "_source": "aws-guardduty"}
+        assert json.loads(s=body) == {
+            "Id": "a",
+            "_source": "aws-guardduty",
+            "_tags": {"team": "soc", "marker": "run1"},
+        }
 
     def test_overrides_a_source_the_record_carries(self) -> None:
-        body = seed._tagged(record={"_source": "main"}, source="aws-guardduty")
+        body = seed._tagged(
+            record={"_source": "main"}, marker="run1", source="aws-guardduty"
+        )
 
         assert json.loads(s=body)["_source"] == "aws-guardduty"
+
+
+class ClickHouse:
+    """A local server answering the counts the seeder and the demo ask for, and taking the events posted to it."""
+
+    def __init__(self) -> None:
+        self.delivers = True
+        self.now = 5_000
+        # Each table's rows as (load time in ms, run marker)
+        self.tables: dict[str, list[tuple[int, str]]] = {}
+        self.url = ""
+
+    def count(self, *, sql: str) -> str | None:
+        if sql == "SELECT toUnixTimestamp64Milli(now64(3))":
+            return str(self.now)
+        found = re.fullmatch(r"SELECT count\(\) FROM dfe\.`([\w-]+)`(.*)", sql)
+        if found is None or found[1] not in self.tables:
+            return None
+        rows = self.tables[found[1]]
+        where = found[2]
+        if since := re.search(r"fromUnixTimestamp64Milli\((\d+)\)", where):
+            rows = [row for row in rows if row[0] >= int(since[1])]
+        elif where.endswith("!= ''"):
+            rows = [row for row in rows if row[1]]
+        elif where:
+            rows = [row for row in rows if where.endswith(f"'{row[1]}'")]
+        return str(len(rows))
+
+    def take(self, *, event: dict) -> None:
+        # An event not delivered is matched by a row another writer lands
+        marker = event.get("_tags", {}).get("marker", "") if self.delivers else ""
+        self.tables[event["_source"]].append((self.now, marker))
+
+
+@pytest.fixture
+def clickhouse(monkeypatch: pytest.MonkeyPatch) -> Iterator[ClickHouse]:
+    state = ClickHouse()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+            if self.path == "/ingest":
+                state.take(event=json.loads(body))
+                answer = ""
+            else:
+                answer = state.count(sql=body)
+            self.send_response(404 if answer is None else 200)
+            self.end_headers()
+            self.wfile.write((answer or "").encode())
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    state.url = f"http://127.0.0.1:{server.server_port}"
+    monkeypatch.setenv("CLICKHOUSE_URL", state.url)
+    yield state
+    server.shutdown()
+    server.server_close()
+
+
+class TestSend:
+    @pytest.mark.parametrize(("delivers", "code"), [(True, 0), (False, 1)])
+    def test_only_the_rows_of_this_run_count_as_landed(
+        self,
+        clickhouse: ClickHouse,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        delivers: bool,
+        code: int,
+    ) -> None:
+        clickhouse.delivers = delivers
+        clickhouse.tables["aws-guardduty"] = [(1, "")]
+        edge = ("dfe-receiver", f"{clickhouse.url}/ingest")
+        monkeypatch.setattr(seed, "_ingest_target", lambda **_: edge)
+        monkeypatch.setattr(seed, "_profile_mk_value", lambda **_: "rendered")
+        monkeypatch.setattr(seed, "ingest_token", lambda **_: "token")
+        monkeypatch.setattr(seed, "LANDING_TIMEOUT_SECONDS", 0)
+        monkeypatch.setattr(seed, "REFUSED_SOURCES_FILE", tmp_path / "refused.json")
+
+        returned = seed._send_events(
+            base="",
+            events=[("aws-guardduty", [{"Id": "a"}, {"Id": "b"}])],
+            per_source_apps=[],
+            session=seed.Session(password="", token=""),
+            sources={},
+        )
+
+        assert returned == code
 
 
 class TestSeedSet:

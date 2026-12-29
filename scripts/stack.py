@@ -55,6 +55,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from datetime import UTC, datetime
 from pathlib import Path
 
 # Bytecode for the repo modules imported below goes to .tmp/pycache, as it does under make
@@ -62,13 +63,19 @@ sys.pycache_prefix = str(Path(__file__).resolve().parent.parent / ".tmp" / "pyca
 
 from _common import (  # noqa: E402
     COMPOSE_FILE,
+    COMPOSE_ONE_SHOTS_FILE,
     DEPLOYMENT_DIAL_TEMPLATE,
     DOTENV_FILE,
     DOTENV_TEMPLATE,
+    FALSY,
+    INGEST_ONLY_KEY,
+    POST_ENABLED_KEY,
+    POST_SERVICES_ENV,
     _dotenv_values,
     _parse_yaml_subset,
     _print,
     _rel_path,
+    _required_compose_vars,
     write_dotenv,
 )
 from _registry import (  # noqa: E402
@@ -76,6 +83,8 @@ from _registry import (  # noqa: E402
     OUT_DIR,
     RegistryError,
     _is_stable,
+    images_version,
+    is_downgrade,
     latest_release,
     latest_tag,
     manifest_repo,
@@ -94,6 +103,10 @@ from init import _create_dotenv  # noqa: E402
 _PIN_LINE = re.compile(r"^(?P<key>[A-Z][A-Z0-9_]*)=(?P<rest>.+)$")
 # make keeps the whitespace before an inline comment as part of the value, so no pin written to .env carries one
 _PIN_COMMENT = re.compile(r"\s+#")
+# KEY=, export KEY= and make's KEY :=, ::=, ?= and +=
+_ASSIGNMENT = re.compile(
+    r"\s*(?:(?:export|override)\s+)*(?P<key>[A-Za-z_]\w*)\s*(?::{1,3}|[?+])?="
+)
 # Nothing in compose reads these: it runs no Culvert, and its Apache broker is STRIMZI_KAFKA_VERSION
 _SKIPPED_PINS = {"APACHE_KAFKA_VERSION", "DFE_CULVERT_VERSION"}
 
@@ -103,8 +116,12 @@ _SKIPPED_PINS = {"APACHE_KAFKA_VERSION", "DFE_CULVERT_VERSION"}
 STACK_VERSION_KEY = "DFE_STACK_VERSION"
 # The daemon updater's record of an update it has started and not finished, beside .env
 UPDATE_PENDING_NAME = ".dfe-update-pending"
+# Gitignored, so it survives a fast-forward of the checkout
+STATE_FILENAME = ".dfe-stack-applied"
 # Set on the updater's own make runs, which keep that record
 UPDATE_RUNNING_ENV = "DFE_UPDATE_RUNNING"
+# The updater's own wipe decision, which the self test can't take from .env
+UPDATE_WIPES_ENV = "DFE_UPDATE_WIPES"
 
 # Opt-in for the GitHub-release repin, never part of the default `latest` / `rc` path
 REPIN_ENV = "DFE_STACK_REPIN_IMAGES"
@@ -194,19 +211,107 @@ def _setting(key: str) -> str:
     return os.environ.get(key, "").strip() or _dotenv_values().get(key, "").strip()
 
 
-def _clear_pending_update() -> None:
-    """Drop the updater's unfinished update record, because the pinned stack has started and passed its self test."""
+def _pending_target(*, record: Path) -> str | None:
+    """Return the stack the unfinished update moves to, None when the record does not say."""
+    try:
+        raw = json.loads(record.read_text(encoding="utf-8", errors="replace"))
+        target = raw["target"]
+    except (KeyError, OSError, TypeError, ValueError):
+        return None
+    return target if isinstance(target, str) else None
+
+
+def _settle_refusal(*, target: str | None) -> str:
+    """Return why this start does not settle an update to `target`, empty when it does."""
+    pins = _dotenv_values()
+    if os.environ.get(POST_SERVICES_ENV, "").strip():
+        return "SERVICES= started only part of the stack"
+    enabled = os.environ.get(POST_ENABLED_KEY, pins.get(POST_ENABLED_KEY))
+    if enabled is not None and enabled.strip().lower() in FALSY:
+        return f"{POST_ENABLED_KEY} switches the self test off"
+    ingest_only = os.environ.get(INGEST_ONLY_KEY, pins.get(INGEST_ONLY_KEY, ""))
+    if ingest_only.strip().lower() not in FALSY:
+        return f"{INGEST_ONLY_KEY} cuts the self test to ingest"
+    pin = pins.get(STACK_VERSION_KEY, "").strip()
+    if not (pin) or pin in DISCOVERY_WORDS:
+        return ".env names no stack version, so pin one with `make stack VERSION=X.Y.Z`"
+    overridden = sorted(
+        key
+        for key, value in pins.items()
+        if key.endswith("_VERSION") and os.environ.get(key, value) != value
+    )
+    if overridden:
+        return f"the environment overrides the .env pin of {', '.join(overridden)}"
+    if target is not None and is_downgrade(applied=target, target=pin):
+        return f".env pins {pin}, older than {target}, which this box has started"
+    return ""
+
+
+def _clear_pending_update() -> int:
+    """Drop the unfinished update record once the whole pinned stack has passed its self test, returning the exit code."""
+    if os.environ.get(UPDATE_RUNNING_ENV, "").strip().lower() in _TRUTHY:
+        return 0
+    record = DOTENV_FILE.parent / UPDATE_PENDING_NAME
+    if not (record.exists()):
+        return 0
+    reason = _settle_refusal(target=_pending_target(record=record))
+    if reason:
+        _print(msg=f"the unfinished update record stays: {reason}")
+        return 0
+    try:
+        record.unlink(missing_ok=True)
+    except OSError as error:
+        _print(msg=f"error: could not remove {_rel_path(path=record)}: {error}")
+        return 1
+    _print(msg="cleared the unfinished update record")
+    return 0
+
+
+def _name_followed_mix(*, pins: dict[str, str], version: str) -> None:
+    """Name the image mix being pinned on the updater's record, since this run resolved the releases again."""
+    path = DOTENV_FILE.parent / UPDATE_PENDING_NAME
+    updating = os.environ.get(UPDATE_RUNNING_ENV, "").strip().lower() in _TRUTHY
+    if not (updating and path.is_file()):
+        return
+    record = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    record["target"] = images_version(pins=pins.values(), version=version)
+    scratch = path.with_name(f"{path.name}.tmp")
+    scratch.write_text(f"{json.dumps(record)}\n", encoding="utf-8", newline="\n")
+    scratch.replace(path)
+
+
+def _record_hand_pin(*, requested: str, version: str) -> None:
+    """Put a pin made by hand on record, so the updater does not count it as applied before `make ci` passes on it."""
     if os.environ.get(UPDATE_RUNNING_ENV, "").strip().lower() in _TRUTHY:
         return
-    record = DOTENV_FILE.parent / UPDATE_PENDING_NAME
-    try:
-        record.unlink()
-    except FileNotFoundError:
-        return
-    except OSError as error:
-        _print(msg=f"warning: could not remove {_rel_path(path=record)}: {error}")
-        return
-    _print(msg="cleared the daemon updater's unfinished update record")
+    path = DOTENV_FILE.parent / UPDATE_PENDING_NAME
+    if path.is_file():
+        target = _pending_target(record=path)
+        # The floor only ever rises
+        if target is None or not (is_downgrade(applied=version, target=target)):
+            return
+        record = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        record["target"] = version
+    else:
+        # A discovery word in .env names no stack, so the updater never takes it as applied
+        if requested in DISCOVERY_WORDS:
+            return
+        applied = _dotenv_values().get(STACK_VERSION_KEY, "").strip()
+        if not (applied) or applied in DISCOVERY_WORDS:
+            state = DOTENV_FILE.parent / STATE_FILENAME
+            applied = state.read_text("utf-8").strip() if state.is_file() else ""
+        if applied.removeprefix("v") == version.removeprefix("v"):
+            return
+        record = {
+            "attempts": 0,
+            "images": [],
+            "last_try": datetime.now(UTC).isoformat(),
+            "source": applied or None,
+            "target": version,
+        }
+    scratch = path.with_name(f"{path.name}.tmp")
+    scratch.write_text(f"{json.dumps(record)}\n", encoding="utf-8", newline="\n")
+    scratch.replace(path)
 
 
 def _cosign() -> list[str]:
@@ -295,6 +400,24 @@ def _parse_pins(fragment: str) -> dict[str, str]:
     return pins
 
 
+def _refuse_unpinned(*, pins: dict[str, str], version: str) -> None:
+    """Raise unless the render pins every image the compose files require.
+
+    A missing pin would leave the one an earlier stack wrote, a stack of mixed versions.
+    """
+    required = _required_compose_vars(files=(COMPOSE_FILE, COMPOSE_ONE_SHOTS_FILE))
+    missing = sorted(
+        key
+        for key in required - pins.keys() - {STACK_VERSION_KEY}
+        if key.endswith("_VERSION")
+    )
+    if missing:
+        raise StackError(
+            f"stack {version} has no image for {', '.join(missing)}, which this "
+            "checkout's compose files require. Nothing was pinned"
+        )
+
+
 def _refuse_undigested(pins: dict[str, str]) -> None:
     """Raise unless every pin carries a digest.
 
@@ -374,30 +497,36 @@ def _repin_notes() -> dict[str, str]:
     }
 
 
+def _assigned_key(line: str) -> str:
+    """Return the variable a ``.env`` line assigns, as compose or make reads it, empty for none."""
+    match = _ASSIGNMENT.match(line)
+    return match.group("key") if match else ""
+
+
 def _merge_into_env(env_text: str, pins: dict[str, str]) -> str:
     """Overwrite the pinned keys in ``env_text``; preserve every other line.
 
-    Replaces the first matching line for each pin -- an active ``KEY=...`` line,
-    else a commented ``# KEY=...`` placeholder -- so the DFE stack is the single
-    authority for the version pins while ports, hosts, creds and profile stay
-    untouched. Keys with no line at all are appended in a managed block.
+    Every assignment of a pinned key is replaced, since the last one is the one
+    read. A commented ``# KEY=...`` placeholder is filled only for a key with no
+    assignment, and a key with neither is appended in a managed block.
     """
+    lines = env_text.splitlines()
+    assigned = {_assigned_key(line=line) for line in lines}
     pending = dict(pins)
     out: list[str] = []
-    for line in env_text.splitlines():
+    for line in lines:
+        key = _assigned_key(line=line)
+        if key in pins:
+            out.append(pins[key])
+            pending.pop(key, None)
+            continue
         stripped = line.strip()
-        matched: str | None = None
-        for key in pending:
-            if stripped.startswith(f"{key}="):
-                matched = key
-                break
-        if matched is None and stripped.startswith("#"):
-            body = stripped.lstrip("#").strip()
-            for key in pending:
-                if body.startswith(f"{key}="):
-                    matched = key
-                    break
-        out.append(pending.pop(matched) if matched is not None else line)
+        if stripped.startswith("#"):
+            key = _assigned_key(line=stripped.lstrip("#"))
+            if key in pending and key not in assigned:
+                out.append(pending.pop(key))
+                continue
+        out.append(line)
     if pending:
         out.append("")
         out.append("# --- DFE stack pins (added by 'make stack') ---")
@@ -515,12 +644,11 @@ def main() -> int:
     parser.add_argument(
         "--settled",
         action="store_true",
-        help="drop the daemon updater's record of an unfinished update, which `make ci` does once the stack passes its self test",
+        help="drop the record of an unfinished update, which `make ci` does once the whole pinned stack passes its self test",
     )
     args = parser.parse_args()
     if args.settled:
-        _clear_pending_update()
-        return 0
+        return _clear_pending_update()
     requested = (args.version or "").strip()
     try:
         if args.verify_source:
@@ -540,7 +668,6 @@ def main() -> int:
         discover = requested in DISCOVERY_WORDS
         repin = discover and _repin_requested()
         version = _stack_version(requested=requested)
-        _ensure_env()
         fragment, source = _resolve_fragment(version)
         pins = _parse_pins(fragment)
         if not pins:
@@ -548,9 +675,13 @@ def main() -> int:
                 f"stack render for {version!r} produced no *_VERSION pins "
                 f"(source: {source})"
             )
-        if repin:
-            pins |= _latest_image_pins(prereleases=DISCOVERY_WORDS[requested])
+        followed = (
+            _latest_image_pins(prereleases=DISCOVERY_WORDS[requested]) if repin else {}
+        )
+        pins |= followed
         _refuse_undigested(pins)
+        _refuse_unpinned(pins=pins, version=version)
+        _ensure_env()
         # Record WHICH stack these pins came from, alongside them. `make modes`
         # reports this key and `VERSION ?= $(DFE_STACK_VERSION)` defaults from
         # it, so a stale value makes both describe a stack the box is not on.
@@ -561,6 +692,10 @@ def main() -> int:
         merged = _merge_into_env(
             DOTENV_FILE.read_text(encoding="utf-8", errors="replace"), pins | marker
         )
+        # Before the pin, so a killed run is on record too
+        _record_hand_pin(requested=requested, version=version)
+        if followed:
+            _name_followed_mix(pins=followed, version=version)
         write_dotenv(path=DOTENV_FILE, text=merged)
         _print(
             msg=(

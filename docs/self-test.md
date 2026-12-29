@@ -14,19 +14,19 @@ Copyright: (c) 2026 HYPERI PTY LIMITED
 
 ## What a passing self test proves
 
-`make post` makes up to seven claims. Each one it asserts must hold and it ends by printing how many it asserted and which it skipped. A run passes with at least one claim asserted and none failed, so read that line: once the bootstrap admin is retired, the observability, console, hunts and routing claims have no login to run with and skip.
+`make post` makes up to seven claims. Each one it asserts must hold, and it ends by printing how many it asserted and which it skipped. A run passes with at least one asserted and none failed, so read that line. Once the bootstrap admin is retired, the observability, console, hunts and routing claims have no login and skip.
 
-- Ingest: Three marked events posted at the profile's ingest edge come back as those exact rows in `dfe.main` inside 60s. Without a login it sends the [ingest token](seeding.md#sending-events-and-the-ingest-credential) `.tmp/ingest-token` records.
-- Self-monitoring, when a collector is running. Rows in the `dfe.otel_*` tables NEWER than five minutes and a row in `dfe.otel_logs` under each of `dfe-engine`, `dfe-loader` and `dfe-receiver` written since that container started. On the gRPC tier the loader logs at startup and is quiet after it, so a five-minute window can age its only lines out while the earlier claims run. Every service that pushes has fresh metric rows under its own name and the hunt runner reports `dfe_hunt_backlog` and `dfe_hunt_tick_duration_seconds`. On a tier with a broker, the collector's `kafka.partition.current_offset` and `kafka.topic.partitions` metrics have arrived too.
-- Observability, when dfe-hyperdx is running. Its API returns the six seeded sources and at least one provisioned dashboard, read through the proxy that gives it an identity.
-- Console: Those same marked rows read back through the engine query API.
-- Hunts: A hunt created while the runner is up is picked up without a restart and a run queued through the API detects exactly the events its rule matches and none of its near misses.
-- Subscription, where the tier has a bus. The loader is fetching at least one topic. It skips on the gRPC tiers.
-- Routing, where the engine renders the tier's app config. A source created through the API reaches the running receiver and a record matching its rule lands in a table of its own. The source is called after the run (`postroute` and 8 hex digits) and deleted afterwards, then its table is dropped, because the engine's source delete leaves the table. A run first sweeps the `postroute` sources and tables older than an hour, which a killed run left.
+- Ingest: three marked events posted at the profile's ingest edge, then at least three rows carrying the run's marker in `dfe.main` inside 60s. The count can't tell a duplicate from a missing event. Without a login it sends the [ingest token](seeding.md#sending-events-and-the-ingest-credential) `.tmp/ingest-token` records.
+- Self-monitoring, when a collector is running: rows in the `dfe.otel_*` tables newer than five minutes, and a `dfe.otel_logs` row from each of `dfe-engine`, `dfe-loader` and `dfe-receiver` since that container started, as a gRPC-tier loader goes quiet after startup. Every service that pushes has fresh metrics under its own name, and the hunt runner reports `dfe_hunt_backlog` and `dfe_hunt_tick_duration_seconds`. On a broker tier the collector's `kafka.partition.current_offset` and `kafka.topic.partitions` have arrived too.
+- Observability, when dfe-hyperdx is running: its API, read through dfe-hyperdx-proxy with a console token, returns the six seeded sources and at least one provisioned dashboard.
+- Console: those marked rows read back through the engine query API.
+- Hunts: a hunt created while the runner is up is picked up without a restart, and a queued run detects exactly the events its rule matches and none of its near misses.
+- Subscription, where the tier has a bus: the loader is fetching at least one topic. It skips on the gRPC tiers.
+- Routing, where the engine renders the tier's app config: a source created through the API reaches the running receiver, and a matching record lands in its own table. The source is named `postroute` and 8 hex digits. It is deleted afterwards and its table dropped, because the engine's source delete keeps the table.
 
-The freshness window is what makes the second claim mean "streaming now" rather than "streamed once". The first two are the pair the Kubernetes bootstrap smoke asserts as CORE 1 and CORE 2.
+The routing claim also removes every source and table so named that is over an hour old, meant for what a killed run left. Give nothing of yours such a name.
 
-The e2e test `complete-single-node-stack` asserts them, plus the HTTP surface through the proxy.
+The freshness window makes the second claim mean "streaming now". The first two are the pair the Kubernetes bootstrap smoke asserts as CORE 1 and CORE 2. The e2e test `complete-single-node-stack` asserts them, plus the HTTP surface through the proxy.
 
 ## Running the self test, and what each outcome means
 

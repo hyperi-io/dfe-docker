@@ -99,8 +99,11 @@ _SHELL_IMAGE = re.compile(
 
 def _compose_pinned(reference: str) -> bool:
     """The LAST interpolation is the tag -- the first, where there is one, is the registry prefix."""
+    reference = re.sub(r"[ \t]+#[^}]*$", "", reference).strip("\"'")
     interpolations = list(_INTERPOLATION.finditer(reference))
     tag = interpolations[-1] if interpolations else None
+    if tag is not None and tag.end() != len(reference):
+        tag = None
     if tag is not None and tag.group("form") == ":?":
         return True
     carrier = tag.group("default") if tag is not None else reference

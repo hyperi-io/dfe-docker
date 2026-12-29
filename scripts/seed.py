@@ -35,6 +35,7 @@ import getpass
 import http.client
 import json
 import re
+import secrets
 import subprocess
 import sys
 import time
@@ -67,7 +68,7 @@ from _common import (  # noqa: E402
 )
 import _reauth  # noqa: E402
 from _reauth import Session  # noqa: E402
-from _pipeline import ch_int, escape_literal, http_post  # noqa: E402
+from _pipeline import ch_int, ch_marker_count, escape_literal, http_post  # noqa: E402
 from init import _LEN_CREDENTIAL, _generate_secret  # noqa: E402
 from post import (  # noqa: E402
     ADMIN_NAME_KEY,
@@ -162,17 +163,17 @@ def _action(*, status: int) -> str:
     return "fault"
 
 
-def _await_landing(*, expected: int, source: str) -> None:
-    """Wait until the source's table holds expected rows, which proves the receiver routed the events there."""
+def _await_landing(*, expected: int, marker: str, source: str) -> None:
+    """Wait until the source's table holds this run's expected rows, which proves the receiver routed them there."""
     deadline = time.monotonic() + LANDING_TIMEOUT_SECONDS
     while True:
-        count = _row_count(source=source)
+        count = ch_marker_count(TARGET_DB, f"`{source}`", marker)
         if count is not None and count >= expected:
             return
         if time.monotonic() >= deadline:
             raise SeedError(
-                f"{TARGET_DB}.{source} holds {count} of the {expected} rows expected after "
-                f"{LANDING_TIMEOUT_SECONDS:.0f}s, so the receiver did not route the events "
+                f"{TARGET_DB}.{source} shows {count or 0} of the {expected} rows this run sent "
+                f"after {LANDING_TIMEOUT_SECONDS:.0f}s, so the receiver did not route them "
                 f"there; run `make events` again once the engine has pushed the source's route"
             )
         time.sleep(LANDING_INTERVAL_SECONDS)
@@ -288,6 +289,11 @@ def _hunt_table(*, body: dict) -> tuple[str, str]:
             f"global_source_table_name {value!r} is not a <database>.<source> table"
         )
     return found["database"], found["table"]
+
+
+def _one_line(*, error: BaseException) -> str:
+    """An error's message on one line, since docker's own text can run over several."""
+    return " ".join(str(error).split())
 
 
 def _missing_table(*, body: dict) -> str:
@@ -534,7 +540,7 @@ def _seed_kind(
 
 
 def _send(*, base: str, records: list[dict], session: Session, source: str) -> None:
-    """Post each record to the receiver labelled for its source, and wait until all of them land in its table."""
+    """Post each record to the receiver labelled for its source and this run, and wait until all of them land in its table."""
     if not (_profile_mk_value(key=APP_CONFIG_DIR_KEY)):
         raise SeedError(
             f"this profile's apps read a committed config, so the receiver has no "
@@ -552,18 +558,17 @@ def _send(*, base: str, records: list[dict], session: Session, source: str) -> N
             f"events go through dfe-receiver, which routes them by _source, and this "
             f"profile's ingest edge is {service!r}"
         )
-    before = _row_count(source=source)
-    if before is None:
+    if _row_count(source=source) is None:
         raise SeedError(
             f"{TARGET_DB}.{source} cannot be read; run `make sources` first"
         )
+    marker = secrets.token_hex(8)
     for record in records:
-        status = http_post(
-            body=_tagged(record=record, source=source), token=bearer, url=url
-        )
+        body = _tagged(record=record, marker=marker, source=source)
+        status = http_post(body=body, token=bearer, url=url)
         if (status < 200) or (status >= 300):
             raise SeedError(f"{url!r} answered HTTP {status} for source {source!r}")
-    _await_landing(expected=before + len(records), source=source)
+    _await_landing(expected=len(records), marker=marker, source=source)
     _print(msg=f"sent {len(records)} event(s) to {TARGET_DB}.{source}")
 
 
@@ -577,6 +582,7 @@ def _send_events(
 ) -> int:
     """Send every events file's records whose source this stack can run, and return 1 at the first that cannot be sent or seen to land."""
     refused = _refused_sources()
+    source = ""
     try:
         for source, records in events:
             reason = skip_reason(
@@ -584,11 +590,11 @@ def _send_events(
                 kind="sources",
                 per_source_apps=per_source_apps,
             )
-            # A source added since that run has its table and takes its events
+            # A source added since that run takes its events, and a table outlives its source
             if (
                 not reason
                 and source in refused
-                and not _table_exists(database=TARGET_DB, table=source)
+                and not _source_deployed(base=base, name=source, token=session.token)
             ):
                 reason = refused[source]
             if reason:
@@ -596,15 +602,24 @@ def _send_events(
                 continue
             _send(base=base, records=records, session=session, source=source)
     except (
+        *ENGINE_FAULTS,
         http.client.HTTPException,
         IngestNotReady,
         NoIngestComponent,
-        OSError,
         SeedError,
     ) as error:
-        _print(msg=f"FAIL {error}")
+        _print(msg=f"FAIL events for source {source!r}: {_one_line(error=error)}")
         return 1
     return 0
+
+
+def _source_deployed(*, base: str, name: str, token: str) -> bool:
+    """Whether the engine holds one source and has deployed it."""
+    path = f"{KINDS['sources'].route}/{quote(safe='', string=name)}"
+    status, answer = _api_get_json(token=token, url=f"{base}{path}")
+    if status not in (200, 404):
+        raise SeedError(f"GET {path!r} returned HTTP {status}: {answer}")
+    return status == 200 and _deployed(body=answer)
 
 
 def _source_apps(*, body: dict) -> list[str]:
@@ -632,9 +647,10 @@ def _table_exists(*, database: str, table: str) -> bool:
     return count > 0
 
 
-def _tagged(*, record: dict, source: str) -> str:
-    """The JSON body for one record, labelled with the source the receiver routes it to."""
-    return json.dumps(obj={**record, "_source": source})
+def _tagged(*, record: dict, marker: str, source: str) -> str:
+    """The JSON body for one record, labelled with the source the receiver routes it to and the run's marker."""
+    tags = {**(record.get("_tags") or {}), "marker": marker}
+    return json.dumps(obj={**record, "_source": source, "_tags": tags})
 
 
 def _session(*, base: str) -> Session:
@@ -713,7 +729,7 @@ def main() -> int:
         try:
             session = _session(base=base)
         except (*ENGINE_FAULTS, SeedError) as error:
-            _print(msg=f"FAIL {error}")
+            _print(msg=f"FAIL {_one_line(error=error)}")
             return 1
         return _send_events(
             base=base,

@@ -190,10 +190,12 @@ services:
         set -eu
         umask 077
         cd /tls
-        # Mounted by subpath, so files are renamed in and the dirs stay
+        # Mounted by subpath, so files are renamed in and the dirs stay. A set cut off between renames fails these checks
         mkdir -p ca server
         if ! { [ -s ca/ca.crt ] && [ -s server/tls.key ] && [ -s server/tls.crt ] \
-            && openssl x509 -checkend 2592000 -noout -in server/tls.crt >/dev/null; }; then
+            && openssl x509 -checkend 2592000 -noout -in server/tls.crt >/dev/null \
+            && openssl verify -CAfile ca/ca.crt server/tls.crt >/dev/null 2>&1 \
+            && [ "$$(openssl x509 -pubkey -noout -in server/tls.crt)" = "$$(openssl pkey -pubout -in server/tls.key)" ]; }; then
           rm -f ca/ca.crt.new server/tls.key.new server/tls.crt.new ca.key ca.srl server.csr server.ext
           openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -noenc -sha384 -days 3650 \
             -subj /CN=dfe-hyperdx-documentdb-ca \

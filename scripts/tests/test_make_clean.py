@@ -45,9 +45,9 @@ def test_make_clean_removes_the_demo_record_and_the_instance_indexes(
     }
     environment["PATH"] = f"{bindir}{os.pathsep}{environment['PATH']}"
 
-    # -o leaves demo-stop, which needs the engine, unrun
+    # -o leaves demo-clear, which needs the engine, unrun
     result = subprocess.run(
-        ["make", "-o", "demo-stop", "clean"],
+        ["make", "-o", "demo-clear", "clean"],
         capture_output=True,
         check=False,
         cwd=checkout,

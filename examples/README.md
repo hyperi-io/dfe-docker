@@ -72,7 +72,7 @@ make apply SERVICES=dfe-receiver
 
 One filter covers the receiver's listeners, `/ingest` included, so list each sender. Leave the stack's subnet out and the stack's own containers are turned away. The filter doesn't reach the gRPC ports, OTLP's 4317 among them, so leave those unpublished. It can't tell pushers apart on [`DFE_RECEIVER_HTTPS_PORT`](../docs/configuration.md), where the receiver sees only dfe-proxy.
 
-Don't rely on the filter where Docker hides the sender's address, as Docker Desktop and rootless Docker can. Restrict the port with a host firewall, or set `DFE_INGRESS_BIND_HOST` in `.env` to an address only your senders can reach.
+Don't rely on the filter where Docker hides the sender's address, as Docker Desktop and rootless Docker can. Restrict the port with a host firewall, or set `DFE_INGRESS_BIND_HOST` in `.env` to an address only your senders can reach. With an address other than `0.0.0.0` or `127.0.0.1`, the self test in `make up`, `make post` and `make events` fail, because they send to `localhost`.
 
 When you finish, take the port's line back out of `.env`, drop the filter and apply:
 
@@ -81,6 +81,8 @@ dfe apps config delete --yes dfe-receiver default \
   --path config.server.ip_filter.mode --path config.server.ip_filter.cidrs
 make apply SERVICES=dfe-receiver
 ```
+
+If the port was `DFE_RECEIVER_HTTPS_PORT`, dfe-proxy publishes it, so apply that too with `make apply SERVICES='dfe-receiver dfe-proxy'`.
 
 ## Stopping
 
