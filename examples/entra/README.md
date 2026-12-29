@@ -10,11 +10,11 @@ Copyright: (c) 2026 HYPERI PTY LIMITED
 
 # Entra ID audit logs through the fetcher
 
-dfe-fetcher reads your tenant's directory audit log from Microsoft Graph, `auditLogs/directoryAudits`, on a schedule. That is the record of every change made in the directory: users, groups, apps, roles and policies. Each record lands whole in `dfe.entra-directory-audits`, with no transform to run, so any profile works. Start the stack and log the CLI in first, as [the examples README](../README.md) shows.
+dfe-fetcher reads your tenant's directory audit log from Microsoft Graph, `auditLogs/directoryAudits`, on a schedule. That is the record of every change made in the directory: users, groups, apps, roles and policies. Each record lands whole in `dfe.entra-directory-audits`, with no transform to run. `slim` runs no fetcher, so start the stack on `single` and log the CLI in first, as [the examples README](../README.md) shows.
 
 You need an app registration in the tenant with a client secret and one Microsoft Graph application permission, `AuditLog.Read.All`, granted admin consent. It reads and nothing more. Microsoft asks for a [premium Entra ID licence](https://learn.microsoft.com/en-us/entra/identity/monitoring-health/howto-download-logs) to read logs through Graph. [dfe-fetcher's Azure guide](https://github.com/hyperi-io/dfe-fetcher/blob/main/docs/cloud-setup/azure.md) has the `az` commands for each step.
 
-Put the three values in `env/fetcher.env`, which `make init` created and every fetcher container reads. Uncomment its `AZURE_TENANT_ID`, `AZURE_CLIENT_ID` and `AZURE_CLIENT_SECRET` lines and fill them in, then add the last line here:
+Put the three values in `env/fetcher.env`, which `make init` created and dfe-fetcher reads. Uncomment its `AZURE_TENANT_ID`, `AZURE_CLIENT_ID` and `AZURE_CLIENT_SECRET` lines and fill them in, then add the last line here:
 
 ```text
 AZURE_TENANT_ID=<your tenant id>
@@ -34,7 +34,7 @@ dfe sources create --source entra-directory-audits --display-name entra.director
     "tenant_id": "env:AZURE_TENANT_ID", "client_id": "env:AZURE_CLIENT_ID", "client_secret": "env:AZURE_CLIENT_SECRET",
     "services": [{"name": "entra_directory_audits"}]}}'
 dfe sources deploy entra-directory-audits
-make apply SERVICES=dfe-fetcher-entra-directory-audits
+make apply SERVICES=dfe-fetcher
 ```
 
 The fetcher polls about every five minutes. Wait out that first five minutes, then see what changed in your directory:
@@ -57,13 +57,18 @@ That is one row per audit record in the week before the first poll. Each one car
 
 Sign-ins and provisioning are separate feeds, each a source of its own. Swap `entra_directory_audits` for `entra_signins` or `entra_provisioning` in the service name and the schema name, and pick a new source name.
 
-A refused secret or a missing consent shows up in `docker logs dfe-fetcher-entra-directory-audits` with Microsoft's own error message, and that poll's window is tried again on the next one.
+A refused secret or a missing consent shows up in `docker logs dfe-fetcher` with Microsoft's own error message, and that poll's window is tried again on the next one.
 
 ## Tear it down
 
-Delete the source and apply, which removes its container. The table and its rows stay until `make clean`. Then take the four lines back out of `env/fetcher.env`.
+The table and its rows stay until `make clean`. Delete the source:
 
 ```bash
 dfe sources delete --yes entra-directory-audits
-make apply
+```
+
+Then take the four lines out of `env/fetcher.env` and apply, which recreates dfe-fetcher without them. Delete the client secret in Entra too.
+
+```bash
+make apply SERVICES=dfe-fetcher
 ```

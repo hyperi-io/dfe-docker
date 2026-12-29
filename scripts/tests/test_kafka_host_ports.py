@@ -9,13 +9,13 @@
 """The broker's in-network listener, 9092, stays off the host and 19092 is its only publish."""
 
 import re
-import shutil
 from collections.abc import Callable
 
 import pytest
 
 import check_compose
 from _common import COMPOSE_FILE, COMPOSE_PART_FILES
+from tool_gate import need_tools
 
 # A broker host publish line, container port last, read as text so the variable name survives
 _PUBLISH = re.compile(
@@ -70,8 +70,7 @@ def test_the_broker_does_not_publish(what: str, holds: Callable[..., bool]) -> N
 @pytest.fixture(scope="module")
 def services() -> dict[str, dict]:
     """The rendered stack with both Kafka backends on."""
-    if shutil.which("docker") is None:
-        pytest.skip("`docker compose config` renders the model these assert on")
+    need_tools("docker")
     env, _ = check_compose._check_env()
     config = check_compose._config_json(
         env=env,

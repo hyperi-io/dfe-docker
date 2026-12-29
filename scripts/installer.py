@@ -234,6 +234,10 @@ def _check_demo(*, command: str, image: str, target: Path) -> list[int]:
 
 def _copy_tree(*, target: Path) -> None:
     """Copy this tree into the folder, replacing the files it ships and leaving every other one."""
+    # The image's replay scripts are named by tag, so an earlier stack's would stay beside them
+    baked = target / demo.BAKED_ROOT.name
+    if baked.is_dir():
+        shutil.rmtree(baked)
     for entry in sorted(REPO_ROOT.iterdir()):
         destination = target / entry.name
         if entry.is_dir():

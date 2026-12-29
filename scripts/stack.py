@@ -48,6 +48,7 @@ routes it and merges it; it does not compose version strings itself.
 """
 
 import argparse
+import json
 import os
 import re
 import shutil
@@ -93,8 +94,8 @@ from init import _create_dotenv  # noqa: E402
 _PIN_LINE = re.compile(r"^(?P<key>[A-Z][A-Z0-9_]*)=(?P<rest>.+)$")
 # make keeps the whitespace before an inline comment as part of the value, so no pin written to .env carries one
 _PIN_COMMENT = re.compile(r"\s+#")
-# Culvert is a VPN service dfe-infra deploys, compose runs none
-_SKIPPED_PINS = {"DFE_CULVERT_VERSION"}
+# Nothing in compose reads these: it runs no Culvert, and its Apache broker is STRIMZI_KAFKA_VERSION
+_SKIPPED_PINS = {"APACHE_KAFKA_VERSION", "DFE_CULVERT_VERSION"}
 
 # Which stack the pins came from. `make modes` reports it and `VERSION ?=
 # $(DFE_STACK_VERSION)` defaults from it, so it rides in `.env` beside the pins
@@ -121,6 +122,9 @@ SIGNER_ISSUER_ENV = "DFE_STACK_SIGNER_ISSUER"
 COSIGN_IMAGE = "gcr.io/projectsigstore/cosign:v3.1.6@sha256:7d08ec40d6f6fd9ced81a498c367ee6d4dd90d73218f58a791f78661bdbef769"
 # `false` pulls an unverified manifest, still by digest, for a host that cannot run cosign.
 VERIFY_ENV = "DFE_STACK_VERIFY"
+
+# hyperi-ci records under this annotation the commit each image it publishes was built from
+REVISION_ANNOTATION = "org.opencontainers.image.revision"
 
 # A compose image line for an image WE publish: the registry default is captured
 # so `.env` need not set IMAGE_REGISTRY for the repo to be known.
@@ -191,8 +195,8 @@ def _setting(key: str) -> str:
 
 
 def _clear_pending_update() -> None:
-    """Drop the updater's unfinished update record, because a pin made by hand is what the box now runs."""
-    if os.environ.get(UPDATE_RUNNING_ENV):
+    """Drop the updater's unfinished update record, because the pinned stack has started and passed its self test."""
+    if os.environ.get(UPDATE_RUNNING_ENV, "").strip().lower() in _TRUTHY:
         return
     record = DOTENV_FILE.parent / UPDATE_PENDING_NAME
     try:
@@ -240,10 +244,7 @@ def _verify_signature(pinned: str) -> None:
     )
     if out.returncode != 0:
         detail = out.stderr.strip() or out.stdout.strip()
-        raise StackError(
-            f"could not verify {pinned} against {identity}: {detail} -- set "
-            f"{VERIFY_ENV}=false to pull it unverified"
-        )
+        raise StackError(f"could not verify {pinned} against {identity}: {detail}")
 
 
 def _render_oci(version: str) -> str:
@@ -445,6 +446,33 @@ def _stack_version(*, requested: str) -> str:
     return requested
 
 
+def verify_source(*, checkout: str, key: str, pin: str) -> None:
+    """Refuse a checkout that is not at the commit the image `pin` names for `key` was built from."""
+    repo = _our_image_repos().get(key)
+    digest = pin.partition("@")[2]
+    if not (repo) or not (digest):
+        raise StackError(f"no image to check {checkout!r} against for {key}={pin}")
+    image = f"{repo}@{digest}"
+    out = _run([*oras_command(), "manifest", "fetch", image])
+    if out.returncode != 0:
+        raise StackError(f"cannot read {image}: {out.stderr.strip()}")
+    try:
+        built = json.loads(out.stdout)["annotations"][REVISION_ANNOTATION]
+    except (json.JSONDecodeError, KeyError, TypeError) as error:
+        raise StackError(
+            f"{image} records no {REVISION_ANNOTATION!r}, so its source cannot be checked"
+        ) from error
+    head = _run(["git", "-C", checkout, "rev-parse", "HEAD"])
+    if head.returncode != 0:
+        raise StackError(
+            f"cannot read the commit of {checkout!r}: {head.stderr.strip()}"
+        )
+    if head.stdout.strip() != built:
+        raise StackError(
+            f"{checkout!r} is at commit {head.stdout.strip()} and {image} was built from {built}"
+        )
+
+
 def release_pin() -> str:
     """Return the pinned stack, refusing anything but a release or its -fix.N re-cut unless the branch opts in.
 
@@ -478,9 +506,27 @@ def main() -> int:
         "stack deployment.example.yaml pins when no version is given",
         metavar="KEY",
     )
+    parser.add_argument(
+        "--verify-source",
+        nargs=3,
+        help="fail unless CHECKOUT is at the commit the image PIN names for KEY was built from, which the image build asks of the demo's replay script",
+        metavar=("KEY", "PIN", "CHECKOUT"),
+    )
+    parser.add_argument(
+        "--settled",
+        action="store_true",
+        help="drop the daemon updater's record of an unfinished update, which `make ci` does once the stack passes its self test",
+    )
     args = parser.parse_args()
+    if args.settled:
+        _clear_pending_update()
+        return 0
     requested = (args.version or "").strip()
     try:
+        if args.verify_source:
+            key, pin, checkout = args.verify_source
+            verify_source(checkout=checkout, key=key, pin=pin)
+            return 0
         if args.print_key:
             version = _stack_version(requested=requested or _dial_pin())
             fragment, _ = _resolve_fragment(version=version)
@@ -516,7 +562,6 @@ def main() -> int:
             DOTENV_FILE.read_text(encoding="utf-8", errors="replace"), pins | marker
         )
         write_dotenv(path=DOTENV_FILE, text=merged)
-        _clear_pending_update()
         _print(
             msg=(
                 f"Pinned {len(pins)} image version(s) for stack {version} into "

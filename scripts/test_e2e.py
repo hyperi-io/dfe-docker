@@ -17,11 +17,10 @@
 #    LOG_LEVEL=debug ./scripts/test-e2e.py                       # Verbose service logs
 
 # /// script
-# requires-python = ">=3.12"
+# requires-python = ">=3.15"
 # dependencies = [
 #     "playwright==1.63.0",
 #     "pyyaml==6.0.4",
-#     "zstandard==0.25.0",
 # ]
 # ///
 
@@ -330,6 +329,8 @@ HYPERDX_ENGINE_ENVIRONMENT = {
     "DFE_ENGINE_HYPERDX_ENABLED": "true",
     "DFE_ENGINE_HYPERDX_BASE_URL": "http://dfe-hyperdx:8000",
 }
+# Compose leaves dfe-ui's embed port empty unless make exported the dfe-hyperdx URL
+HYPERDX_UI_ENVIRONMENT = {"HYPERDX_PORT": "${DFE_HYPERDX_EMBED_PORT:-8091}"}
 # dfe-hyperdx seeds a team's sources on the first request that carries an identity.
 HYPERDX_READY_TIMEOUT = 180
 # The source the search runs on, which is the table the rule has to scan.
@@ -786,6 +787,10 @@ def generate_compose_override(
         service=SCHEMA_AUTHORITY_SERVICE,
         volumes=engine_volumes,
     )
+    if engine_environment.get("DFE_ENGINE_HYPERDX_ENABLED") == "true":
+        content += _sources.engine_override(
+            environment=HYPERDX_UI_ENVIRONMENT, service="dfe-ui", volumes=[]
+        )
     if shipped:
         content += "configs:\n"
         for config_name, text in sorted(shipped.items()):

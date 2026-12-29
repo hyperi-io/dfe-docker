@@ -722,14 +722,96 @@ class TestSendEvents:
             base="http://engine.invalid",
             events=[("aws-guardduty", [{"Id": "a"}])],
             per_source_apps=[],
+            session=_SESSION,
             sources={"aws-guardduty": _FETCHER_BODY},
-            token="token",
         )
 
         assert failed == 0
         assert f"SKIP events for source 'aws-guardduty': {_NO_FETCHER}" in (
             capsys.readouterr().err
         )
+
+    @pytest.mark.parametrize(
+        ("later_held", "table_rows", "sent"),
+        [
+            pytest.param(False, 0, [], id="left-out"),
+            pytest.param(False, 1, ["aws-guardduty"], id="added-since"),
+            pytest.param(True, 0, ["aws-guardduty"], id="taken-by-a-later-run"),
+        ],
+    )
+    def test_leaves_out_a_source_the_sources_run_left_out(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        tmp_path: Path,
+        later_held: bool,
+        table_rows: int,
+        sent: list[str],
+    ) -> None:
+        refusal = _SharedFetcherEngine(detail=_SharedFetcherEngine.REFUSAL)
+        held = []
+        posted = []
+
+        def get_json(*, token: str, url: str) -> tuple[int, object]:
+            return (200, {"deployed_version": "1"}) if held else (404, {})
+
+        def post_json(*, url: str, **request: object) -> tuple[int, object]:
+            if url.endswith("/reconcile-apps"):
+                return 200, {}
+            return refusal.post_json(url=url, **request)
+
+        monkeypatch.setattr(seed, "REFUSED_SOURCES_FILE", tmp_path / "t" / "r.json")
+        monkeypatch.setattr(seed, "_api_get_json", get_json)
+        monkeypatch.setattr(seed, "_api_post_json", post_json)
+        monkeypatch.setattr(seed, "ch_int", lambda *, sql: table_rows)
+        monkeypatch.setattr(seed, "_send", lambda *, source, **_: posted.append(source))
+        sources_run = {
+            "base": "http://engine.invalid",
+            "kind": "sources",
+            "objects": [("aws-guardduty", _FETCHER_BODY)],
+            "per_source_apps": [_common.FETCHER_SERVICE],
+            "session": _SESSION,
+        }
+        seed._seed_kind(**sources_run)
+        if later_held:
+            held.append("aws-guardduty")
+            seed._seed_kind(**sources_run)
+        capsys.readouterr()
+
+        failed = seed._send_events(
+            base="http://engine.invalid",
+            events=[("aws-guardduty", [{"Id": "a"}])],
+            per_source_apps=[_common.FETCHER_SERVICE],
+            session=_SESSION,
+            sources={"aws-guardduty": _FETCHER_BODY},
+        )
+
+        line = f"SKIP events for source 'aws-guardduty': {refusal.REFUSAL}"
+        assert (failed, posted) == (0, sent)
+        assert (line in capsys.readouterr().err) is not bool(sent)
+
+    def test_asks_for_the_ingest_token_with_the_session_s_password(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        asked = []
+
+        def ingest_token(**request: str) -> str:
+            asked.append(request["password"])
+            raise seed.IngestCredentialError("no further")
+
+        monkeypatch.setattr(seed, "_profile_mk_value", lambda *, key: "apps")
+        monkeypatch.setattr(seed, "_ingest_target", lambda *, table: ("r", "http://r"))
+        monkeypatch.setattr(seed, "ingest_token", ingest_token)
+
+        seed._send_events(
+            base="http://engine.invalid",
+            events=[("syslog", [{"Id": "a"}])],
+            per_source_apps=[],
+            session=_SESSION,
+            sources={},
+        )
+
+        assert asked == [_SESSION.password]
 
 
 class TestSkipReason:

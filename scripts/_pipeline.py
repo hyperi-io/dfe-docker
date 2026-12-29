@@ -19,8 +19,6 @@ escaping, distinguishing "no rows" from "cannot read markers", polling instead o
 sleeping - that a second copy would drift into a second set of bugs.
 """
 
-from __future__ import annotations
-
 import json
 import os
 import re

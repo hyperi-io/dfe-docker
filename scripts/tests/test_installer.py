@@ -8,11 +8,11 @@
 
 """The checks on scripts/installer.py.
 
-The block tests and the refusals need nothing installed. The apply tests run the folder's own copy on a copy of the tree, with placeholder pins in .env, through make and `docker compose config`, so they skip where either is missing. They prove what the installer proves before it writes: that a plain `docker compose` started with nothing but .env names exactly the services `make ci` starts.
+The block tests and the refusals need nothing installed. The apply tests run the folder's own copy on the tree the image carries, with placeholder pins in .env, through make and `docker compose config`, so they skip on a laptop missing either and fail in CI. They prove what the installer proves before it writes: that a plain `docker compose` started with nothing but .env names exactly the services `make ci` starts.
 """
 
 import os
-import shutil
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -20,24 +20,14 @@ from pathlib import Path
 import pytest
 
 import installer
+import publish_compose
 from _common import COMPOSE_FILE, COMPOSE_ONE_SHOTS_FILE, _required_compose_vars
+from tool_gate import need_tools
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-# What the image carries, as .dockerignore allows it
-_TREE = (
-    ".env.example",
-    "Makefile",
-    "compose",
-    "config",
-    "deployment.example.yaml",
-    "docker-compose.yml",
-    "env.example",
-    "kafka",
-    "redpanda",
-    "resources",
-    "scripts",
-    "service_profiles.yaml",
-)
+# A relative bind mount's source, a `${NAME:-default}` in it read as its default
+_MOUNT = re.compile(r"^\s*- \./((?:\$\{\w+:-[^}]*\}|[^:$])+):", re.MULTILINE)
+_DEFAULTED = re.compile(r"\$\{\w+:-([^}]*)\}")
 _PLACEHOLDER = "0.0.0-placeholder"
 
 
@@ -193,18 +183,8 @@ def test_every_command_the_image_prints_names_the_image() -> None:
 
 
 def _tree(*, root: Path) -> Path:
-    """A copy of what the image carries, with .env from its template and every pin a placeholder."""
-    root.mkdir()
-    for name in _TREE:
-        source = REPO_ROOT / name
-        if source.is_dir():
-            shutil.copytree(
-                source,
-                root / name,
-                ignore=shutil.ignore_patterns("tests", "__pycache__"),
-            )
-        else:
-            shutil.copy2(source, root / name)
+    """What the image carries, with .env from its template and every pin a placeholder."""
+    publish_compose._stage_tree(dest=root)
     pins = sorted(_required_compose_vars(files=(COMPOSE_FILE, COMPOSE_ONE_SHOTS_FILE)))
     template = (root / ".env.example").read_text(encoding="utf-8")
     (root / ".env").write_text(
@@ -219,10 +199,14 @@ def _apply(*, profile: str, root: Path) -> subprocess.CompletedProcess[str]:
     """Run the folder's own copy of the installer's `apply` with this profile in .env."""
     with (root / ".env").open("a", encoding="utf-8", newline="\n") as handle:
         handle.write(f"DFE_PROFILE={profile}\n")
+    template = (root / ".env.example").read_text(encoding="utf-8")
+    # Every key .env can set, so the caller's shell decides none of them
+    named = set(re.findall(r"^#?\s*([A-Z][A-Z0-9_]*)=", template, re.MULTILINE))
     environment = {
         key: value
         for key, value in os.environ.items()
-        if not (key.startswith(("COMPOSE_", "DFE_", "MAKE"))) and key != "MFLAGS"
+        if not (key.startswith(("COMPOSE_", "DFE_", "MAKE")))
+        and key not in named | {"MFLAGS"}
     }
     return subprocess.run(
         [sys.executable, str(root / "scripts" / "installer.py"), "apply"],
@@ -247,9 +231,23 @@ def _block(*, root: Path) -> dict[str, str]:
 
 @pytest.fixture
 def tree(tmp_path: Path) -> Path:
-    if (shutil.which("make") is None) or (shutil.which("docker") is None):
-        pytest.skip("apply runs make and `docker compose config`")
+    need_tools("make", "docker")
     return _tree(root=tmp_path / "dfe")
+
+
+def test_the_image_carries_every_file_the_stack_mounts(tmp_path: Path) -> None:
+    publish_compose._stage_tree(dest=tmp_path)
+    files = [COMPOSE_FILE, *sorted((REPO_ROOT / "compose").glob("*.yml"))]
+    mounted = {
+        _DEFAULTED.sub(r"\1", source)
+        for file in files
+        for source in _MOUNT.findall(file.read_text(encoding="utf-8"))
+    }
+    # `make init` writes env/ into the folder
+    mounted.discard("env")
+
+    assert "kafka/start.sh" in mounted
+    assert sorted(path for path in mounted if not (tmp_path / path).exists()) == []
 
 
 @pytest.mark.parametrize(
@@ -289,9 +287,10 @@ def test_apply_leaves_a_plain_compose_starting_only_the_profile(
 
 def test_a_second_apply_rewrites_the_block_in_place(tree: Path) -> None:
     first = _apply(profile="single", root=tree)
+    assert first.returncode == 0, first.stderr
+    assert "kafka-redpanda" in _block(root=tree)["COMPOSE_PROFILES"]
     second = _apply(profile="slim", root=tree)
 
-    assert first.returncode == 0, first.stderr
     assert second.returncode == 0, second.stderr
     text = (tree / ".env").read_text(encoding="utf-8")
     assert text.count(installer.BLOCK_BEGIN) == 1

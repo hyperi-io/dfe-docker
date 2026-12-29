@@ -1,113 +1,184 @@
 #  Project:      dfe-docker
 #  File:         tests/test_check_hardfail.py
-#  Purpose:      Assert no compose image can resolve to an undigested reference
+#  Purpose:      Assert no image the tree names can resolve to an undigested reference
 #  Language:     Python
 #
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 
-"""Every `image:` in docker-compose.yml and its part files resolves to a digest.
+"""Every image the tree names resolves to a digest.
 
-The hard-fail run beside this proves an unpinned stack aborts, but compose stops at the FIRST missing variable, so it says nothing about the images behind it. These cases pin the shapes instead: which references the reader accepts, which it refuses, and that the committed files are clean.
+The hard-fail run beside this proves an unpinned stack aborts, but compose stops at the FIRST missing variable, so it says nothing about the images behind it. These cases pin which references the reader finds and which it refuses, and that the committed files are clean.
 """
 
+import json
+import re
+import subprocess
 from pathlib import Path
 
 import pytest
 
 import check_hardfail
-
-
-def _compose(tmp_path: Path, monkeypatch, body: str) -> None:
-    """Point the checker at a compose file carrying `body`, with no part files."""
-    path = tmp_path / "docker-compose.yml"
-    path.write_text(f"services:\n{body}", encoding="utf-8", newline="\n")
-    monkeypatch.setattr(check_hardfail, "COMPOSE_FILE", path)
-    monkeypatch.setattr(check_hardfail, "COMPOSE_PART_FILES", (), raising=False)
-
+from _common import REPO_ROOT
 
 _DIGEST = "@sha256:" + "a" * 64
 
 
-def test_the_committed_compose_files_have_no_undigested_image() -> None:
-    assert check_hardfail._undigested_images() == []
+def test_the_committed_tree_has_no_undigested_image() -> None:
+    references = check_hardfail._image_references()
+
+    assert [reference for reference in references if not reference[3]] == []
+    # One file of each kind, so a reader that stops matching one is seen
+    assert {
+        "Makefile",
+        "docker-compose.yml",
+        "docker/dfe-docker.Dockerfile",
+        "examples/syslog/README.md",
+        "scripts/stack.py",
+    } <= {name for name, *_ in references}
 
 
-def test_an_image_in_a_part_file_is_held_to_the_same_rule(
-    tmp_path: Path, monkeypatch
+def _custom_digests(*, name: str, text: str) -> set[str]:
+    """The digests renovate.json's custom managers read out of one file."""
+    config = json.loads((REPO_ROOT / "renovate.json").read_text(encoding="utf-8"))
+    found = set()
+    for manager in config["customManagers"]:
+        files = [pattern.strip("/") for pattern in manager["managerFilePatterns"]]
+        if not any(re.search(pattern, name) for pattern in files):
+            continue
+        for expression in manager["matchStrings"]:
+            # RE2 writes a named group without Python's P
+            python = expression.replace("(?<", "(?P<")
+            found |= {match["currentDigest"] for match in re.finditer(python, text)}
+    return found
+
+
+def test_renovate_reads_every_image_pinned_in_the_tree() -> None:
+    unread = []
+    for name, line, reference, _ in check_hardfail._image_references():
+        digest = reference.partition("@")[2].rstrip("}")
+        base = name.rsplit("/", 1)[-1]
+        # Renovate's own dockerfile and docker-compose managers read these
+        if not digest or "Dockerfile" in base:
+            continue
+        if base == "compose.yml" and reference.startswith("${"):
+            continue
+        text = (REPO_ROOT / name).read_text(encoding="utf-8", errors="replace")
+        if digest not in _custom_digests(name=name, text=text):
+            unread.append(f"{name}:{line} {reference}")
+
+    assert unread == []
+
+
+def _automerged(*, dep_name: str, update_type: str) -> bool:
+    """Whether renovate.json's rules, later ones winning, merge this image update."""
+    config = json.loads((REPO_ROOT / "renovate.json").read_text(encoding="utf-8"))
+    automerge = False
+    for rule in config["packageRules"]:
+        # The rules that name a manager are all for GitHub Actions
+        if "matchManagers" in rule or "automerge" not in rule:
+            continue
+        if (
+            dep_name in rule.get("matchDepNames", [dep_name])
+            and "docker" in rule.get("matchDatasources", ["docker"])
+            and update_type in rule.get("matchUpdateTypes", [update_type])
+        ):
+            automerge = rule["automerge"]
+    return automerge
+
+
+@pytest.mark.parametrize("update_type", ["digest", "patch"])
+@pytest.mark.parametrize(
+    ("dep_name", "merged"),
+    [
+        ("clickhouse/clickhouse-server", False),
+        ("ghcr.io/documentdb/documentdb/documentdb-local", False),
+        ("quay.io/strimzi/kafka", False),
+        ("redpandadata/redpanda", False),
+        ("fluent/fluent-bit", True),
+    ],
+)
+def test_renovate_leaves_a_database_image_to_a_person(
+    dep_name: str, merged: bool, update_type: str
 ) -> None:
-    _compose(tmp_path, monkeypatch, "  kafka: {}\n")
-    part = tmp_path / "compose" / "oauth2-proxy.yml"
-    part.parent.mkdir()
-    part.write_text(
-        "services:\n  proxy:\n    image: quay.io/oauth2-proxy:v7.15.4\n",
-        encoding="utf-8",
-        newline="\n",
-    )
-    monkeypatch.setattr(check_hardfail, "COMPOSE_PART_FILES", (part,), raising=False)
+    assert _automerged(dep_name=dep_name, update_type=update_type) is merged
 
-    assert check_hardfail._undigested_images() == [
-        "compose/oauth2-proxy.yml:3: quay.io/oauth2-proxy:v7.15.4"
+
+@pytest.mark.parametrize(
+    ("name", "text", "refused"),
+    [
+        ("a.yml", "    image: quay.io/x/proxy:v7.15.4\n", ["quay.io/x/proxy:v7.15.4"]),
+        ("a.yml", "    image: ch/server:${CH:?pin it}\n", []),
+        ("a.yml", f"    image: quay.io/proxy:${{V:-v7{_DIGEST}}}\n", []),
+        ("a.yml", "    image: ghcr.io/ui:${V:-latest}\n", ["ghcr.io/ui:${V:-latest}"]),
+        # A digest in the registry prefix is not the tag's
+        (
+            "a.yml",
+            f"    image: ${{R:-ghcr.io{_DIGEST}}}/e:${{V:-latest}}\n",
+            [f"${{R:-ghcr.io{_DIGEST}}}/e:${{V:-latest}}"],
+        ),
+        ("x.Dockerfile", "ARG B=py:3.1\nFROM ${B} AS s\nFROM s\n", ["py:3.1"]),
+        ("x.Dockerfile", f"ARG B=py:3{_DIGEST}\nFROM ${{B}}\nFROM scratch\n", []),
+        (
+            "x.Dockerfile",
+            "FROM ubuntu\nCOPY --from=oras:v1 /a /a\n",
+            ["ubuntu", "oras:v1"],
+        ),
+        ("x.Dockerfile", "ARG IMAGE=ghcr.io/org/own\n", []),
+        ("Makefile", "LINT_IMAGE := lint/lint:v2\n", ["lint/lint:v2"]),
+        ("Makefile", "PUBLISH_IMAGE ?= ghcr.io/org/own\nA_IMAGE := $(if x,y)\n", []),
+        ("a.py", 'ORAS_IMAGE = "ghcr.io/oras:v1.4.0"\n', ["ghcr.io/oras:v1.4.0"]),
+        ("a.py", 'A_IMAGE = (\n    "a/b:1.2"\n)\nIMAGE_KEY = "K"\n', ["a/b:1.2"]),
+        (
+            "a.md",
+            "```bash\nL=debian:13-slim\ndocker run fb/fb:5.1.5 kafka:9092 env:A\n```\n",
+            ["debian:13-slim", "fb/fb:5.1.5"],
+        ),
+        ("a.md", "```mermaid\nstroke-width:1.5px\n```\nrun a/b:1.2\n", []),
+    ],
+)
+def test_each_kind_of_file_is_held_to_a_digest(
+    name: str, text: str, refused: list[str]
+) -> None:
+    found = check_hardfail._file_images(name, text)
+
+    assert [reference for _, reference, pinned in found if not pinned] == refused
+
+
+def test_the_tree_is_read_from_git_and_names_file_and_line(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q"], check=True, cwd=tmp_path)
+    for name in (
+        ".gitignore",
+        "compose/new.yml",
+        "scripts/tests/fixture.yml",
+        "out/a.yml",
+    ):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        text = (
+            "out/\n"
+            if name == ".gitignore"
+            else "services:\n  k:\n    image: a/k:4.1\n"
+        )
+        path.write_text(text, encoding="utf-8", newline="\n")
+
+    assert check_hardfail._image_references(root=tmp_path) == [
+        ("compose/new.yml", 3, "a/k:4.1", False)
     ]
 
 
-def test_a_mandatory_pin_is_accepted(tmp_path: Path, monkeypatch) -> None:
-    _compose(
-        tmp_path,
-        monkeypatch,
-        "  ch:\n    image: clickhouse/clickhouse-server:${CLICKHOUSE_VERSION:?pin it}\n",
-    )
-
-    assert check_hardfail._undigested_images() == []
-
-
-def test_a_default_carrying_a_digest_is_accepted(tmp_path: Path, monkeypatch) -> None:
-    _compose(
-        tmp_path,
-        monkeypatch,
-        f"  proxy:\n    image: quay.io/oauth2-proxy:${{PROXY_VERSION:-v7.15.4{_DIGEST}}}\n",
-    )
-
-    assert check_hardfail._undigested_images() == []
-
-
-def test_a_default_tag_with_no_digest_is_refused(tmp_path: Path, monkeypatch) -> None:
-    _compose(
-        tmp_path,
-        monkeypatch,
-        "  ui:\n    image: ghcr.io/hyperi-io/dfe-ui:${DFE_UI_VERSION:-latest}\n",
-    )
-
-    findings = check_hardfail._undigested_images()
-
-    assert len(findings) == 1
-    assert "dfe-ui" in findings[0]
-
-
-def test_a_literal_tag_is_refused(tmp_path: Path, monkeypatch) -> None:
-    _compose(tmp_path, monkeypatch, "  kafka:\n    image: apache/kafka:4.1.0\n")
-
-    assert len(check_hardfail._undigested_images()) == 1
-
-
-def test_a_registry_default_does_not_stand_in_for_the_tag(
+def test_a_variable_only_a_part_file_requires_is_scrubbed(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """The tag is the LAST interpolation -- a digest in the registry prefix is not one."""
-    _compose(
-        tmp_path,
-        monkeypatch,
-        f"  engine:\n    image: ${{IMAGE_REGISTRY:-ghcr.io/hyperi-io{_DIGEST}}}"
-        "/dfe-engine:${DFE_ENGINE_VERSION:-latest}\n",
-    )
+    compose = tmp_path / "docker-compose.yml"
+    part = tmp_path / "part.yml"
+    compose.write_text("image: a:${MAIN:?}\n", encoding="utf-8", newline="\n")
+    part.write_text("image: a:${PART_ONLY:?}\n", encoding="utf-8", newline="\n")
+    monkeypatch.setattr(check_hardfail, "COMPOSE_FILE", compose)
+    monkeypatch.setattr(check_hardfail, "COMPOSE_PART_FILES", (part,))
+    monkeypatch.setenv("PART_ONLY", "1.0")
 
-    assert len(check_hardfail._undigested_images()) == 1
-
-
-def test_the_finding_names_the_file_and_line(tmp_path: Path, monkeypatch) -> None:
-    _compose(tmp_path, monkeypatch, "  kafka:\n    image: apache/kafka:4.1.0\n")
-
-    assert check_hardfail._undigested_images()[0].startswith("docker-compose.yml:3:")
+    assert "PART_ONLY" not in check_hardfail._scrubbed_env()
 
 
 def test_a_prerelease_pin_fails_before_the_compose_checks(capsys, monkeypatch) -> None:
@@ -137,8 +208,8 @@ def test_a_prerelease_pin_fails_before_the_compose_checks(capsys, monkeypatch) -
 def test_a_release_pin_is_reported_before_the_compose_checks(
     capsys, monkeypatch, pin: str, expected: str
 ) -> None:
-    def no_required_vars() -> list[str]:
-        return []
+    def no_required_vars(*, files: tuple[Path, ...]) -> set[str]:
+        return set()
 
     def pinned() -> str:
         return pin

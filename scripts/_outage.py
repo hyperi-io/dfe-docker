@@ -29,6 +29,7 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from compression import zstd
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -753,20 +754,14 @@ ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 def zstd_frames(*, data: bytes) -> bytes:
     """Return every zstd frame embedded in `data`, decompressed and joined.
 
-    A disk spool frames each record and compresses its body, so the records sit between the queue's own headers. Returns empty when `zstandard` is not installed or `data` holds no frame.
+    A disk spool frames each record and compresses its body, so the records sit between the queue's own headers. Returns empty when `data` holds no frame.
     """
-    try:
-        import zstandard
-    except ImportError:
-        return b""
     out = []
     start = data.find(ZSTD_MAGIC)
     while start >= 0:
         try:
-            out.append(
-                zstandard.ZstdDecompressor().decompressobj().decompress(data[start:])
-            )
-        except zstandard.ZstdError:
+            out.append(zstd.ZstdDecompressor().decompress(data[start:]))
+        except zstd.ZstdError:
             pass
         start = data.find(ZSTD_MAGIC, start + len(ZSTD_MAGIC))
     return b"".join(out)

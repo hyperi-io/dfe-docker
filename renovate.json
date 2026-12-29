@@ -12,6 +12,36 @@
   "dependencyDashboard": true,
   "minimumReleaseAge": "7 days",
   "internalChecksFilter": "strict",
+  "ignorePaths": ["**/node_modules/**"],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Compose images pinned in a ${VAR:-tag@digest} default, which the docker-compose manager skips",
+      "managerFilePatterns": ["/^docker-compose\\.yml$/", "/^compose/[^/]+\\.yml$/"],
+      "matchStrings": [
+        "image:\\s+(?<depName>[^\\s$]+):\\$\\{\\w+:-(?<currentValue>[^\\s@}]+)@(?<currentDigest>sha256:[a-f0-9]{64})\\}"
+      ],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "Images held in a Makefile or Python *_IMAGE constant",
+      "managerFilePatterns": ["/^Makefile$/", "/^scripts/[^/]+\\.py$/"],
+      "matchStrings": [
+        "_IMAGE\\s*:?=\\s*\"?(?<depName>[^\\s:\"$]+):(?<currentValue>[\\w.-]+)@(?<currentDigest>sha256:[a-f0-9]{64})"
+      ],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "Images in the example pages' commands",
+      "managerFilePatterns": ["/^examples/.+\\.md$/"],
+      "matchStrings": [
+        "(?<depName>[a-z0-9][a-z0-9./_-]*):(?<currentValue>[\\w.-]+)@(?<currentDigest>sha256:[a-f0-9]{64})"
+      ],
+      "datasourceTemplate": "docker"
+    }
+  ],
   "packageRules": [
     {
       "description": "Automerge patch and digest updates when CI passes (after the 7-day window)",
@@ -30,7 +60,19 @@
       "groupName": "docker-images"
     },
     {
-      "description": "Python moves fleet-wide in one step, so the base image stays on the suite's 3.15 line",
+      "description": "A database or broker image runs on an existing volume, so a person merges it. Its own group, because one held update holds its whole group.",
+      "matchDatasources": ["docker"],
+      "matchDepNames": [
+        "clickhouse/clickhouse-server",
+        "ghcr.io/documentdb/documentdb/documentdb-local",
+        "quay.io/strimzi/kafka",
+        "redpandadata/redpanda"
+      ],
+      "groupName": "database-images",
+      "automerge": false
+    },
+    {
+      "description": "Python moves fleet-wide in one step, so the demo's python image stays on the suite's 3.15 line",
       "matchDatasources": ["docker"],
       "matchDepNames": ["python"],
       "allowedVersions": "<3.16"

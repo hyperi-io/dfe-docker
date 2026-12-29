@@ -15,7 +15,6 @@ The models below are shaped like ``docker compose config --format json`` output.
 
 import json
 import re
-import shutil
 from pathlib import Path
 
 import pytest
@@ -25,6 +24,7 @@ import check_compose
 import resolve_profile
 import usage_cores
 from _common import COMPOSE_FILE, COMPOSE_PART_FILES, CONFIG_DIR, REPO_ROOT
+from tool_gate import need_tools
 
 _COLLECTOR_CONFIG = CONFIG_DIR / "otel-collector" / "config.yaml"
 _COLLECTOR_SERVICE = "otel-collector"
@@ -63,12 +63,6 @@ _ENGINE_LEASE_SECONDS = 2 * _ENGINE_BOOTSTRAP_WAIT_SECONDS
 _FIRST_START_SECONDS = 180
 
 _GO_DURATION = re.compile(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?")
-
-
-def _require_docker() -> None:
-    """Skip the calling test where no docker CLI can render the compose model."""
-    if shutil.which("docker") is None:
-        pytest.skip("`docker compose config` renders the model these assert on")
 
 
 def _seconds(*, duration: str) -> float:
@@ -209,7 +203,7 @@ def test_no_limits_export_an_empty_object() -> None:
 def test_an_unresolvable_stack_warns_and_exports_no_limits(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    _require_docker()
+    need_tools("docker")
 
     lines = usage_cores.profile_lines(
         fragment=None, profiles=[], services=["no-such-service"]
@@ -247,7 +241,7 @@ def test_a_stack_with_no_collector_resolves_no_limits(
 def test_single_kafka_counts_every_long_running_service_it_starts(
     dotenv: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    _require_docker()
+    need_tools("docker")
 
     exports = _usage_exports(
         argv=["--usage"],
@@ -277,7 +271,7 @@ def test_only_the_root_compose_file_sets_a_cpu_limit() -> None:
 
 
 def test_the_collector_reads_the_limits_and_node_compose_hands_it() -> None:
-    _require_docker()
+    need_tools("docker")
     env, _ = check_compose._check_env()
     model = check_compose._config_json(env=env, files=[COMPOSE_FILE.name])
     assert model is not None, "the registry compose path did not resolve"
@@ -342,7 +336,7 @@ def test_the_e2e_suite_outwaits_a_schema_lease_a_removed_engine_left() -> None:
 
 def test_the_engine_outlasts_a_schema_lease_a_removed_engine_left() -> None:
     # The next engine waits out the lease before its own apply and compose fails the stack's start the moment the engine reads unhealthy
-    _require_docker()
+    need_tools("docker")
     env, _ = check_compose._check_env()
     model = check_compose._config_json(env=env, files=[COMPOSE_FILE.name])
     assert model is not None, "the registry compose path did not resolve"

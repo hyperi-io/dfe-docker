@@ -42,7 +42,7 @@ docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:demo up -d
 docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:demo run --rm secrets-init login
 ```
 
-The demo is the same stack as its own project (`dfe-demo`). At first start it seeds the demo's sources, dashboards and saved searches, then streams the Cisco ASA and FortiGate syslog below without stopping, beside two fetchers. It takes the same ports, so stop the stack above first. `docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:demo down -v` removes all of it.
+The demo is the same stack as its own project (`dfe-demo`). At first start it seeds the demo's sources, dashboards and saved searches, then streams the [Cisco ASA and FortiGate syslog](syslog-demo.md) without stopping, beside two fetchers. It takes the same ports, so stop the stack above first. `docker compose -f oci://ghcr.io/hyperi-io/dfe-docker:demo down -v` removes all of it.
 
 Three more demos take the same two commands with the tag swapped, each as its own project on the same ports, so run one at a time: `:demo-cyber` (identity, EDR and firewall events, with the rules and hunts a SOC runs over them), `:demo-theatre` (live air and sea tracks, the picture as it is now and as it was) and `:demo-telco` (BGP updates, RAN KPIs and core probes, what a NOC watches).
 
@@ -128,7 +128,7 @@ make clean   # stop everything and DELETE the volumes, including ClickHouse
 
 ## Seeing your own data go through
 
-Send an event to dfe-receiver, which every profile runs. The self test `make up` ran made an ingest credential, so the receiver takes only its bearer token, which is in `.tmp/ingest-token` ([seeding](seeding.md#what-each-target-creates)):
+Send an event to dfe-receiver, which every profile runs. The self test `make up` ran made an ingest credential, so the receiver takes only its bearer token, which is in `.tmp/ingest-token` ([seeding](seeding.md#sending-events-and-the-ingest-credential)):
 
 ```bash
 printf 'Authorization: Bearer %s\n' "$(cat .tmp/ingest-token)" |
@@ -138,38 +138,22 @@ printf 'Authorization: Bearer %s\n' "$(cat .tmp/ingest-token)" |
     -d '{"_source":"main","message":"hello dfe"}'
 ```
 
-A stack from the published files, or one that has always run with `DFE_POST_ENABLED=false`, has no credential and takes the same request without the `Authorization` header. Turning the self test off later doesn't remove a credential already made.
+A stack has no ingest credential until `make post`, `make events` or `make test-source` makes one, so one from the published files takes the same request without the `Authorization` header. `DFE_POST_ENABLED=false` doesn't remove a credential already made.
 
 `make post` reads the resolved profile and skips on one with no receiver, so if you are not sure which you have, run that instead.
 
-Then look for it. `make init` gave ClickHouse's `default` user a generated
-password, so the read needs it -- and a password on a command line is read back
-out of `ps` and your shell history, so this reads it from `.env` and sends it as
-a header:
+Then look for it. The ClickHouse container holds the password, so it stays off your command line:
 
 ```bash
-python3 - <<'PY'
-import urllib.request
-from pathlib import Path
+docker exec dfe-clickhouse clickhouse-client --query \
+  "SELECT * FROM dfe.main ORDER BY _timestamp_load DESC LIMIT 5 FORMAT Vertical"
+```
 
-password = dict(
-    line.split("=", 1)
-    for line in Path(".env").read_text().splitlines()
-    if "=" in line and not line.startswith("#")
-)["CLICKHOUSE_PASSWORD"]
-query = "SELECT * FROM dfe.main ORDER BY _timestamp_load DESC LIMIT 5 FORMAT Vertical"
-print(
-    urllib.request.urlopen(
-        urllib.request.Request(
-            "http://localhost:8123/",
-            data=query.encode(),
-            headers={"X-ClickHouse-User": "default", "X-ClickHouse-Key": password},
-        )
-    )
-    .read()
-    .decode()
-)
-PY
+A stack from the published compose files keeps the password in a file in that container, so read it there first:
+
+```bash
+docker exec dfe-clickhouse sh -c 'set -a; . /run/dfe-secrets/env
+  clickhouse-client --query "SELECT * FROM dfe.main ORDER BY _timestamp_load DESC LIMIT 5 FORMAT Vertical"'
 ```
 
 `_source` is what routes the event - the loader writes it to
@@ -177,52 +161,11 @@ PY
 
 It will not appear instantly. The pipeline is asynchronous, Kafka most of all. A couple of seconds is normal.
 
+To send your own data, such as syslog, Filebeat or an OpenTelemetry Collector, follow [the worked examples](../examples/README.md).
+
 ## Raw syslog, parsed per device
 
-`make demo` streams Cisco ASA and FortiGate firewall logs into the running stack as raw syslog. dfe-transform-elastic works out which device sent each line, parses it and lands it in that device's own table. Palo Alto and Cisco IOS wait on [dfe-transform-elastic#133](https://github.com/hyperi-io/dfe-transform-elastic/issues/133).
-
-It needs a profile that runs dfe-transform-elastic per source, which is `single` (the default). On a clone with no stack running, `make demo` does the `make up` steps first. It rejects a profile without dfe-transform-elastic before it starts anything and never moves a running stack to another profile.
-
-```bash
-git clone https://github.com/hyperi-io/dfe-docker && cd dfe-docker
-make demo                      # 20 lines a second over TCP, until you stop it or the receiver restarts
-make demo DEMO_RATE=100        # replaces a running stream with a faster one
-make demo-stop                 # removes the demo, as do `make down`, `up`, `ci` and `dev`
-```
-
-The demo is one set of pieces, listed in [`resources/demo/demo.json`](../resources/demo/demo.json). `make demo` installs all of it and `make demo-stop` removes all of it but the last two rows. It deletes sources, hunts, rules, dashboards and saved searches only in a checkout where `make demo` ran, so your own of the same name stay elsewhere. A re-run replaces the pieces and never duplicates them, and a piece that fails to install takes the rest out again. `make up` installs none of it.
-
-| Piece | Where | What it is |
-|-------|-------|------------|
-| Sources | [`resources/demo/sources/`](../resources/demo/sources/) | One `POST /sources` body per file: the `demo-syslog` intake, the `cisco-asa` and `fortinet` tables, and two fetchers |
-| Fetchers | `feodo-c2`, `component-releases` | Pull beside the receiver's push. `feodo-c2` takes the abuse.ch Feodo Tracker botnet command-and-control blocklist every 5 minutes as one snapshot a poll. Its rows land in `dfe.feodo-c2`. `component-releases` takes the latest GitHub release of each public DFE component every 15 minutes, to stay inside GitHub's 60 unauthenticated requests an hour |
-| Archive | `demo-syslog` has `archive: true` | On a Kafka profile dfe-archiver writes the raw syslog lines to the `archiver-data` volume (`file:///var/lib/dfe-archiver/archive`). dfe-archiver has no retention of its own, so the pack runs a pruner that keeps the archive to 15 minutes and 200 MB. A gRPC profile runs no archiver, so there the Source is created without archiving |
-| Console | [`resources/demo/console/`](../resources/demo/console/) | A dashboard per source and one for the stack's health and saved searches with a live tail for each streamed source. Every name starts `demo-` |
-| Hunts and rules | [`resources/demo/hunts/`](../resources/demo/hunts/), [`resources/demo/rules/`](../resources/demo/rules/) | Failed logons on the Cisco ASAs and denied SSH on the FortiGates, each a rule and the hunt that runs it |
-| Setup | org `demo`, admin `ops`, account `demo-analyst` | The engine opens every console page on its setup wizard until the deployment has an org and an admin besides the bootstrap one. `make demo` creates `ops`, the starter admin of `make accounts`, while the engine still asks for one, and `make creds` prints its password. In the published demo nobody holds its password, so don't retire the bootstrap admin there: only the break-glass login would be left. `make demo-stop` leaves all three |
-| Tables | `dfe.cisco-asa`, `dfe.fortinet`, `dfe.demo-syslog`, `dfe.component-releases`, `dfe.feodo-c2` | `make demo-stop` leaves them, with their rows, because only the engine issues ClickHouse DDL and it never drops a table. The next `make demo` goes on in them and `make clean` removes them with the volumes |
-
-Each device loops over the sample lines in [`resources/demo/events/<source>/`](../resources/demo/events/), which `python3 resources/demo/events/generate.py` regenerates. The run turns on dfe-receiver's syslog listener (UDP and TCP on port 514) and recreates what that changes. It returns once every device table has gained rows and the archive holds a file and leaves the stream running:
-
-```console
-demo -   console demo-cisco-asa: https://localhost:8090/dashboards/<id>
-demo -   console demo-feodo-c2-all: https://localhost:8090/search/<id>
-demo -   dfe.cisco-asa: +N rows
-demo -   dfe.fortinet: +N rows
-demo -   dfe.demo-syslog: +0 rows
-demo -   dfe.main: +0 rows
-demo -   dfe.component-releases: 0 rows
-demo -   dfe.feodo-c2: 0 rows
-demo -   dfe-archiver archive of demo-syslog: N files
-demo -     demo-syslog_land/default/2026/11/03/01-0001-<id>.jsonl.zst  77645 bytes
-demo -     first line of the newest: {"message":"%ASA-6-302014: Teardown TCP connection ...
-demo - WARNING no rows in 'dfe.component-releases' yet. A fetcher's first poll waits 900s and none land when the stack has no egress to its upstream
-demo - PASS every vendor table gained rows and the archiver wrote files, ready to query in the console's Search. The stream runs until `make demo-stop` or a receiver restart
-```
-
-`dfe.component-releases` fills about 15 minutes in and the demo doesn't wait for it: an empty fetcher table only warns. A fetcher the profile can't run or the engine can't set up is skipped with a WARNING while the firewall stream runs on. A stack with the console's Search switched off gets no console pieces.
-
-`dfe.demo-syslog` holds the lines no detector claimed. The replay script comes from the dfe-transform-elastic release the stack pins. The dfe-docker image holds it for the stack it was built with. Any other stack, and a clone, fetches it from GitHub. The demo needs a release with agentless detection and stops before changing anything on one without it. A `make dev` stack takes `make demo DEV=1`, which reads the script from `DFE_SRC_ROOT` when that is set.
+`make demo` streams Cisco ASA and FortiGate firewall logs into the running stack as raw syslog, each device parsed into its own table. [The firewall syslog demo](syslog-demo.md) says how to run it, what it installs and what it prints.
 
 ## What you are looking at
 

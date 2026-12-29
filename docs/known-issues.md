@@ -126,6 +126,12 @@ Reverting the change doesn't restore a broker that has the topic. `kafka-apache-
 docker compose exec kafka-redpanda rpk topic delete main_load -X brokers=kafka:9092
 ```
 
+On `KAFKA_BACKEND=apache`:
+
+```bash
+docker compose exec kafka-apache /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --delete --topic main_load
+```
+
 The e2e harness does this itself: `clean_topics` deletes the `_load` sibling of every expected `_land` topic, so a run depends on the test definition rather than on the broker's history.
 
 When the injected events do not land, `make post` asks the loader which topics it

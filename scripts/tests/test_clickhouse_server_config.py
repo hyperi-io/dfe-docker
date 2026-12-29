@@ -21,19 +21,22 @@ overlay makes this server a cluster of one with all of those, the access storage
 in Keeper included. A fourth takes the place of the image's own listener file, so
 Keeper, raft and interserver answer on loopback only.
 
-A text read of the compose file, as in test_hyperdx.py: these tests run with no
-PyYAML.
+A users.d overlay and the collector's connection settings keep a date inside a
+JSON column as the text it arrived as.
 """
 
 import re
 from pathlib import Path
 from xml.etree import ElementTree
 
+import yaml
+
 import init
-from _common import COMPOSE_FILE, REPO_ROOT
+from _common import COMPOSE_FILE, CONFIG_DIR, REPO_ROOT
 
 _SERVICE = "clickhouse"
 _CONFIG_D = "/etc/clickhouse-server/config.d"
+_USERS_D = "/etc/clickhouse-server/users.d"
 # Where existing volumes hold Keeper's log, not the image default coordination/logs
 _KEEPER_LOG_DIR = "/var/lib/clickhouse/coordination/log"
 _LOGGER_FILE = REPO_ROOT / "config" / "clickhouse" / "server-logger.xml"
@@ -42,6 +45,8 @@ _REPLICATION_FILE = REPO_ROOT / "config" / "clickhouse" / "replication.xml"
 _LISTEN_FILE = REPO_ROOT / "config" / "clickhouse" / "listen.xml"
 _MERGE_MEMORY_FILE = REPO_ROOT / "config" / "clickhouse" / "merge-memory.xml"
 _DISK_RESERVE_FILE = REPO_ROOT / "config" / "clickhouse" / "disk-reserve.xml"
+_DEFAULT_PROFILE_FILE = REPO_ROOT / "config" / "clickhouse" / "default-profile.xml"
+_COLLECTOR_CONFIG = CONFIG_DIR / "otel-collector" / "config.yaml"
 # The image's file that opens every listener on every interface.
 _IMAGE_LISTEN_NAME = "docker_related_config.xml"
 _LOOPBACK = {"127.0.0.1", "::1"}
@@ -89,71 +94,53 @@ def _root(*, path: Path) -> ElementTree.Element:
     return root
 
 
-def _service_lines(*, service: str, section: str) -> list[str]:
-    """Return the lines of one service's `section:` block as written in the compose file."""
-    found: list[str] = []
-    in_service = False
-    in_section = False
-    for raw in COMPOSE_FILE.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
+class _ComposeLoader(yaml.SafeLoader):
+    """Reads an overlay's !override and !reset tags as no value."""
+
+
+_ComposeLoader.add_multi_constructor("!", lambda loader, suffix, node: None)
+
+
+def _services(*, path: Path) -> dict:
+    """Return the services one compose file defines."""
+    model = yaml.load(path.read_text(encoding="utf-8"), Loader=_ComposeLoader)
+    return model.get("services") or {}
+
+
+def _volumes(*, definition: dict) -> list[tuple[str, str, str]]:
+    """Return (source, target, mode) for each mount, written short or long."""
+    mounts = []
+    for volume in definition.get("volumes") or []:
+        if isinstance(volume, dict):
+            mode = "ro" if volume.get("read_only") else "rw"
+            mounts.append((volume.get("source", ""), volume["target"], mode))
             continue
-        indent = len(raw) - len(raw.lstrip())
-        if indent == 2:
-            in_service = line == f"{service}:"
-            in_section = False
-            continue
-        if not in_service:
-            continue
-        if indent == 4:
-            in_section = line == f"{section}:"
-            continue
-        if in_section and indent == 6:
-            found.append(line)
-    return found
-
-
-def _service_scalar(*, service: str, key: str) -> str | None:
-    """Return one service's top-level `key:` value as written in the compose file."""
-    in_service = False
-    for raw in COMPOSE_FILE.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        indent = len(raw) - len(raw.lstrip())
-        if indent == 2:
-            in_service = line == f"{service}:"
-        elif in_service and indent == 4 and line.startswith(f"{key}:"):
-            return line.removeprefix(f"{key}:").strip()
-    return None
-
-
-def _service_volumes(*, service: str) -> list[str]:
-    """Return one service's `volumes:` entries as written in the compose file."""
-    return [
-        line.removeprefix("- ")
-        for line in _service_lines(service=service, section="volumes")
-        if line.startswith("- ")
-    ]
-
-
-def _service_environment(*, service: str) -> dict[str, str]:
-    """Return one service's `environment:` mapping as written in the compose file."""
-    pairs = (
-        line.partition(":")
-        for line in _service_lines(service=service, section="environment")
-    )
-    return {key.strip(): value.strip() for key, _, value in pairs}
-
-
-def _config_d_mounts() -> dict[str, str]:
-    """Return {repo file: file name inside config.d} for the service's overlays."""
-    mounts: dict[str, str] = {}
-    for volume in _service_volumes(service=_SERVICE):
         source, _, rest = volume.partition(":")
         target, _, mode = rest.partition(":")
-        directory, _, name = target.rpartition("/")
-        if directory == _CONFIG_D:
+        mounts.append((source, target, mode))
+    return mounts
+
+
+def _environment(*, definition: dict) -> dict[str, str]:
+    """Return the environment, written as a mapping or as a list."""
+    environment = definition.get("environment") or {}
+    if isinstance(environment, list):
+        pairs = (entry.partition("=") for entry in environment)
+        return {key: value for key, _, value in pairs}
+    return {key: str(value) for key, value in environment.items()}
+
+
+def _bundled() -> dict:
+    """Return the bundled server's service definition."""
+    return _services(path=COMPOSE_FILE)[_SERVICE]
+
+
+def _mounts_in(*, directory: str) -> dict[str, str]:
+    """Return {repo file: file name inside `directory`} for the server's overlays."""
+    mounts: dict[str, str] = {}
+    for source, target, mode in _volumes(definition=_bundled()):
+        parent, _, name = target.rpartition("/")
+        if parent == directory:
             assert mode == "ro", f"{source} is mounted writable"
             mounts[source.removeprefix("./")] = name
     return mounts
@@ -200,7 +187,7 @@ def test_the_system_logs_overlay_names_no_other_table() -> None:
 
 
 def test_the_service_mounts_every_overlay_into_config_d() -> None:
-    mounts = _config_d_mounts()
+    mounts = _mounts_in(directory=_CONFIG_D)
 
     for path in (
         _LOGGER_FILE,
@@ -222,12 +209,41 @@ def test_the_service_mounts_every_overlay_into_config_d() -> None:
 def test_the_image_runs_no_first_start_server() -> None:
     # Either one makes the image start a server first and wait on http_port, which
     # the listener overlay removes, so the container dies and restarts
-    assert "CLICKHOUSE_DB" not in _service_environment(service=_SERVICE)
-    assert not [
-        volume
-        for volume in _service_volumes(service=_SERVICE)
-        if "/docker-entrypoint-initdb.d" in volume
+    overlays = sorted((REPO_ROOT / "compose").glob("*.yml"))
+    for path in (COMPOSE_FILE, *overlays):
+        definition = _services(path=path).get(_SERVICE)
+        if definition is None:
+            continue
+        # An env_file can carry CLICKHOUSE_DB
+        assert "env_file" not in definition, path.name
+        assert "CLICKHOUSE_DB" not in _environment(definition=definition), path.name
+        targets = [target for _, target, _ in _volumes(definition=definition)]
+        initdb = "/docker-entrypoint-initdb.d"
+        assert not [t for t in targets if t.startswith(initdb)], path.name
+
+
+def test_every_user_reads_a_json_date_as_text() -> None:
+    root = _root(path=_DEFAULT_PROFILE_FILE)
+
+    assert [element.tag for element in root.iter()] == [
+        "clickhouse",
+        "profiles",
+        "default",
+        "date_time_input_format",
     ]
+    assert _text(root, "profiles/default/date_time_input_format") == "basic"
+    source = str(_DEFAULT_PROFILE_FILE.relative_to(REPO_ROOT))
+    assert _mounts_in(directory=_USERS_D)[source].endswith(".xml")
+
+
+def test_the_collector_keeps_log_dates_as_text_and_takes_a_repeated_path() -> None:
+    config = yaml.safe_load(_COLLECTOR_CONFIG.read_text(encoding="utf-8"))
+
+    assert config["exporters"]["clickhouse"]["connection_params"] == {
+        "input_format_try_infer_dates": "0",
+        "input_format_try_infer_datetimes": "0",
+        "type_json_skip_duplicated_paths": "1",
+    }
 
 
 def test_merges_leave_memory_for_inserts_and_queries() -> None:
@@ -266,7 +282,7 @@ def test_the_disk_keeps_a_reserve_the_broker_cannot_take() -> None:
         "keep_free_space_bytes",
     ]
     env_name = reserve.attrib.get("from_env", "")
-    value = _service_environment(service=_SERVICE).get(env_name, "")
+    value = _environment(definition=_bundled()).get(env_name, "")
     match = re.fullmatch(rf"\$\{{{env_name}:-(\d+)\}}", value)
     # A default, so a stack with no .env still keeps the floor
     assert match, value
@@ -303,7 +319,7 @@ def test_the_server_reaches_its_own_keeper_under_a_generated_identity() -> None:
     # Without it the identity is written in clear to preprocessed_configs/config.xml.
     assert identity.attrib.get("hide_in_preprocessed") == "1", identity.attrib
     env_name = identity.attrib.get("from_env", "")
-    value = _service_environment(service=_SERVICE).get(env_name, "")
+    value = _environment(definition=_bundled()).get(env_name, "")
     # The key `make init` mints, never a literal, and mandatory: a server started on
     # an empty value exits 231 once a real one lands.
     assert re.fullmatch(rf"\w+:\$\{{{_KEEPER_PASSWORD}:\?[^}}]+\}}", value), value
@@ -311,7 +327,7 @@ def test_the_server_reaches_its_own_keeper_under_a_generated_identity() -> None:
 
 
 def test_the_server_keeps_its_host_name_across_a_recreate() -> None:
-    hostname = _service_scalar(service=_SERVICE, key="hostname")
+    hostname = _bundled().get("hostname")
 
     # Docker's default, the container id, changes on every recreate: the Replicated
     # database rewrites its host id, and the old one stays in

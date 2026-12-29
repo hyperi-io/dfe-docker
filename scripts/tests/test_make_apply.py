@@ -19,6 +19,9 @@ from pathlib import Path
 
 import pytest
 
+import demo
+import seed
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 # Written only when it differs, as the real resolver does: make re-reads a
@@ -277,6 +280,7 @@ def test_a_start_goal_over_the_demo_starts_what_the_demo_left(
         "port_check",
         "post",
         "quickstart",
+        "stack",
     ):
         (root / "scripts" / f"{name}.py").touch()
     (root / "scripts" / "demo.py").write_text(_DEMO_REMOVE, encoding="utf-8")
@@ -297,3 +301,29 @@ def test_a_start_goal_over_the_demo_starts_what_the_demo_left(
     (up,) = [call for call in calls if " up -d " in call]
     assert "docker-compose.instances.yml" not in up
     assert " up -d dfe-loader COMPOSE_FILE=" in up
+
+
+@pytest.mark.parametrize(
+    ("goal", "kept"),
+    [pytest.param("clean", False, id="clean"), pytest.param("down", True, id="down")],
+)
+def test_only_a_volume_wipe_removes_the_records_of_the_stack(
+    checkout: Path, goal: str, kept: bool
+) -> None:
+    records = [
+        checkout / path.relative_to(REPO_ROOT)
+        for path in (demo.INSTALLED_FILE, seed.REFUSED_SOURCES_FILE)
+    ]
+    records.append(checkout / "env" / "dfe-loader.instances")
+    for record in records:
+        record.parent.mkdir(exist_ok=True, parents=True)
+        record.touch()
+    docker = checkout / "bin" / "docker"
+    docker.parent.mkdir()
+    docker.write_text("#!/bin/sh\n", encoding="utf-8")
+    docker.chmod(0o755)
+
+    result = _make(args=[goal], cwd=checkout, path=docker.parent)
+
+    assert result.returncode == 0, result.stderr
+    assert [record.exists() for record in records] == [kept] * len(records)

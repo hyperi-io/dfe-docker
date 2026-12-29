@@ -9,6 +9,7 @@
 """The checks on the daemon updater that need no stack and no registry."""
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -160,6 +161,15 @@ class RefreshPlanCase(TypedDict):
 
     dirty: bool
     expected: str
+
+
+class WithdrawnCase(TypedDict):
+    """The graph and newest stack a box finds after its update from 2.2.0-rc.13 to 2.2.0-rc.14 failed and rc.14 was withdrawn, and the stack it moves to, empty when it stays."""
+
+    expected_log: str
+    graph: str
+    latest: str
+    moves_to: str
 
 
 class WalkCase(TypedDict):
@@ -403,6 +413,61 @@ PRUNE_CASES = [
 REFRESH_PLAN_CASES = [
     RefreshPlanCase(dirty=False, expected="run git pull --ff-only"),
     RefreshPlanCase(dirty=True, expected="refuse"),
+]
+WITHDRAWN_CASES = [
+    pytest.param(
+        WithdrawnCase(
+            expected_log="updated to '2.2.0-rc.15'",
+            graph=_graph(
+                ("2.2.0-rc.13", "2.2.0-rc.14", True),
+                ("2.2.0-rc.13", "2.2.0-rc.15", True),
+                withdrawn=["2.2.0-rc.14"],
+            ),
+            latest="2.2.0-rc.15",
+            moves_to="2.2.0-rc.15",
+        ),
+        id="an-edge-from-the-stack-it-finished",
+    ),
+    pytest.param(
+        WithdrawnCase(
+            expected_log="refusing '2.2.0-rc.13' -> '2.2.0-rc.15': no chain of declared upgrade edges joins them",
+            graph=_graph(
+                ("2.2.0-rc.13", "2.2.0-rc.14", True),
+                ("2.2.0-rc.14", "2.2.0-rc.15", True),
+                withdrawn=["2.2.0-rc.14"],
+            ),
+            latest="2.2.0-rc.15",
+            moves_to="",
+        ),
+        id="an-edge-from-the-withdrawn-stack-alone",
+    ),
+    pytest.param(
+        WithdrawnCase(
+            expected_log="the route 2.2.0-rc.13 -> 2.2.0-rc.13.1 -> 2.2.0-rc.15 goes below '2.2.0-rc.14'",
+            graph=_graph(
+                ("2.2.0-rc.13", "2.2.0-rc.14", True),
+                ("2.2.0-rc.13", "2.2.0-rc.13.1", True),
+                ("2.2.0-rc.13.1", "2.2.0-rc.15", True),
+                withdrawn=["2.2.0-rc.14"],
+            ),
+            latest="2.2.0-rc.15",
+            moves_to="",
+        ),
+        id="a-route-that-would-go-back",
+    ),
+    pytest.param(
+        WithdrawnCase(
+            expected_log="older than the one it last started",
+            graph=_graph(
+                ("2.2.0-rc.13", "2.2.0-rc.14", True),
+                ("2.2.0-rc.13", "2.2.0-rc.13.1", True),
+                withdrawn=["2.2.0-rc.14"],
+            ),
+            latest="2.2.0-rc.14",
+            moves_to="",
+        ),
+        id="only-an-older-stack-is-left",
+    ),
 ]
 WALK_CASES = [
     WalkCase(
@@ -909,7 +974,7 @@ WALK_CASES = [
         expected_graphs=["2.2.5"],
         expected_log=[
             "'2.2.5' is withdrawn, so the target is '2.2.4', the newest stack that is not",
-            "refusing '2.2.5+images.1a2b3c4d5e6f' -> '2.2.4': the newest stack this VM may take is older than the one it runs",
+            "refusing '2.2.5+images.1a2b3c4d5e6f' -> '2.2.4': the newest stack this VM may take is older than the one it last started",
         ],
         expected_posts=0,
         expected_state="2.2.5+images.1a2b3c4d5e6f",
@@ -1230,12 +1295,48 @@ def clone(tmp_path: Path) -> Path:
     return target
 
 
+@pytest.fixture
+def make_checkout(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """The real Makefile and stack.py over stand-ins for docker and the scripts that need a stack, each run noted in `ran`. Docker lists one running container."""
+    root = tmp_path / "box"
+    scripts = root / "scripts"
+    scripts.mkdir(parents=True)
+    source = UPDATER_DIR.parents[1]
+    shutil.copy(dst=root / "Makefile", src=source / "Makefile")
+    for name in ("_common", "_registry", "init", "proxy_tls", "stack"):
+        shutil.copy(dst=scripts, src=source / "scripts" / f"{name}.py")
+    (scripts / "resolve_profile.py").write_text(_RESOLVER, encoding="utf-8")
+    for name in ("env_files", "port_check", "post"):
+        (scripts / f"{name}.py").write_text("", encoding="utf-8")
+    (scripts / "demo.py").write_text(
+        'import sys\nwith open("ran", "a") as ran:\n    print("demo.py", sys.argv[1], file=ran)\n',
+        encoding="utf-8",
+    )
+    # stack.py finds the repo by the first, and make mints the second when it is missing
+    for name in ("docker-compose.yml", ".env"):
+        (root / name).write_text("", encoding="utf-8")
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    docker = tools / "docker"
+    docker.write_text(
+        '#!/bin/sh\necho "docker $*" >>ran\n[ "$1" != ps ] || echo abc123\n',
+        encoding="utf-8",
+    )
+    docker.chmod(0o755)
+    monkeypatch.setenv(name="PATH", value=f"{tools}{os.pathsep}{os.environ['PATH']}")
+    for key in [key for key in os.environ if key.startswith("DFE_")]:
+        monkeypatch.delenv(name=key)
+    monkeypatch.setenv(name="DFE_PROXY_TLS", value="false")
+    return root
+
+
 class TestApply:
     @pytest.mark.parametrize("case", APPLY_CASES)
     def test_matches_expected(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: ApplyCase
     ) -> None:
         def make(*, repo_dir: Path, target: list[str]) -> None:
+            assert self_update._read_pending(repo_dir=repo_dir) == record
             steps.append(" ".join(target))
 
         steps = []
@@ -1276,10 +1377,11 @@ class TestDemoHold:
         out = capsys.readouterr().out
         assert code == case["expected_code"]
         assert applied == case["expected_applied"]
-        # The self test is not the demo's business
-        assert [target for target in ran if not (target.startswith("post"))] == case[
-            "expected_make"
-        ]
+        # A held tick runs nothing, the self test included
+        leaves = bool(case["expected_applied"] or case["expected_make"])
+        tested = [" ".join(self_update._HEALTH_TARGET)] if leaves else []
+        if case["age_hours"] is not None:
+            assert ran == [*tested, *case["expected_make"]]
         for line in case["expected_log"]:
             assert line in out
 
@@ -1290,14 +1392,11 @@ class TestDemoHold:
         tmp_path: Path,
     ) -> None:
         def make(*, repo_dir: Path, target: Sequence[str]) -> None:
-            # What `make stack` and `make ci` do on a box whose demo is streaming
             if target[0] == "stack":
                 version = target[1].removeprefix("VERSION=")
                 (repo_dir / ".env").write_text(
                     f"{stack.STACK_VERSION_KEY}={version}\n", encoding="utf-8"
                 )
-            if target[0] == "ci":
-                raise self_update.UpdateError("'make ci' failed (exit 2)")
 
         def refresh(*, repo_dir: Path) -> None:
             pass
@@ -1351,25 +1450,56 @@ class TestDemoHold:
         assert "demo-stop" not in ran
         assert applied == []
 
-    def test_a_demo_that_starts_mid_update_is_never_stopped_without_the_setting(
+    def test_a_demo_that_starts_during_the_refresh_holds_the_update(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
         def stream(*, repo_dir: Path) -> tuple[str, datetime] | None:
             reads.append(1)
-            if len(reads) < starts_on:
-                return None
-            return _DEMO_NAME, datetime.now(UTC)
+            return (_DEMO_NAME, datetime.now(UTC)) if len(reads) > 1 else None
 
+        reads = []
         repo = _checkout(applied="2.2.0-rc.13", tmp_path=tmp_path)
-        for starts_on in (2, 3):
-            reads = []
-            _discover(latest="2.2.0-rc.14", monkeypatch=monkeypatch)
-            ran = _fake_post(monkeypatch=monkeypatch)
-            monkeypatch.setattr(name="_demo_stream", target=self_update, value=stream)
+        applied = _discover(latest="2.2.0-rc.14", monkeypatch=monkeypatch)
+        ran = _fake_post(monkeypatch=monkeypatch)
+        monkeypatch.setattr(name="_demo_stream", target=self_update, value=stream)
 
-            _main(dry_run=False, monkeypatch=monkeypatch, repo=repo)
+        assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 1
 
-            assert "demo-stop" not in ran
+        assert "demo-stop" not in ran
+        assert applied == []
+
+    @pytest.mark.parametrize("goal", ["ci", "clean", "down"])
+    @pytest.mark.parametrize("updating", [True, False])
+    def test_a_demo_that_starts_during_the_pull_is_removed_by_hand_only(
+        self,
+        make_checkout: Path,
+        goal: str,
+        updating: bool,
+    ) -> None:
+        flag = [f"{stack.UPDATE_RUNNING_ENV}=1"] if updating else []
+
+        result = _run_make(args=[goal, *flag], cwd=make_checkout)
+
+        ran = (make_checkout / "ran").read_text(encoding="utf-8").split("\n")
+        assert (result.returncode != 0) is updating
+        assert ("demo.py --remove" in ran) is not updating
+        assert any(" down" in line for line in ran) is not updating
+
+    @pytest.mark.parametrize("raw", ["24h", "-1", "inf"])
+    def test_a_bad_age_limit_fails_the_tick_with_no_demo_running(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        raw: str,
+    ) -> None:
+        repo = _checkout(applied="2.2.0-rc.14", tmp_path=tmp_path)
+        _discover(latest="2.2.0-rc.14", monkeypatch=monkeypatch)
+        monkeypatch.setenv(name=self_update.STOP_DEMO_AFTER_ENV, value=raw)
+
+        assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 1
+
+        assert "not a number of hours" in capsys.readouterr().out
 
 
 class TestDemoStream:
@@ -1377,18 +1507,13 @@ class TestDemoStream:
         "project", ["", "box"], ids=["the-directory-name", "compose-project-name"]
     )
     def test_the_container_name_is_the_makefiles(
-        self, monkeypatch: pytest.MonkeyPatch, project: str
+        self, make_checkout: Path, monkeypatch: pytest.MonkeyPatch, project: str
     ) -> None:
-        repo = UPDATER_DIR.parents[1]
-        if not (project) and (repo / ".env").is_file():
-            pytest.skip("this checkout's .env may name its compose project")
         monkeypatch.setenv(name="COMPOSE_PROJECT_NAME", value=project)
 
-        name = self_update._demo_container(repo_dir=repo)
+        name = self_update._demo_container(repo_dir=make_checkout)
 
-        if not (repo / ".env").is_file():
-            assert name == f"{project or repo.name}-demo-syslog-stream"
-        assert name.endswith("-demo-syslog-stream")
+        assert name == f"{project or make_checkout.name}-demo-syslog-stream"
 
     def test_a_checkout_without_the_target_fails(self, tmp_path: Path) -> None:
         (tmp_path / "Makefile").write_text("", encoding="utf-8")
@@ -1434,6 +1559,45 @@ class TestDemoStream:
 
         created = datetime(2026, 1, 2, 3, 4, 5, 123456, tzinfo=UTC)
         assert stream == ((_DEMO_NAME, created) if running else None)
+
+    @pytest.mark.parametrize(
+        ("code", "created", "error", "expected"),
+        [
+            pytest.param(1, "", "Error: No such object: abc123", None, id="just-gone"),
+            pytest.param(1, "", "boom", "docker inspect", id="docker-fails"),
+            pytest.param(0, "", "", "gave no creation time", id="no-date"),
+        ],
+    )
+    def test_a_stream_docker_cannot_inspect(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        code: int,
+        created: str,
+        error: str,
+        expected: str | None,
+    ) -> None:
+        def docker(
+            *, args: Sequence[str], repo_dir: Path
+        ) -> subprocess.CompletedProcess:
+            if args[0] == "ps":
+                return subprocess.CompletedProcess(
+                    args=args, returncode=0, stderr="", stdout="abc123\n"
+                )
+            return subprocess.CompletedProcess(
+                args=args, returncode=code, stderr=error, stdout=created
+            )
+
+        monkeypatch.setattr(
+            name="_demo_container", target=self_update, value=lambda **_: _DEMO_NAME
+        )
+        monkeypatch.setattr(name="_docker", target=self_update, value=docker)
+
+        if expected is None:
+            assert self_update._demo_stream(repo_dir=tmp_path) is None
+            return
+        with pytest.raises(self_update.UpdateError, match=expected):
+            self_update._demo_stream(repo_dir=tmp_path)
 
 
 def _box(
@@ -1525,6 +1689,7 @@ class TestFailedUpdate:
 
         assert "stack VERSION=2.2.0-rc.14" in ran
         assert ran[-1] == "ci"
+        assert ("clean" in ran) is bool(wipe)
         assert not [target for target in ran if target.startswith("post")]
         assert _state(repo=repo) == "2.2.0-rc.14"
         assert not (repo / stack.UPDATE_PENDING_NAME).exists()
@@ -1612,33 +1777,53 @@ class TestFailedUpdate:
         assert "refusing" in out
         assert "'2.2.0-rc.13' -> '2.2.0-rc.14' is still unfinished" in out
 
-    def test_it_moves_on_from_a_failed_stack_that_is_withdrawn(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    @pytest.mark.parametrize("step", ["stack", "ci"])
+    @pytest.mark.parametrize("case", WITHDRAWN_CASES)
+    def test_a_failed_stack_that_is_withdrawn(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        case: WithdrawnCase,
+        step: str,
     ) -> None:
         def latest_tag(*, prereleases: str, repo: str) -> str:
-            return "2.2.0-rc.15"
+            return case["latest"]
+
+        def list_tags(*, repo: str) -> list[str]:
+            return json.loads(case["graph"])["nodes"]
 
         def withdrawn(*, repo: str, version: str) -> self_update.Graph:
-            text = _graph(
-                ("2.2.0-rc.13", "2.2.0-rc.14", True),
-                ("2.2.0-rc.14", "2.2.0-rc.15", True),
-                withdrawn=["2.2.0-rc.14"],
-            )
-            return self_update._parse_graph(text=text, where=version)
+            return self_update._parse_graph(text=case["graph"], where=version)
 
         repo, ran, fail = _box(monkeypatch=monkeypatch, tmp_path=tmp_path)
-        fail["at"] = "ci"
+        fail["at"] = step
         assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 1
-        fail.clear()
         ran.clear()
         monkeypatch.setattr(name="latest_tag", target=self_update, value=latest_tag)
+        monkeypatch.setattr(name="list_tags", target=self_update, value=list_tags)
         monkeypatch.setattr(name="_upgrade_graph", target=self_update, value=withdrawn)
+        if case["moves_to"]:
+            # The new target fails once too, and the box still counts as on the last stack it finished
+            assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 1
+            assert self_update._applied_version(repo_dir=repo) == "2.2.0-rc.13"
+            assert "attempt 1" in capsys.readouterr().out
+        fail.clear()
+        ran.clear()
 
-        assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 0
+        code = _main(dry_run=False, monkeypatch=monkeypatch, repo=repo)
 
-        assert "stack VERSION=2.2.0-rc.15" in ran
-        assert _state(repo=repo) == "2.2.0-rc.15"
-        assert not (repo / stack.UPDATE_PENDING_NAME).exists()
+        assert case["expected_log"] in capsys.readouterr().out
+        pinned = [target for target in ran if target.startswith("stack")]
+        if case["moves_to"]:
+            assert code == 0
+            assert pinned == [f"stack VERSION={case['moves_to']}"]
+            assert _state(repo=repo) == case["moves_to"]
+            assert not (repo / stack.UPDATE_PENDING_NAME).exists()
+        else:
+            assert code == 1
+            assert ran == []
+            assert self_update._applied_version(repo_dir=repo) == "2.2.0-rc.13"
 
     def test_the_stack_it_left_becoming_the_newest_again_is_not_current(
         self,
@@ -1665,14 +1850,32 @@ class TestFailedUpdate:
         assert _main(dry_run=True, monkeypatch=monkeypatch, repo=repo) == 0
         assert "already current" not in capsys.readouterr().out
 
+    @pytest.mark.parametrize(
+        "change",
+        [
+            pytest.param(None, id="not-json"),
+            pytest.param({"last_try": "2026-01-02T00:00:00"}, id="no-time-zone"),
+            pytest.param({"target": 5}, id="target-not-text"),
+            pytest.param({"images": "app:1"}, id="images-not-a-list"),
+        ],
+    )
     def test_an_unreadable_record_changes_nothing(
         self,
         capsys: pytest.CaptureFixture[str],
         monkeypatch: pytest.MonkeyPatch,
         tmp_path: Path,
+        change: dict[str, object] | None,
     ) -> None:
         repo, ran, _fail = _box(monkeypatch=monkeypatch, tmp_path=tmp_path)
-        (repo / stack.UPDATE_PENDING_NAME).write_text("{", encoding="utf-8")
+        record = {
+            "attempts": 1,
+            "images": [],
+            "last_try": "2026-01-02T00:00:00+00:00",
+            "source": "2.2.0-rc.13",
+            "target": "2.2.0-rc.14",
+        }
+        text = "{" if change is None else json.dumps(record | change)
+        (repo / stack.UPDATE_PENDING_NAME).write_text(text, encoding="utf-8")
 
         assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 1
 
@@ -1704,6 +1907,7 @@ def _fake_stack(*, monkeypatch: pytest.MonkeyPatch) -> None:
         "_cleanup": lambda *args: None,
         "_ingest_target": lambda *, table: ("dfe-receiver", "http://ingest/ingest"),
         # No profile, so the developer's own never narrows which secrets are checked
+        "_resolved_profiles": list,
         "_resolved_services": list,
         "_wait_schema_converged": lambda: 0,
         "_weak_secrets": _REAL_WEAK_SECRETS,
@@ -1760,6 +1964,13 @@ def _licence(info: dict | Exception) -> Callable[[pytest.MonkeyPatch], None]:
         monkeypatch.setattr(name="_broker_licence_info", target=post, value=answer)
 
     return fault
+
+
+def _broker_tier(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A profile that runs the bundled broker."""
+    monkeypatch.setattr(
+        name="_resolved_profiles", target=post, value=lambda: [post.BROKER_SERVICE]
+    )
 
 
 def _env(**settings: str) -> Callable[[pytest.MonkeyPatch], None]:
@@ -1827,12 +2038,18 @@ def _engine(
 
 
 def _compose_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A checkout whose compose file needs a pin this box's .env lacks, so every `docker compose` command fails."""
+    """A checkout whose compose file needs a pin this box's .env lacks, so a `docker compose` command given no stand-in for it fails."""
+    pin = "REDPANDA_VERSION"
+    monkeypatch.delenv(name=pin, raising=False)
 
     def run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess:
         assert args[:2] == ["docker", "compose"], args
+        resolves = bool(kwargs.get("env", os.environ).get(pin))
         return subprocess.CompletedProcess(
-            args=args, returncode=1, stderr="X_VERSION is missing", stdout=""
+            args=args,
+            returncode=0 if resolves else 1,
+            stderr="" if resolves else f"{pin} is missing",
+            stdout="",
         )
 
     fake = SimpleNamespace(run=run, TimeoutExpired=subprocess.TimeoutExpired)
@@ -1887,8 +2104,19 @@ class TestLeavingAStack:
             ),
             pytest.param(
                 _licence(post.BrokerLicenceError("rpk exited 1")),
-                True,
+                False,
                 id="licence-unread",
+            ),
+            pytest.param(_licence(_ENGINE_HUNG), False, id="licence-read-hung"),
+            pytest.param(
+                _licence(FileNotFoundError("docker")), False, id="licence-no-docker"
+            ),
+            pytest.param(_licence({}), False, id="licence-not-reported"),
+            pytest.param(_broker_tier, False, id="broker-not-running"),
+            pytest.param(
+                _all(_env(**{_WIPE: "1"}), _broker_tier),
+                True,
+                id="wipe-needs-no-running-broker",
             ),
             pytest.param(_engine(_ENGINE_DOWN), True, id="engine-down"),
             pytest.param(_engine(_ENGINE_HUNG), True, id="engine-hung"),
@@ -1975,6 +2203,11 @@ class TestLeavingAStack:
         ("fault", "says"),
         [
             pytest.param(_licence(_VIOLATION), "load a licence", id="licence"),
+            pytest.param(
+                _licence(post.BrokerLicenceError("rpk exited 1")),
+                "licence unreadable",
+                id="licence-unread",
+            ),
             pytest.param(
                 _env(CLICKHOUSE_PASSWORD=""), "ALTER USER default", id="clickhouse"
             ),
@@ -2235,6 +2468,34 @@ class TestIsDowngrade:
 
 
 class TestMake:
+    @pytest.mark.parametrize(
+        ("by_updater", "passes", "kept"),
+        [
+            pytest.param(False, True, False, id="by-hand-and-passes"),
+            pytest.param(False, False, True, id="by-hand-and-fails"),
+            pytest.param(True, True, True, id="the-updater-removes-its-own"),
+        ],
+    )
+    def test_make_ci_settles_an_unfinished_update_once_it_passes(
+        self,
+        make_checkout: Path,
+        by_updater: bool,
+        passes: bool,
+        kept: bool,
+    ) -> None:
+        record = make_checkout / stack.UPDATE_PENDING_NAME
+        record.write_text("{}\n", encoding="utf-8")
+        post_script = make_checkout / "scripts" / "post.py"
+        post_script.write_text(f"raise SystemExit({int(not passes)})\n", "utf-8")
+        if by_updater:
+            # The half after the teardown, which the checkout's streaming demo would hold
+            self_update._make(repo_dir=make_checkout, target=["ci", "STACK_DOWN=true"])
+        else:
+            result = _run_make(args=["ci"], cwd=make_checkout)
+            assert (result.returncode == 0) is passes, result.stderr
+
+        assert record.exists() is kept
+
     def test_the_updaters_runs_keep_its_record(self, tmp_path: Path) -> None:
         makefile = tmp_path / "Makefile"
         makefile.write_text(
@@ -2373,6 +2634,19 @@ class TestMain:
         assert applied == []
         assert _state(repo=repo) == "2.2.0-rc.13"
         assert "skipping this tick" in capsys.readouterr().out
+
+    def test_a_skipped_tick_still_fails_over_an_unfinished_update(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        repo, ran, fail = _box(monkeypatch=monkeypatch, tmp_path=tmp_path)
+        fail["at"] = "ci"
+        assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 1
+        ran.clear()
+
+        with _stack_lock.stack_lock(directory=repo):
+            assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 1
+
+        assert ran == []
 
     def test_the_stack_lock_is_held_while_an_update_applies(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path

@@ -14,13 +14,13 @@ different from how it was found.
 """
 
 import ipaddress
-import shutil
 
 import pytest
 
 import _stack_state
 import check_compose
 import proxy_tls
+from tool_gate import need_tools
 
 _FILES = "/opt/dfe/docker-compose.yml,/opt/dfe/compose/tls.yml"
 
@@ -372,8 +372,7 @@ def test_a_run_that_would_move_the_stack_names_the_profile_to_rerun_with() -> No
 
 def _rendered(environ: dict[str, str]) -> dict:
     """The interpolated compose model for `environ`, every profile on."""
-    if shutil.which("docker") is None:
-        pytest.skip("`docker compose config` renders the model these assert on")
+    need_tools("docker")
     model = check_compose._config_json(
         env=environ, files=[check_compose.COMPOSE_FILE.name]
     )
@@ -422,8 +421,7 @@ def test_under_console_tls_the_suite_network_takes_a_subnet_of_its_own(
         "DFE_PROXY_CERT_DIR": "./certs",
     }
     files = [check_compose.COMPOSE_FILE.name, "compose/tls.yml"]
-    if shutil.which("docker") is None:
-        pytest.skip("`docker compose config` renders the model these assert on")
+    need_tools("docker")
     found = check_compose._config_json(env=environ, files=files)
     assert found is not None
 

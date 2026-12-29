@@ -19,8 +19,10 @@ The repin itself is asserted against fixed releases and digests, so what is pinn
 
 import hashlib
 import json
+import os
 import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -245,6 +247,7 @@ _FRAGMENT = (
     f"DFE_ENGINE_VERSION=v1.22.8@sha256:{'a' * 64}  # ghcr.io/hyperi-io/dfe-engine\n"
     f"CLICKHOUSE_VERSION=25.8@sha256:{'b' * 64}\n"
     f"DFE_CULVERT_VERSION=v2.1.28@sha256:{'c' * 64}\n"
+    f"APACHE_KAFKA_VERSION=4.3.2@sha256:{'d' * 64}\n"
 )
 
 
@@ -329,6 +332,7 @@ def test_a_discovery_word_resolves_with_no_gh_and_no_token(
     assert f"DFE_STACK_VERSION={word}\n" in written
     assert "HTTP_PORT=8080" in written
     assert "DFE_CULVERT_VERSION" not in written
+    assert "APACHE_KAFKA_VERSION" not in written
 
 
 def test_the_github_release_repin_runs_only_when_asked(
@@ -674,27 +678,30 @@ def test_a_refused_signature_names_the_ref_the_signer_and_the_escape(
         f"could not verify {pinned} against {stack.DEFAULT_SIGNER_IDENTITY}: "
         "no matching signatures"
     ) in err
-    assert f"{stack.VERIFY_ENV}=false" in err
+    assert stack.VERIFY_ENV not in err
 
 
 @pytest.mark.parametrize(
-    ("running", "kept"),
+    ("argument", "running", "kept"),
     [
-        pytest.param("", False, id="by-hand"),
-        pytest.param("1", True, id="the-updaters-own-run"),
+        pytest.param("latest", "", True, id="a-pin-starts-nothing"),
+        pytest.param("--settled", "", False, id="by-hand"),
+        pytest.param("--settled", "0", False, id="updater-flag-off"),
+        pytest.param("--settled", "1", True, id="the-updaters-own-run"),
     ],
 )
-def test_a_pin_by_hand_drops_the_updaters_unfinished_record(
+def test_only_a_settled_stack_drops_the_updaters_unfinished_record(
     anonymous_oras: Path,
     dotenv: Path,
     monkeypatch: pytest.MonkeyPatch,
+    argument: str,
     running: str,
     kept: bool,
 ) -> None:
     record = dotenv.parent / stack.UPDATE_PENDING_NAME
     record.write_text("{}\n", encoding="utf-8")
     monkeypatch.setenv(stack.UPDATE_RUNNING_ENV, running)
-    monkeypatch.setattr(sys, "argv", ["stack.py", "latest"])
+    monkeypatch.setattr(sys, "argv", ["stack.py", argument])
 
     assert stack.main() == 0
 
@@ -708,3 +715,60 @@ def test_the_kafka_broker_and_its_volume_step_run_one_image():
 
     assert len(images) == 2
     assert len(set(images)) == 1
+
+
+# `oras manifest fetch` answers with the manifest the test wrote and records the reference asked for
+_FAKE_MANIFEST_ORAS = """#!{python}
+import pathlib, sys
+args = sys.argv[1:]
+if args[:2] != ["manifest", "fetch"]:
+    sys.exit(2)
+pathlib.Path({asked!r}).write_text(args[-1], encoding="utf-8")
+print(pathlib.Path({manifest!r}).read_text(encoding="utf-8"))
+"""
+
+
+@pytest.mark.parametrize(
+    ("recorded", "code"),
+    [("the checkout's own", 0), ("0" * 40, 1), (None, 1)],
+    ids=["the-built-commit", "a-moved-tag", "no-recorded-commit"],
+)
+def test_a_checkout_must_be_the_commit_the_pinned_image_was_built_from(
+    recorded: str | None,
+    code: int,
+    dotenv: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    checkout = tmp_path / "checkout"
+    git = ["git", "-C", str(checkout), "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run(["git", "init", "--quiet", str(checkout)], check=True)
+    subprocess.run([*git, "commit", "--quiet", "--allow-empty", "-m", "x"], check=True)
+    head = subprocess.run(
+        [*git, "rev-parse", "HEAD"], capture_output=True, check=True, text=True
+    ).stdout.strip()
+    if recorded == "the checkout's own":
+        recorded = head
+    annotations = {stack.REVISION_ANNOTATION: recorded} if recorded else {}
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"annotations": annotations}), encoding="utf-8")
+    oras = tmp_path / "bin" / "oras"
+    oras.parent.mkdir()
+    script = _FAKE_MANIFEST_ORAS.format(
+        python=sys.executable,
+        asked=str(tmp_path / "asked.txt"),
+        manifest=str(manifest),
+    )
+    oras.write_text(script, encoding="utf-8", newline="\n")
+    oras.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{oras.parent}{os.pathsep}{os.environ['PATH']}")
+    pin = f"v1.1.37@sha256:{'e' * 64}"
+    argv = ["stack.py", "--verify-source", "DFE_TRANSFORM_ELASTIC_VERSION", pin]
+    monkeypatch.setattr(sys, "argv", [*argv, str(checkout)])
+
+    assert stack.main() == code
+    asked = (tmp_path / "asked.txt").read_text(encoding="utf-8")
+    image = f"ghcr.io/hyperi-io/dfe-transform-elastic@sha256:{'e' * 64}"
+    assert asked == image
+    assert (image in capsys.readouterr().err) is bool(code)

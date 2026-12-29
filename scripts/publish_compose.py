@@ -70,11 +70,11 @@ from _common import (  # noqa: E402
     demo_pack_names,
     demo_pack_tag,
 )
+from post import BROKER_SERVICE  # noqa: E402
 
 STACK_PROJECT = "dfe"
 STACK_FILE = "dfe.yaml"
 DEFAULT_IMAGE = installer.DEFAULT_IMAGE
-BROKER_SERVICE = "kafka-redpanda"
 # A published file takes no limit from the shell, so its broker ceiling has to cover the host's kernel reserve (vm.min_free_kbytes).
 PUBLISHED_BROKER_MEMORY = str(8 * 1024**3)
 LOOPBACK = "127.0.0.1"

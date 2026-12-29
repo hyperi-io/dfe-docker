@@ -40,8 +40,6 @@ The compose file is read by a small block reader rather than PyYAML, because
 `make check-tests` resolves a bare pytest with no third-party packages.
 """
 
-from __future__ import annotations
-
 import re
 from pathlib import Path
 

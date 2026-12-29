@@ -20,8 +20,6 @@ exclusive -- adding all services together double-counts them.
     make limits PROFILES="clickhouse dfe core kafka-redpanda"   # a what-if
 """
 
-from __future__ import annotations
-
 import os
 import sys
 from pathlib import Path
@@ -145,22 +143,20 @@ def main() -> int:
             unlimited.append(name)
         print(f"{name:24} {memory / 2**30:8.2f}G  {cpus}")
         total += memory
+        # By profile: a backend's one-shot sidecars are not named after it
         for backend in _MUTUALLY_EXCLUSIVE:
-            # Match on the backend TOKEN, not the profile name: a service named
-            # after a backend does not always begin with the profile's own name,
-            # and one missed here is counted in the total and never subtracted.
-            if name.endswith(backend.removeprefix("kafka-")):
+            if backend in service.get("profiles", []):
                 exclusive[backend] = exclusive.get(backend, 0) + memory
 
     print()
     print(f"{'services':24} {len(services)}")
     print(f"{'sum of all limits':24} {total / 2**30:8.2f}G")
 
-    # The Kafka backends cannot both run, so the honest ceiling drops the larger.
+    # The Kafka backends cannot both run, so the ceiling counts the heavier one alone.
     if len(exclusive) > 1:
-        heaviest = max(exclusive.values())
+        dropped = sum(exclusive.values()) - max(exclusive.values())
         print(
-            f"{'realistic ceiling':24} {(total - heaviest) / 2**30:8.2f}G  "
+            f"{'realistic ceiling':24} {(total - dropped) / 2**30:8.2f}G  "
             f"(one Kafka backend; they are mutually exclusive)"
         )
 

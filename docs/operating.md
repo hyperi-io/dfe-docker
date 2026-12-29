@@ -20,7 +20,7 @@ The engine issues `admin` with a forced change at first login, which `make post`
 
 `make init` and `make up` write `access-summary.md` (0600, gitignored) with both passwords in plaintext. Once your own admin exists, retire the bootstrap admin from the console wizard's last step or `POST /api/v1/auth/setup/retire-admin`, then delete `DFE_ENGINE_AUTH_LOCAL_ADMIN_PASSWORD` from `env/engine.env`. The account stays disabled and is never reseeded. Keep the break-glass password offline and delete both plaintexts, that file included: the engine keeps only the hash.
 
-dfe-hyperdx, the console's Search, authenticates by verifying the engine's token and holds no logins of its own. ClickHouse takes its generated password. The receiver's HTTP listener takes only bearer tokens once `make post` has made the [ingest credential](seeding.md#what-each-target-creates). The other ingest edges, every metrics port and Kafka answer whoever can route to them and so does Kafbat unless the `auth` profile is armed, where the gate is at the proxy, not inside the UI.
+dfe-hyperdx, the console's Search, authenticates by verifying the engine's token and holds no logins of its own. ClickHouse takes its generated password. The receiver's HTTP listener takes only bearer tokens once `make post` has made the [ingest credential](seeding.md#sending-events-and-the-ingest-credential). The other ingest edges, every metrics port and Kafka answer whoever can route to them and so does Kafbat unless the `auth` profile is armed, where the gate is at the proxy, not inside the UI.
 
 By default, off-box clients reach the receiver's ingest ports and every other port answers on the box alone.
 
@@ -171,7 +171,7 @@ Setting `DFE_BIND_HOST=0.0.0.0` opens every operator port at once, including a C
 
 ## Console origin and the port 6000 listeners
 
-The console's client calls the engine with a relative `/api/v1/...` base URL, so `dfe-proxy` gives both one origin. It sends `/api/v1` to dfe-engine and every other path to dfe-ui, except `/livez`, which it answers itself, and `/metrics`, which gets a 404.
+The console's client calls the engine with a relative `/api/v1/...` base URL, so `dfe-proxy` gives both one origin. It sends `/api/v1` to dfe-engine and every other path to dfe-ui, except `/livez`, which it answers itself, and `/metrics` and every path under it, which get a 404.
 
 ```mermaid
 ---
@@ -378,7 +378,9 @@ exempt, so locking the ops surfaces down never takes the DFE UI with it.
 
 The console frames dfe-hyperdx from dfe-proxy's `:8091`, so dfe-hyperdx's two flags unpublish that port and the console's own `:3000` stays. Switching dfe-hyperdx off this way also removes the console's observability views.
 
-Both dials take effect through `make`, which resolves the scope into `DFE_UI_BIND_HOST`, writes a `!reset` ports entry per opted-out UI into `.tmp/docker-compose.unpublish.yml` and chains it. Compose merging can add a ports mapping but never remove one, so an opt-out has to arrive as a `!reset` rather than an override. The embed alone drops through a `!override` that restates the console's line. In a clone, a raw `docker compose` outside `make` therefore publishes every web UI, on loopback. A folder the dfe-docker image set up holds the chain in its `.env`, so plain `docker compose` honours the opt-outs there.
+Both dials take effect through `make`, which resolves the scope into `DFE_UI_BIND_HOST`, writes a `!reset` ports entry per opted-out UI into `.tmp/docker-compose.unpublish.yml` and chains it. Compose merging can add a ports mapping but never remove one, so an opt-out has to arrive as a `!reset` rather than an override. The embed alone drops through a `!override` that restates the console's line. In a clone, a raw `docker compose` outside `make` therefore publishes every web UI, on loopback.
+
+A folder the dfe-docker image set up holds the chain in its `.env`, so plain `docker compose` honours the opt-outs there. After you change either dial in such a folder, run the image's [`apply`](evaluating.md#with-only-docker) to rewrite the chain, then `docker compose up -d --remove-orphans`.
 
 Unpublishing leaves the container running and reachable on the compose network, so it is not access control.
 
@@ -419,7 +421,7 @@ forever while events archive normally. `TOKIO_WORKER_THREADS=4` at that same
 ceiling restores the endpoints, which is how you tell worker-thread starvation
 from a shortage of CPU.
 
-`make check-compose` rejects any value under 2.0 on a service that gates on `/readyz`, so you can't ship this by accident. scalo-rs polls Kafka on tokio's blocking pool (`src/transport/kafka/mod.rs` in scalo-rs) and nobody has tested whether an image built on it still needs the floor, so keep it.
+`make check-compose` rejects any value under 2.0 on a service whose healthcheck asks `/livez` or `/readyz`, so you can't ship this by accident. scalo-rs polls Kafka on tokio's blocking pool (`src/transport/kafka/mod.rs` in scalo-rs) and nobody has tested whether an image built on it still needs the floor, so keep it.
 
 ### ClickHouse memory: merges leave room for inserts
 
@@ -429,9 +431,9 @@ ClickHouse refuses inserts and queries with code 241 (`MEMORY_LIMIT_EXCEEDED`) a
 - `merges_mutations_memory_usage_soft_limit` caps the memory running merges may hold at 512 MiB. Past it no new merge starts. The ratio setting is gone, because the soft limit overrides it: with the ratio at 0.25 the server still logged 512 MiB, not 768 MiB.
 - `max_compress_block_size` is the write buffer per column. At 64 KiB every merge and insert of a wide table needs less memory.
 
-`config/clickhouse/system-logs.xml` keeps `metric_log` and `asynchronous_metric_log` for one day, because the shipped dashboards read them. It removes four system logs nothing reads.
+`config/clickhouse/system-logs.xml` keeps `metric_log` and `asynchronous_metric_log` for one day, because the shipped dashboards read them. It keeps `part_log`, `query_views_log` and `text_log` for seven days and `query_log` for 30, and removes four system logs nothing reads.
 
-Changing a TTL renames the existing table to `<table>_0` and keeps its old TTL. A stack that already has a removed table keeps it on its volume. Once on such a stack, run `DROP TABLE` for `system.metric_log_0`, `system.asynchronous_metric_log_0`, `system.trace_log`, `system.query_metric_log`, `system.background_schedule_pool_log` and `system.aggregated_zookeeper_log`. Do not drop the live `metric_log` or `asynchronous_metric_log`.
+If you change a TTL there, ClickHouse renames the existing table to `<table>_0`, which keeps its old TTL. A log you remove keeps its table on the volume. `DROP TABLE` deletes either.
 
 ## Deploying, upgrading and the self test
 

@@ -24,7 +24,7 @@ exist, and how a profile decides which of them run.
 |---|---|
 | Docker and Docker Compose v2 | everything |
 | Python 3 | the helper scripts under `scripts/` |
-| uv | `make sources`, `make rules`, `make hunts`, `make events`, `make orgs`, `make accounts`, `make test-e2e`, `make test-resilience` and `make test-flows` only. It installs the PyYAML and Playwright those scripts declare inline, hash-checked against the `<script>.lock` beside each |
+| uv | `make sources`, `make rules`, `make hunts`, `make events`, `make orgs`, `make accounts`, `make test-e2e`, `make test-resilience`, `make test-flows`, `make check-locks` and `make proof`, and `check-python` and `check-tests` fetch their tools with `uvx`. It installs the PyYAML and Playwright those scripts declare inline, hash-checked against the `<script>.lock` beside each |
 | ruff | `make check-python` only |
 | pytest | `make check-tests` only (`uvx` fetches the pin if you have it) |
 | git, to clone the public hyperi-io repos (or `DFE_SRC_ROOT` checkouts) | `make dev` |
@@ -223,7 +223,7 @@ make dev SERVICES="dfe-loader"        # start a subset of the resolved profile
 
 Two of those need a warning.
 
-`DFE_CORE_ENABLED=false` drops `dfe-engine` and **dfe-engine is the schema authority** - nothing else provisions the ClickHouse tables or registers the schemas the loader pre-warms. Without it the loader holds messages pending-schema and dead-letters them, so the data path looks broken when it is really unprovisioned. Use it when you are working on the UI or proxy against existing tables, not on a fresh stack.
+`DFE_CORE_ENABLED=false` drops `dfe-engine` and **dfe-engine is the schema authority** - nothing else provisions the ClickHouse tables or registers the schemas the loader pre-warms. Without it the loader holds messages pending-schema and dead-letters them, so the data path looks broken when it is really unprovisioned. Use it when you are working on the receiver or loader against existing tables, not on a fresh stack.
 
 `make dev SERVICES="..."` doesn't start a subset on top of a running stack, because `dev` depends on `down`, which tears down every profile first.
 
@@ -244,9 +244,7 @@ On a shared dev host the broker's one host port is `19092` and [common-failures.
 `make dev` and `make ci` try to bind every host port the resolved stack publishes before starting and refuse with the variable to set for each one in use (scripts/port_check.py).
 
 Beside another stack on the same daemon, ports are not enough, because every
-`container_name` is daemon-wide. Set `COMPOSE_PROJECT_NAME`, the ports above,
-and `DFE_E2E_COMPOSE_FILES` naming an extra compose file (`:`-separated) the
-suite chains onto every `up`, one that re-prefixes each `container_name`.
+`container_name` is daemon-wide. Set `COMPOSE_PROJECT_NAME`, `DFE_CONTAINER_PREFIX`, which goes on the front of every `container_name`, and the ports above. `DFE_E2E_COMPOSE_FILES` names extra compose files (`:`-separated) the e2e suite chains onto every `up`.
 
 A build failure in dev mode is usually a component-repo problem. The builder
 compiles from staged source with no `target/` -- it uses a cache mount rather than

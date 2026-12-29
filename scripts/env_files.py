@@ -29,8 +29,6 @@ A secret that moved into .env is carried there too, because a start target runs 
 Silent when nothing is missing, nothing has drifted and env/ is already shared.
 """
 
-from __future__ import annotations
-
 import sys
 from pathlib import Path
 

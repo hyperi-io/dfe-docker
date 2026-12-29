@@ -37,8 +37,6 @@ its own, so the wrapper runs ``make apply`` with no services once the runner
 returns, pass or fail.
 """
 
-from __future__ import annotations
-
 import argparse
 import os
 import shlex
@@ -144,7 +142,8 @@ def _flow_flags(*, case: str, host: str) -> list[str]:
         if not port:
             sys.exit(
                 f"test_source: the flow case sends UDP at the receiver, so set {key} "
-                "in .env to publish its port, then run make apply"
+                "in .env to publish its port, then run "
+                "`make apply SERVICES=dfe-receiver`"
             )
         flags += [flag, port]
     return flags

@@ -6,14 +6,14 @@ A systemd timer that keeps a single-VM deployment on the newest published stack,
 
 A tick runs 10 minutes after boot, then every hour:
 
-1. Takes `.dfe-stack.lock`, the lock `make proof` holds. If it is held the tick logs `skipping this tick` and exits 0, because `make ci` would take down the stack the proof is testing.
+1. Takes `.dfe-stack.lock`, the lock `make proof` holds. If it is held the tick logs `skipping this tick` and exits 0, or 1 while an update is unfinished, because `make ci` would take down the stack the proof is testing.
 2. Lists the stack-manifest tags with `oras repo tags` and picks the highest stable version.
 3. Compares it to `DFE_STACK_VERSION` in `.env`, else `.dfe-stack-applied`. The same version only fast-forwards the checkout and restarts nothing. A lower version is refused, because a box installed from a cut branch can sit ahead of the newest published stack.
 4. A higher version is reached one upgrade edge per tick, after a health check on the running stack. See [Walking the upgrade graph](#walking-the-upgrade-graph).
 5. A streaming `make demo` pack holds the move, see [A running demo pack](#a-running-demo-pack). Otherwise the tick runs `git pull --ff-only`, `make init`, `make stack VERSION=<next>` and `make ci`, then records the version it reached. The box counts as moved only when all of them finish, see [A failed update](#a-failed-update).
 6. After `make ci` and its self test pass, removes the images the previous pin used. Before the re-pin the tick lists every image `docker compose config --images` resolves to across all profiles. Once the update succeeds it runs `docker image rm` on each that the new stack no longer names and no container, running or stopped, still uses. Images pulled by hand are never touched and a failed or refused update removes nothing. A removal that errors logs a `warning:` line and the update still counts as succeeded.
 
-A failure exits non-zero, so systemd marks the unit failed and a later tick retries. `make ci` pulls the images before it stops the stack, so a failed pull leaves the running stack up. Output reaches the journal as it happens: `journalctl -u dfe-docker-update -f`.
+A failure exits non-zero, so systemd marks the unit failed and a later tick retries. `make ci` pulls the images before it stops the stack, so a failed pull leaves the running stack up, unless `DFE_UPDATE_WIPE_STATE=1` has already cleared it. Output reaches the journal as it happens: `journalctl -u dfe-docker-update -f`.
 
 A stack is images plus the compose that runs them, so the tick fast-forwards the checkout before pinning. It pulls the branch the checkout is on, which is the newest compose on that branch and not one tied to the stack version.
 
@@ -27,19 +27,21 @@ Each stack's signed manifest carries `dfe-upgrade-graph.json`, an edge into ever
 
 Without `DFE_UPDATE_ALLOW_PRERELEASE=1` every stop is a release or a re-cut such as `2.2.2-fix.1`. A withdrawn stack can start a route but is never a stop or a target, so the tick aims at the newest stack the newest graph doesn't list as withdrawn. No route, or an applied version the graph doesn't list, logs one `refusing` line and exits 0 with nothing changed. Only a box with no `.env` pin and no state file takes the target directly.
 
-Before leaving a stack the tick runs `make post DFE_POST_INGEST_ONLY=1`, which checks that events sent in come back out, that the broker reports no licence violation and that no secret is left for a restack to break (`DFE_UPDATE_WIPE_STATE=1` drops what its wipe clears, and `DFE_POST_ENABLED=false` skips the check). A failure still fast-forwards the checkout, then exits non-zero with the stack unchanged. `DFE_UPDATE_REQUIRE_PROOF=1` also waits for `.dfe-proof-passed` to name the applied stack. That wait exits 0, so a proof the update starts with `OnSuccess=` runs again.
+Before leaving a stack the tick runs `make post DFE_POST_INGEST_ONLY=1`, which checks that events sent in come back out, that the broker is running and its licence reports no violation, so a broker that is down holds the upgrade, and that no secret is left for a restack to break (`DFE_UPDATE_WIPE_STATE=1` drops what its wipe clears, and `DFE_POST_ENABLED=false` skips the check). A failure still fast-forwards the checkout, then exits non-zero with the stack unchanged. `DFE_UPDATE_REQUIRE_PROOF=1` also waits for `.dfe-proof-passed` to name the applied stack. That wait exits 0, so a proof the update starts with `OnSuccess=` runs again.
 
 ## A failed update
 
 Just before `make stack`, the first step that changes what the box runs, the tick writes `.dfe-update-pending` naming the version it left, the one it moves to and the attempt. It removes the file when the update finishes. A failed `git pull` or `make init` comes before the file, changes no pin and is retried every tick. While the file is there the box counts as still on the old version, whatever `.env` says, and every tick exits non-zero. The journal line names the step that failed.
 
-The next tick tries again at once. After a second failure it waits 2 hours, then 4, 8 and 16, then tries daily. A tick inside the wait changes nothing and says when the next try is due. A retry skips the health check, which the box passed before the first try and can't pass half updated. A different next stack starts the count again. The tick still reaches a newer stack through the failed one, unless an edge skips it. A box stuck on a withdrawn or broken rc is released by running `make stack` by hand, or by withdrawing that rc once a newer stack is out. An update never goes back, so with no newer stack every tick exits non-zero and names the stack the box left.
+The next tick tries again at once. After a second failure it waits 2 hours, then 4, 8 and 16, then tries daily. A tick inside the wait changes nothing and says when the next try is due. A retry skips the health check, which the box passed before the first try and can't pass half updated. A different next stack starts the count again.
 
-`make stack VERSION=X.Y.Z` by hand removes the file, so the version you pin counts as applied. Follow it with `make ci`. To try at once without pinning, delete the file.
+Every route starts from the last stack the box finished, never from the one that failed. So once the failed stack is withdrawn, the box moves on when a newer stack declares an edge from the finished one. An update never goes back: no hop goes below the failed stack, whose start may have changed the data. With no route every tick exits non-zero until you settle it by hand.
+
+To settle it by hand, or to try again without the wait, run `make stack VERSION=X.Y.Z` and `make ci`. A `make ci` that passes its self test removes the file, and the version in `.env` then counts as applied. Don't delete the file yourself: `.env` may already name a stack that never started, and the next tick would call the box current.
 
 ## A running demo pack
 
-`make ci` refuses to start over a streaming `make demo` pack, so the tick looks for the pack before it changes anything. A held tick exits non-zero, so the unit shows failed and any `OnFailure=` alert on it fires. Its journal line names the demo container, its age and the version that waits. The checkout and the pins stay as they were, and the next tick tries again. Run `make demo-stop` to release the update.
+`make ci` removes a streaming `make demo` pack, so the tick looks for one before it tests or changes anything. A pack that starts while the images pull fails that update before the stack stops, and the next tick holds. A held tick exits non-zero, so the unit shows failed and any `OnFailure=` alert on it fires. Its journal line names the demo container, its age and the version that waits. The checkout and the pins stay as they were, and the next tick tries again. Run `make demo-stop` to release the update.
 
 The update never stops a pack unless `DFE_UPDATE_STOP_DEMO_AFTER_HOURS` is set. With it set, a tick runs `make demo-stop` on a pack at least that many hours old, then restacks. `git pull` and `make init` run first, so a checkout that can't move leaves the demo streaming. `0` stops a pack of any age. The update doesn't start the demo again, so run `make demo` afterwards. The hold also comes before the `make clean` of `DFE_UPDATE_WIPE_STATE`, which would remove the pack.
 
@@ -89,7 +91,7 @@ With `DFE_DATA_ROOT` set, `compose/storage.yml` turns every volume into a bind o
 
 ## Install
 
-Run this as root on the VM. It needs docker, `oras`, python3, a working `.env` (`make init` once) and the service user in the `docker` group. Images and the stack manifest pull anonymously, so the VM needs no registry login.
+Run this as root on the VM. It needs docker, `oras`, python3, a working `.env` (`make init` once) and the service user in the `docker` group. Images and the stack manifest pull anonymously, so the VM needs no registry login. Members of the service user's group can change what the timer runs with Docker access, which amounts to root on the VM, so give it a group of its own.
 
 ```bash
 sudo DFE_DOCKER_DIR=/opt/dfe-docker DFE_UPDATE_USER=dfe ./install.sh

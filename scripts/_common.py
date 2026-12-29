@@ -299,10 +299,10 @@ def write_dotenv(*, path: Path, text: str) -> None:
     write_private(mode=mode, path=path, text=text)
 
 
-def _compose_env() -> dict[str, str]:
+def _compose_env(*, files: tuple[Path, ...] = (COMPOSE_FILE,)) -> dict[str, str]:
     """Return the environment with every mandatory compose key set, a placeholder filling the unset ones."""
     env = dict(os.environ)
-    for name in _required_compose_vars():
+    for name in _required_compose_vars(files=files):
         if not (env.get(name, "").strip()):
             env[name] = _COMPOSE_PLACEHOLDER
     return env

@@ -18,7 +18,6 @@ actually looks at.
 """
 
 import re
-import shutil
 from pathlib import Path
 
 import pytest
@@ -28,6 +27,7 @@ import check_compose
 import init
 import instances
 from _common import COMPOSE_FILE, REPO_ROOT
+from tool_gate import need_tools
 
 _FRAGMENTS = "-f docker-compose.yml -f .tmp/docker-compose.local.yml"
 _PROXY_DIR = REPO_ROOT / "config" / "proxy"
@@ -76,8 +76,7 @@ def test_a_checkout_with_an_engine_env_is_checked_on_its_own(engine_env: Path) -
 
 
 def test_each_component_reads_the_env_file_its_settings_live_in(dotenv: Path) -> None:
-    if shutil.which("docker") is None:
-        pytest.skip("`docker compose config` renders the model this asserts on")
+    need_tools("docker")
     env, _ = check_compose._check_env()
     planted = {
         name: f"{_READ_FROM}{Path(name).stem.upper()}={name}\n"
@@ -323,8 +322,7 @@ def test_no_docker_on_the_path_skips_the_comparison(
 def test_a_docker_with_no_daemon_skips_the_comparison(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    if shutil.which("docker") is None:
-        pytest.skip("needs the docker binary, which is what reaches for the daemon")
+    need_tools("docker")
     monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
     monkeypatch.setenv("DOCKER_HOST", f"unix://{tmp_path / 'absent.sock'}")
 
@@ -332,6 +330,7 @@ def test_a_docker_with_no_daemon_skips_the_comparison(
 
 
 def test_an_image_the_daemon_does_not_hold_reads_as_not_local():
+    need_tools("docker")
     inspect = check_compose._local_image_inspector()
     if inspect is None:
         pytest.skip("no docker daemon answered, so no image can be inspected")
@@ -341,6 +340,7 @@ def test_an_image_the_daemon_does_not_hold_reads_as_not_local():
 
 def test_every_local_table_image_declares_exactly_the_paths_the_table_lists():
     """The table measured against the pinned images themselves, where this host holds one."""
+    need_tools("docker")
     inspect = check_compose._local_image_inspector()
     if inspect is None:
         pytest.skip("no docker daemon answered, so no image can be inspected")
@@ -787,8 +787,7 @@ def test_a_dfe_probe_runs_only_a_tool_its_image_ships(service, test, expected_fa
 @pytest.fixture(scope="module")
 def resolved_model() -> dict:
     """The interpolated model, because the apps' probes and grace come from `extends`."""
-    if shutil.which("docker") is None:
-        pytest.skip("`docker compose config` renders the model these assert on")
+    need_tools("docker")
     env, _ = check_compose._check_env()
     model = check_compose._config_json(env=env, files=[COMPOSE_FILE.name])
     assert model is not None, "the registry compose path did not resolve"
@@ -900,8 +899,7 @@ def test_a_stack_with_no_engine_fails_rather_than_passing() -> None:
 
 
 def test_the_committed_compose_lists_every_dfe_app_image_it_runs_by_digest() -> None:
-    if shutil.which("docker") is None:
-        pytest.skip("`docker compose config` renders the model this asserts on")
+    need_tools("docker")
     env, _ = check_compose._check_env()
 
     failures, made = check_compose._stack_images_failures(env=env)

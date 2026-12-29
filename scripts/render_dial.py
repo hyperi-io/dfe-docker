@@ -26,8 +26,6 @@ are never touched here: they come from the deployment's secrets backend via the
 operator's own tooling, not from this renderer.
 """
 
-from __future__ import annotations
-
 import re
 import sys
 from pathlib import Path

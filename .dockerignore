@@ -12,7 +12,6 @@
 # Secrets stay out: .env, env/, certs/, access-summary.md
 !.env.example
 !Makefile
-!VERSION
 !LICENSE
 !compose/
 !config/

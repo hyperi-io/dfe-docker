@@ -23,8 +23,6 @@ Self-contained components (dfe-ui) build straight from their own Dockerfile.
 Result image tag: <service>:local, which the overlay ``--overlay`` or ``--record`` writes puts only the components built this run on, so the rest of the stack stays on the pinned registry images. A per-source app's instances never read it, so scripts/resolve_profile.py writes the image into each one.
 """
 
-from __future__ import annotations
-
 import argparse
 import os
 import shutil

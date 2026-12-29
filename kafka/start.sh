@@ -31,7 +31,9 @@ main() {
         [[ "${result}" == *"already formatted"* ]] || die "${result}"
     fi
     export KAFKA_LOG4J_OPTS="${KAFKA_LOG4J_OPTS:--Dlog4j2.configurationFile=${CONFIG}/log4j2.yaml}"
-    exec "${KAFKA}/bin/kafka-server-start.sh" "${CONFIG}/server.properties"
+    exec "${KAFKA}/bin/kafka-server-start.sh" "${CONFIG}/server.properties" "$@"
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    main "$@"
+fi

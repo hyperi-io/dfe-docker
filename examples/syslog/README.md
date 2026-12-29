@@ -12,7 +12,7 @@ Copyright: (c) 2026 HYPERI PTY LIMITED
 
 Four lines of syslog go in, two from `logger` and two from netcat, over TCP and UDP. They land parsed in `dfe.syslog`, one row per line. Start the stack and log the CLI in first, as [the examples README](../README.md) shows.
 
-First, the source. The receiver labels every syslog line `_source: syslog`. This source claims that label and gives it a table with the syslog columns. `make demo` has a source that claims the same label, so run `make demo-stop` first if the demo is on.
+First, the source. The receiver labels every syslog line `_source: syslog`. This source claims that label and gives it a table with the syslog columns. `make demo` has a source that claims the same label, so run `make demo-stop` first if the demo is on. [`make sources`](../../docs/seeding.md) creates this same source, so if you have run it, skip these two commands and keep the source when you tear down.
 
 ```bash
 dfe sources create --source syslog --display-name Syslog \
@@ -31,7 +31,7 @@ dfe apps config put dfe-receiver default \
 make apply SERVICES=dfe-receiver
 ```
 
-Plain syslog has no handshake to authenticate at, so the receiver refuses to start the UDP and TCP listeners without `accept_unauthenticated`. Port 514 is not published, so only containers on the stack's network can reach it. To take syslog [from other machines](../README.md#from-other-machines), name their networks first, then set `DFE_RECEIVER_SYSLOG_TCP_PORT` and `DFE_RECEIVER_SYSLOG_UDP_PORT` to `514` in `.env` and run `make apply SERVICES=dfe-receiver`.
+Plain syslog has no handshake to authenticate at, so the receiver refuses to start the UDP and TCP listeners without `accept_unauthenticated`. Port 514 is not published, so only containers on the stack's network can reach it. To take syslog [from other machines](../README.md#from-other-machines), name their networks first, then set `DFE_RECEIVER_SYSLOG_TCP_PORT` and `DFE_RECEIVER_SYSLOG_UDP_PORT` to `514` in `.env` and run `make apply SERVICES=dfe-receiver`. Rootless Docker can't bind a port under 1024, so use `1514` there and send to that port.
 
 Now send four lines. Each sender runs in a throwaway container on the receiver's network, so `127.0.0.1:514` is the receiver.
 

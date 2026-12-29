@@ -18,8 +18,6 @@ The compose value is read out of docker-compose.yml and expanded here over the
 `${NAME:-default}` form, which is the only interpolation that line uses.
 """
 
-from __future__ import annotations
-
 import re
 
 import pytest
@@ -48,28 +46,38 @@ def _expand(*, template: str, values: dict[str, str]) -> str:
     return template
 
 
+# Both schemes: the console on the box is http or https by DFE_PROXY_TLS
+_ON_THE_BOX = (
+    "http://localhost",
+    "http://127.0.0.1",
+    "https://localhost",
+    "https://127.0.0.1",
+)
+
+
+def _on_the_box(*, port: str) -> list[str]:
+    return [f"{origin}:{port}" for origin in _ON_THE_BOX]
+
+
 def _ancestors(**values: str) -> list[str]:
     return _expand(template=_ancestor_template(), values=values).split()
 
 
 def test_an_operator_on_the_box_is_always_an_allowed_ancestor() -> None:
-    assert "http://localhost:3000" in _ancestors()
-    assert "http://127.0.0.1:3000" in _ancestors()
+    assert set(_on_the_box(port="3000")) <= set(_ancestors())
 
 
 def test_the_external_origin_joins_the_list_rather_than_replacing_it() -> None:
-    found = _ancestors(DFE_EXTERNAL_ORIGIN="http://10.0.0.5")
+    found = _ancestors(DFE_EXTERNAL_ORIGIN="https://10.0.0.5")
 
-    assert "http://10.0.0.5:3000" in found
-    assert "http://localhost:3000" in found
-    assert "http://127.0.0.1:3000" in found
+    assert "https://10.0.0.5:3000" in found
+    assert set(_on_the_box(port="3000")) <= set(found)
 
 
 def test_every_ancestor_carries_the_ui_port() -> None:
     """The console is framed from the port it is served on, not the embed port."""
     assert _ancestors(DFE_EXTERNAL_ORIGIN="http://10.0.0.5", DFE_UI_PORT="8443") == [
-        "http://localhost:8443",
-        "http://127.0.0.1:8443",
+        *_on_the_box(port="8443"),
         "http://10.0.0.5:8443",
     ]
 
@@ -81,8 +89,7 @@ def test_the_per_surface_override_still_wins() -> None:
     )
 
     assert found == [
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
+        *_on_the_box(port="3000"),
         "http://dfe.example.test:3000",
     ]
 

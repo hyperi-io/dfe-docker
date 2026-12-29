@@ -71,7 +71,7 @@ Every step is a report row and a screenshot under `--shots-dir` (`.tmp/source`).
 | `make check-tests` | `pytest scripts/tests` - unit tests over the helper scripts, including the SQL of the theatre tiles `verify.json` lists in `zero_ok`, run on the stack's ClickHouse image over seeded tracks |
 | `make check-locks` | `uv lock --check` on each script that declares packages inline, so a pin moved without `uv lock --script <script>` fails here rather than mid-suite |
 
-`check-compose` is hermetic: it reads the mandatory `${VAR:?}` keys out of the compose file and substitutes placeholders, so it reads neither the stack SSoT nor the registry. It validates compose *structure*, not that any digest resolves. It rejects a `DFE_SERVICE_CPUS` under 2.0 on any service that gates on `/readyz` - see [operating.md](operating.md#dfe_service_cpus-has-a-floor-of-20-and-it-is-not-about-speed) for why a lower ceiling takes health endpoints dark.
+`check-compose` is hermetic: it reads the mandatory `${VAR:?}` keys out of the compose file and substitutes placeholders, so it reads neither the stack SSoT nor the registry. It validates compose *structure*, not that any digest resolves. It rejects a `DFE_SERVICE_CPUS` under 2.0 on any service whose healthcheck asks `/livez` or `/readyz` - see [operating.md](operating.md#dfe_service_cpus-has-a-floor-of-20-and-it-is-not-about-speed) for why a lower ceiling takes health endpoints dark.
 
 `check-docs` resolves the file half of every relative link. It doesn't fetch external URLs and doesn't check `#anchors`, so a live file with a stale anchor still passes.
 

@@ -14,8 +14,6 @@ Resolved by RUNNING the resolver, so what is pinned is the file a stack boots on
 rather than a restatement of the rule.
 """
 
-from __future__ import annotations
-
 import os
 import re
 from pathlib import Path

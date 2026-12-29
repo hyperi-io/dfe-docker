@@ -32,6 +32,7 @@ import pytest
 import instances
 import resolve_profile
 from _common import PROFILE_MK, _required_compose_vars
+from tool_gate import need_tools
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -367,20 +368,17 @@ _FOREIGN_PREFIXES = ("DFE_", "KAFBAT_", "KAFKA_", "HYPERDX_", "CLICKHOUSE_", "CO
 _MAKE_STATE = ("MAKEFLAGS", "MAKELEVEL", "MFLAGS")
 
 
-def _compose_renders() -> bool:
-    """Whether this machine has the make and docker compose the path needs."""
-    if shutil.which("make") is None or shutil.which("docker") is None:
-        return False
-    version = subprocess.run(
-        ["docker", "compose", "version"], capture_output=True, check=False
-    )
-    return version.returncode == 0
-
-
-_needs_compose = pytest.mark.skipif(
-    not _compose_renders(),
-    reason="make or docker compose is not installed, so the path cannot be rendered",
-)
+@pytest.fixture
+def compose_renders() -> None:
+    """Gate a case that renders the path through make and docker compose."""
+    need_tools("make", "docker")
+    command = ["docker", "compose", "version"]
+    if subprocess.run(command, capture_output=True, check=False).returncode == 0:
+        return
+    reason = "docker compose is not installed"
+    if os.environ.get("CI"):
+        pytest.fail(reason)
+    pytest.skip(reason)
 
 
 @pytest.fixture
@@ -448,7 +446,7 @@ _SINGLE_ALL = {
 _KAFBAT_ON_ORIGIN = [_kafbat(url=f"{_ORIGIN}:8081")]
 
 
-@_needs_compose
+@pytest.mark.usefixtures("compose_renders")
 @pytest.mark.parametrize(
     ("settings", "want"),
     [

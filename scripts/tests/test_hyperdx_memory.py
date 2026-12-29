@@ -17,11 +17,8 @@ Read off the interpolated model `docker compose config` produces, for the reason
 check_compose gives.
 """
 
-import shutil
-
-import pytest
-
 import check_compose
+from tool_gate import need_tools
 
 _HYPERDX_SERVICE = "dfe-hyperdx"
 _ENGINE_SERVICE = "dfe-engine"
@@ -32,8 +29,7 @@ _MIN_HYPERDX_BYTES = 1024 * 2**20
 
 def _memory_limits(**environment: str) -> dict[str, int]:
     """Return {service: memory limit in bytes} for the registry path."""
-    if shutil.which("docker") is None:
-        pytest.skip("`docker compose config` renders the model these assert on")
+    need_tools("docker")
     env, _ = check_compose._check_env()
     for key in _MEMORY_KEYS:
         env.pop(key, None)

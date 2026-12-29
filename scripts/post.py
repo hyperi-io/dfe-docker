@@ -62,8 +62,6 @@ per-component preflight (`selftest`) that WOULD belong in a component image --
 that is a scalo contract change, not a Compose one.
 """
 
-from __future__ import annotations
-
 import datetime
 import functools
 import json
@@ -85,11 +83,14 @@ import _detection  # noqa: E402
 import instances  # noqa: E402
 from _common import (  # noqa: E402
     ACCESS_SUMMARY_FILE,
+    COMPOSE_FILE,
     DOTENV_CEILING,
     DOTENV_FILE,
     ENGINE_COMPONENT,
     FALSY,
     INGEST_TOKEN_FILE,
+    REPO_ROOT,
+    _compose_env,
     _env_file,
     _env_file_values,
     _load_dotenv,
@@ -97,6 +98,7 @@ from _common import (  # noqa: E402
     _print,
     _profile_mk_value,
     _rel_path,
+    _resolved_profiles,
     in_stack,
 )
 from _common import _resolved_services as _profile_services  # noqa: E402
@@ -541,11 +543,14 @@ def _container_started(name: str) -> int | None:
 
 def _broker_licence_info() -> dict | None:
     """Return the bundled broker's `rpk cluster license info` JSON, or None when it is not running. Raises BrokerLicenceError when compose or rpk cannot say."""
+    # A newer checkout can require a pin this box's .env lacks, which must not hide its running broker
+    compose_files = (COMPOSE_FILE, *sorted((REPO_ROOT / "compose").glob("*.yml")))
     listed = subprocess.run(
         ["docker", "compose", "ps", "--quiet", BROKER_SERVICE],
         capture_output=True,
         check=False,
         encoding="utf-8",
+        env=_compose_env(files=compose_files),
         errors="replace",
         text=True,
         timeout=API_EXEC_MARGIN_SECONDS,
@@ -627,23 +632,33 @@ def _exec_request(
         "token": token,
         "url": url,
     }
-    runner = (
-        [sys.executable]
-        if in_stack()
-        else ["docker", "exec", "-e", API_REQUEST_KEY, api_container(), "python"]
-    )
-    result = subprocess.run(
-        [*runner, "-c", _EXEC_REQUEST_SCRIPT],
-        capture_output=True,
-        check=False,
-        # Named on argv and valued here: argv shows in `ps`, and the spec carries
-        # passwords and a bearer token.
-        env={**os.environ, API_REQUEST_KEY: json.dumps(spec)},
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout + API_EXEC_MARGIN_SECONDS,
-    )
+    try:
+        runner = (
+            [sys.executable]
+            if in_stack()
+            else ["docker", "exec", "-e", API_REQUEST_KEY, api_container(), "python"]
+        )
+        result = subprocess.run(
+            [*runner, "-c", _EXEC_REQUEST_SCRIPT],
+            capture_output=True,
+            check=False,
+            # Named on argv and valued here: argv shows in `ps`, and the spec carries
+            # passwords and a bearer token.
+            env={**os.environ, API_REQUEST_KEY: json.dumps(spec)},
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout + API_EXEC_MARGIN_SECONDS,
+        )
+    except subprocess.TimeoutExpired as error:
+        # `str(error)` would print the whole request script
+        raise ApiUnreachable(
+            f"{method} {url} from {API_EXEC_SERVICE}: no answer in {error.timeout}s"
+        ) from error
+    except OSError as error:
+        raise ApiUnreachable(
+            f"{method} {url} from {API_EXEC_SERVICE}: {error}"
+        ) from error
     if result.returncode != 0:
         raise ApiUnreachable(
             f"{method} {url} from {API_EXEC_SERVICE}: "
@@ -3036,20 +3051,28 @@ def _restart_receiver() -> None:
     _print(
         msg=f"      restarting {name!r} so its HTTP listener takes ingest credentials"
     )
-    subprocess.run(
-        ["docker", "restart", name],
-        capture_output=True,
-        check=True,
-        encoding="utf-8",
-        errors="replace",
-        text=True,
-        timeout=60,
-    )
+    try:
+        subprocess.run(
+            ["docker", "restart", name],
+            capture_output=True,
+            check=True,
+            encoding="utf-8",
+            errors="replace",
+            text=True,
+            timeout=60,
+        )
+    except subprocess.SubprocessError as error:
+        detail = str(getattr(error, "stderr", "") or error).strip()
+        raise IngestCredentialError(
+            f"{name!r} did not restart: {detail}. Run `docker restart {name}`, then "
+            f"run this again"
+        ) from error
 
 
 def _with_credential_grant(
     *,
     base: str,
+    password: str,
     send: typing.Callable[[dict[str, str] | None], tuple[int, typing.Any]],
     token: str,
 ) -> tuple[int, typing.Any]:
@@ -3057,15 +3080,19 @@ def _with_credential_grant(
     return with_grant(
         base=base,
         kind="credential",
-        password=_console_credential()[1],
+        password=password,
         send=send,
         target=INGEST_CREDENTIAL,
         token=token,
     )
 
 
-def ingest_token(*, base: str, ingest_url: str, token: str) -> str:
-    """The token the scripts send receiver records with: the one `INGEST_TOKEN_FILE` records while the engine holds the credential, else a newly minted one the receiver has taken."""
+def ingest_token(*, base: str, ingest_url: str, password: str = "", token: str) -> str:
+    """The token the scripts send receiver records with: the one `INGEST_TOKEN_FILE` records while the engine holds the credential, else a newly minted one the receiver has taken.
+
+    `password` belongs to `token`'s account, and empty means the bootstrap admin's.
+    """
+    password = password or _console_credential()[1]
     url = f"{base}/orgs/{quote(INGEST_ORG, safe='')}/ingest-credentials/{INGEST_CREDENTIAL}"
     recorded = _recorded_ingest_token()
     status, answer = _api_get_json(timeout=10, token=token, url=url)
@@ -3074,6 +3101,7 @@ def ingest_token(*, base: str, ingest_url: str, token: str) -> str:
     if status == 200:
         status, answer = _with_credential_grant(
             base=base,
+            password=password,
             send=lambda headers: _api_post_json(
                 headers=headers, payload={}, token=token, url=f"{url}/rotate"
             ),
@@ -3083,6 +3111,7 @@ def ingest_token(*, base: str, ingest_url: str, token: str) -> str:
         _ensure_ingest_org(base=base, token=token)
         status, answer = _with_credential_grant(
             base=base,
+            password=password,
             send=lambda headers: api_put_json(
                 headers={"If-None-Match": "*", **(headers or {})},
                 payload={
@@ -3205,7 +3234,7 @@ def _stack_faults() -> int:
 
 
 def _upgrade_faults() -> int:
-    """Check for what a restack would not repair: a secret `make init` cannot put right and a broker in licence violation. 0 when neither holds."""
+    """Check for what a restack would not repair: a secret `make init` cannot put right and a broker in licence violation, or down so it cannot say. 0 when none holds."""
     # The updater's wipe empties every volume, except one bound under DFE_DATA_ROOT
     flag = os.environ.get("DFE_UPDATE_WIPE_STATE", "").strip()
     wipes = flag in ("1", "true", "yes") and not (os.environ.get("DFE_DATA_ROOT"))
@@ -3220,10 +3249,16 @@ def _upgrade_faults() -> int:
     try:
         info = _broker_licence_info()
     except (BrokerLicenceError, OSError, subprocess.TimeoutExpired) as error:
-        _print(msg=f"      {BROKER_SERVICE!r} licence not read: {error}")
-        info = None
+        _print(msg=f"FAIL  {BROKER_SERVICE!r} licence unreadable: {error}")
+        return 1
+    # The broker is a Compose profile of its own, not one of the profile's services
+    if info is None and BROKER_SERVICE in _resolved_profiles():
+        _print(
+            msg=f"FAIL  {BROKER_SERVICE!r} is not running, so its licence cannot be read. Start the stack, then run this check again"
+        )
+        return 1
     # Features in use alone don't count, since the next stack's one-shot turns them off
-    violation = info is not None and info.get("license_violation") is True
+    violation = info is not None and info.get("license_violation") is not False
     if violation:
         _print(
             msg=f"FAIL  {BROKER_SERVICE!r} reports a licence violation, which blocks its version upgrade. Turn off the features it lists or load a licence: {info!r}"

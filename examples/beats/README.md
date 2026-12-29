@@ -30,7 +30,7 @@ The listener takes Beats only from a client holding a certificate your CA issued
 
 ```bash
 (
-mkdir -p certs/beats && cd certs/beats && umask 077
+umask 077 && mkdir -p certs/beats && cd certs/beats
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -noenc -days 365 -sha384 \
   -keyout ca.key -out ca.crt -subj "/CN=DFE evaluation CA"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -noenc -days 365 -sha384 \
@@ -68,13 +68,15 @@ dfe apps config put dfe-receiver default --changes '{
 make apply SERVICES=dfe-receiver
 ```
 
-Now ship the log. Filebeat runs on the receiver's network with [filebeat.yml](filebeat.yml), the sample log and its own certificate. `--strict.perms=false` is there because the config is mounted from your checkout, and Filebeat's own user doesn't own it. `--user` runs it as you, because only you can read the keys made above.
+Now ship the log. Filebeat runs on the receiver's network with [filebeat.yml](filebeat.yml), the sample log and its own certificate. `--strict.perms=false` is there because the config is mounted from your checkout, and Filebeat's own user doesn't own it. It gets the CA certificate and its own pair, never the CA or receiver key. `--user` runs it as you, because only you can read the key.
 
 ```bash
 docker run -d --name evaluate-filebeat --network container:dfe-receiver --user "$(id -u):0" \
   -v "$PWD/examples/beats/filebeat.yml:/usr/share/filebeat/filebeat.yml:ro" \
   -v "$PWD/examples/beats/nginx-access.txt:/samples/nginx-access.txt:ro" \
-  -v "$PWD/certs/beats:/certs:ro" \
+  -v "$PWD/certs/beats/ca.crt:/certs/ca.crt:ro" \
+  -v "$PWD/certs/beats/filebeat.crt:/certs/filebeat.crt:ro" \
+  -v "$PWD/certs/beats/filebeat.key:/certs/filebeat.key:ro" \
   docker.elastic.co/beats/filebeat:9.5.5@sha256:4b2042fcbeb781800bc7271d400f764bb7d670310dfd4fe03ade53d6c7ab78aa \
   filebeat -e --strict.perms=false
 ```
@@ -117,6 +119,13 @@ docker run -d --name evaluate-filebeat --network container:dfe-receiver \
 
 The same query gives the same eight rows.
 
+To go back to certificates, remove this Filebeat and the setting, then do the certificate steps and the listener switch above:
+
+```bash
+docker rm -f evaluate-filebeat
+dfe apps config delete --yes dfe-receiver default --path config.lumberjack.accept_unauthenticated
+```
+
 ## Alongside Elastic, or instead of it
 
 Filebeat sends to one output at a time, so the choice is where that output points.
@@ -128,7 +137,7 @@ An Elastic Agent integration stamps `data_stream.dataset` itself. A plain Filebe
 
 Shipping from other machines needs `DFE_RECEIVER_BEATS_PORT=5044` in `.env`, `make apply SERVICES=dfe-receiver`, and the name they dial added to the receiver certificate's `subjectAltName`.
 
-To tear it down, remove Filebeat and the source, and put the listener back to its defaults. The table and its rows stay until `make clean`. Then delete the three `DFE_BEATS_TLS_` lines from `env/receiver.env`, and `certs/beats/` once you are done with it.
+To tear it down, remove Filebeat and the source, and put the listener back to its defaults. The table and its rows stay until `make clean`.
 
 ```bash
 docker rm -f evaluate-filebeat
@@ -138,5 +147,10 @@ dfe apps config delete --yes dfe-receiver default --path config.lumberjack.enabl
   --path config.lumberjack.tls.enabled --path config.lumberjack.tls.client_auth \
   --path config.lumberjack.tls.ca_secret --path config.lumberjack.tls.cert_secret \
   --path config.lumberjack.tls.key_secret
+```
+
+Then delete the three `DFE_BEATS_TLS_` lines from `env/receiver.env` before you apply, so the recreated receiver doesn't get the key, and delete `certs/beats/` once you are done with it.
+
+```bash
 make apply SERVICES=dfe-receiver
 ```

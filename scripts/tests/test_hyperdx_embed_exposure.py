@@ -22,6 +22,7 @@ from pathlib import Path
 import pytest
 
 import check_compose
+from tool_gate import need_tools
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -134,8 +135,7 @@ def _chained_fragment(
 def test_the_hyperdx_dials_govern_the_embed_and_leave_the_console(
     checkout: Path, settings: dict[str, str], console: bool, embed: bool
 ) -> None:
-    if shutil.which("docker") is None:
-        pytest.skip("`docker compose config` renders the model this asserts on")
+    need_tools("docker")
     fragment = _chained_fragment(
         checkout=checkout, name=check_compose._UNPUBLISH_FRAGMENT, settings=settings
     )
@@ -205,8 +205,7 @@ def test_the_hyperdx_dials_govern_the_embed_and_leave_the_console(
 def test_a_receiver_port_key_publishes_its_listener(
     checkout: Path, settings: dict[str, str], published: set[tuple[str, str, str]]
 ) -> None:
-    if shutil.which("docker") is None:
-        pytest.skip("`docker compose config` renders the model this asserts on")
+    need_tools("docker")
     fragment = _chained_fragment(
         checkout=checkout, name=_RECEIVER_FRAGMENT, settings=settings
     )
@@ -270,8 +269,7 @@ def test_the_https_ingest_key_publishes_the_proxy_listener_under_tls(
     settings: dict[str, str],
     published: tuple[str, str] | None,
 ) -> None:
-    if shutil.which("docker") is None:
-        pytest.skip("`docker compose config` renders the model this asserts on")
+    need_tools("docker")
     fragment = _chained_fragment(
         checkout=checkout, name=_INGEST_FRAGMENT, settings=settings
     )
@@ -314,8 +312,7 @@ def test_the_https_ingest_key_publishes_the_proxy_listener_under_tls(
 def test_the_fetcher_input_key_mounts_a_host_directory_read_only(
     checkout: Path, settings: dict[str, str], mounted: bool
 ) -> None:
-    if shutil.which("docker") is None:
-        pytest.skip("`docker compose config` renders the model this asserts on")
+    need_tools("docker")
     fragment = _chained_fragment(
         checkout=checkout, name=_FETCHER_FRAGMENT, settings=settings
     )

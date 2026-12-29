@@ -29,12 +29,12 @@ curl -sf http://localhost:8003/readyz     # engine ready?
 curl -sf http://localhost:13133/          # collector healthy? (otel profile only)
 ```
 
-These bind `127.0.0.1` by default, so curl them from the box. The full port table, which path each HEALTHCHECK uses and why and dfe-ui's 200-on-unknown-paths trap are in [observability.md](observability.md).
+These bind `127.0.0.1` by default, so curl them from the box. The full port table, which path each HEALTHCHECK uses, what waits on it and dfe-ui's 200-on-unknown-paths trap are in [observability.md](observability.md).
 
 If the stack sets `DFE_CONTAINER_PREFIX` (a second stack on the same host), every
 raw `docker exec` / `docker inspect` / `docker logs` below needs that prefix on
 the name -- `docker exec accept-dfe-clickhouse ...`. `docker compose` calls take
-the service key and are unaffected.
+the service key and are unaffected. `ServiceName` in the `otel_logs` query below is the container name, so it takes the prefix too.
 
 With self-monitoring on, DFE's own services log through Docker's `fluentd` driver and `docker compose logs dfe-loader` still reads them back from the daemon's local copy. The same lines are in ClickHouse: search the `otel_logs` source in dfe-hyperdx or read them directly:
 

@@ -21,8 +21,6 @@ clean run: the goals that need the origin are the goals that need a resolved
 profile too, and a lone Makefile has no scripts/ to resolve one with.
 """
 
-from __future__ import annotations
-
 import os
 import shutil
 import subprocess

@@ -538,6 +538,7 @@ else
 	python3 scripts/port_check.py -- -f docker-compose.yml $(STORAGE_FLAGS) $(UI_FLAGS) $(PROFILE_FLAGS)
 	docker compose -f docker-compose.yml $(STORAGE_FLAGS) $(UI_FLAGS) $(PROFILE_FLAGS) up -d $(ACTIVE_SERVICES)
 	@$(MAKE) --no-print-directory post || { echo "post: SELF TEST FAILED -- the stack is up, but it did not prove it moves data. Run 'make post' for detail."; exit 1; }
+	@python3 scripts/stack.py --settled
 endif
 
 # `make up` is a clone's one command: scripts/quickstart.py makes .env, picks the profile and pins the newest published stack, then the sub-make starts it. A sub-make because .tmp/profile.mk is resolved when make parses, before any recipe could write the profile into .env. PROFILE= and VERSION= count only from the make line, so a PROFILE in the shell's environment never moves the stack
@@ -623,7 +624,9 @@ check-python: ## Lint the helper scripts (config in ruff.toml)
 PYTEST_VERSION := 9.2.0
 # The seed tests parse resources/seed with the PyYAML scripts/seed.py pins. scripts/tests/test_script_locks.py holds the two pins equal
 PYYAML_VERSION := 6.0.4
-PYTEST ?= uvx --with pyyaml==$(PYYAML_VERSION) pytest@$(PYTEST_VERSION)
+# The demo tests run scripts/demo.py's deploy repo scripts over a real repo
+DULWICH_VERSION := 1.2.22
+PYTEST ?= uvx --with pyyaml==$(PYYAML_VERSION) --with dulwich==$(DULWICH_VERSION) pytest@$(PYTEST_VERSION)
 
 .PHONY: print-pytest-version
 print-pytest-version:
@@ -632,6 +635,10 @@ print-pytest-version:
 .PHONY: print-pyyaml-version
 print-pyyaml-version:
 	@echo $(PYYAML_VERSION)
+
+.PHONY: print-dulwich-version
+print-dulwich-version:
+	@echo $(DULWICH_VERSION)
 
 .PHONY: check-tests
 check-tests: ## Run the helper-script unit tests (scripts/tests)
@@ -854,16 +861,21 @@ ps: ## Show running containers, and warn about a deleted source's container stil
 	docker compose ps
 	@python3 scripts/instances.py --stale -- $(APPLY_FLAGS) $(PROFILE_FLAGS)
 
+# A demo started while the daemon updater pulls images fails that update, which would otherwise remove it
+.PHONY: demo-hold
+demo-hold:
+	@if [ "$${DFE_UPDATE_RUNNING:-}" = 1 ] && [ -n "$$(docker ps --quiet --filter 'name=^$(DEMO_CONTAINER)$$')" ]; then echo 'demo-hold: $(DEMO_CONTAINER) started during this update, so the stack stays up'; exit 1; fi
+
 # Tears down every profile and keeps volumes. `make clean` deletes data.
 .PHONY: down
-down: demo-stop ## Stop and remove containers across all profiles and the `make demo` pack (keeps volumes)
+down: demo-hold demo-stop ## Stop and remove containers across all profiles and the `make demo` pack (keeps volumes)
 	docker compose -f docker-compose.yml --profile "*" down --remove-orphans
 
-# The engine's volume goes with its sources, so the instance indexes it wrote into env/ and the record of what `make demo` installed go too.
+# The volumes take the engine's sources and every table, so what env/ and .tmp/ record about them goes too.
 .PHONY: clean
-clean: demo-stop ## Stop and remove all containers and volumes across every profile, the `make demo` pack and dfe-engine's per-source instance indexes
+clean: demo-hold demo-stop ## Stop and remove all containers and volumes across every profile, the `make demo` pack and dfe-engine's per-source instance indexes
 	docker compose -f docker-compose.yml --profile "*" down -v --remove-orphans
-	rm -f env/*.instances .tmp/demo/installed.json
+	rm -f env/*.instances .tmp/demo/installed.json .tmp/seed-refused-sources.json
 
 # ---------------------------------------------------------------------------
 # Help

@@ -20,6 +20,7 @@ from pathlib import Path
 
 import proxy_tls
 import pytest
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -481,6 +482,15 @@ def test_goals_that_run_down_first_may_meet_the_old_network(
     assert _STALE_NETWORK not in result.stderr
 
 
+class _ComposeTags(yaml.SafeLoader):
+    """Reads a compose merge tag as (tag, items), since `ports: []` without `!reset` unpublishes nothing."""
+
+
+_ComposeTags.add_multi_constructor(
+    "!", lambda loader, tag, node: (tag, loader.construct_sequence(node))
+)
+
+
 def _e2e_chain(*, stdout: str) -> list[str]:
     """Return the compose files a dry-run e2e recipe hands the suite, in order."""
     match = re.search(r"DFE_E2E_COMPOSE_FILES='([^']*)'", stdout)
@@ -512,12 +522,15 @@ def test_the_e2e_suites_take_the_exposure_opt_outs_under_tls(
     fragment = (makefile / ".tmp" / "docker-compose.unpublish.yml").read_text(
         encoding="utf-8"
     )
-    assert re.findall(flags=re.MULTILINE, pattern=r"^  (\S+):$", string=fragment) == [
-        "kafka-ui",
-        "dfe-hyperdx-proxy",
-        "dfe-proxy",
-        "dfe-ui",
-    ]
+    loopback = "${DFE_UI_BIND_HOST:-127.0.0.1}:${DFE_UI_PORT:-3000}:8080"
+    assert yaml.load(fragment, Loader=_ComposeTags) == {
+        "services": {
+            "dfe-hyperdx-proxy": {"ports": ("reset", [])},
+            "dfe-proxy": {"ports": ("override", [loopback])},
+            "dfe-ui": {"environment": {"HYPERDX_PORT": ""}},
+            "kafka-ui": {"ports": ("reset", [])},
+        }
+    }
 
 
 @pytest.mark.parametrize("goal", _E2E_GOALS)

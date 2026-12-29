@@ -17,7 +17,8 @@ cannot emit leaves its contract absent instead of stopping the engine.
 
 Read off the interpolated model `docker compose config` produces, for the reason
 check_compose gives -- interpolation and merging are most of the mechanism, so
-the source text is not the thing to assert about.
+the source text is not the thing to assert about. Every render is over a scratch
+env/, so the checkout's own decides nothing and is never written.
 """
 
 import os
@@ -31,7 +32,8 @@ import pytest
 import check_compose
 import instances
 import resolve_profile
-from _common import CUSTOM_ENV_SUFFIX, ENV_DIR, RENDERED_PROFILES, SERVICE_CONFIG_FILE
+from _common import CUSTOM_ENV_SUFFIX, RENDERED_PROFILES, SERVICE_CONFIG_FILE
+from tool_gate import need_tools
 
 # Every app with a contract to emit. The two -filebeat services run one of these
 # images a second time, so they are deployments rather than apps and emit nothing.
@@ -52,9 +54,8 @@ _APP_VAR = "$$CONTRACT_APP"
 _ENGINE_SERVICE = "dfe-engine"
 # The host `env/` tree inside the engine, where it writes each app's custom keys.
 _APP_ENV_MOUNT = "/app/app-env"
-# Written by this module and removed again: nothing in a checkout carries one,
-# because the engine writes them at run time. Named as dfe-engine names it.
-_CUSTOM_ENV = ENV_DIR / f"dfe-loader{CUSTOM_ENV_SUFFIX}"
+# Named as dfe-engine names it
+_CUSTOM_ENV = f"dfe-loader{CUSTOM_ENV_SUFFIX}"
 _CUSTOM_KEY = "DFE_LOADER_CONTRACT_EMIT_TEST"
 # One source's instance of a per-source app, as scripts/instances.py declares it.
 _INSTANCE_APP = "dfe-transform-vrl"
@@ -62,15 +63,14 @@ _INSTANCE = {_INSTANCE_APP: ["contract-emit-test"]}
 _INSTANCE_SERVICE = instances.service_name(_INSTANCE_APP, "contract-emit-test")
 
 
-def _model(**overrides: str) -> dict[str, dict]:
+def _model(
+    *, env_files: dict[str, str] | None = None, **overrides: str
+) -> dict[str, dict]:
     """Return the interpolated registry-path services, placeholders for the pins."""
-    if shutil.which("docker") is None:
-        pytest.skip("`docker compose config` renders the model these assert on")
+    need_tools("docker")
     env, _ = check_compose._check_env()
     env.update(overrides)
-    config = check_compose._config_json(
-        env=env, files=[check_compose.COMPOSE_FILE.name]
-    )
+    config = check_compose._scratch_config(env=env, env_files=env_files or {})
     assert config is not None, "the registry compose path did not resolve"
     return config["services"]
 
@@ -209,24 +209,12 @@ def test_a_missing_custom_env_leaves_every_app_resolving(
     services: dict[str, dict],
 ) -> None:
     """The engine writes these at run time, so a stack must resolve without them."""
-    assert sorted(ENV_DIR.glob("*.custom.env")) == []
-    assert services[_ENGINE_SERVICE]["image"]
+    assert set(_APPS) <= set(services)
 
 
 def test_a_custom_key_reaches_the_app_it_is_written_for() -> None:
     """The whole point of the second env_file, and the half compose does at up-time."""
-    if _CUSTOM_ENV.exists():
-        pytest.skip(f"{_CUSTOM_ENV} already exists in this checkout")
-    # A fresh checkout has no env/, and a check must leave it without one.
-    made_dir = not _CUSTOM_ENV.parent.exists()
-    _CUSTOM_ENV.parent.mkdir(parents=True, exist_ok=True)
-    _CUSTOM_ENV.write_text(f"{_CUSTOM_KEY}=reached\n", encoding="utf-8")
-    try:
-        services = _model()
-    finally:
-        _CUSTOM_ENV.unlink()
-        if made_dir:
-            _CUSTOM_ENV.parent.rmdir()
+    services = _model(env_files={_CUSTOM_ENV: f"{_CUSTOM_KEY}=reached\n"})
 
     assert services["dfe-loader"]["environment"][_CUSTOM_KEY] == "reached"
     assert _CUSTOM_KEY not in services["dfe-receiver"]["environment"]
@@ -235,8 +223,7 @@ def test_a_custom_key_reaches_the_app_it_is_written_for() -> None:
 @pytest.fixture(scope="module")
 def reads() -> dict[str, dict]:
     """The stack and one generated instance, rendered over sentinel env files."""
-    if shutil.which("docker") is None:
-        pytest.skip("`docker compose config` renders the model these assert on")
+    need_tools("docker")
     env, _ = check_compose._check_env()
     services = check_compose._sentinel_model(
         env=env, fragment=instances.fragment(_INSTANCE)
@@ -362,7 +349,13 @@ def test_an_emission_replaces_the_last_one_whole_or_leaves_none(
     }
 
     result = subprocess.run(
-        ["sh", "-c", script], capture_output=True, env=environment, text=True
+        ["sh", "-c", script],
+        capture_output=True,
+        encoding="utf-8",
+        env=environment,
+        errors="replace",
+        text=True,
+        timeout=60,
     )
     staged = content / "contract" / f"{app}.new"
     if staged.exists():
