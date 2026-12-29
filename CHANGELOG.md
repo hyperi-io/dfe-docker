@@ -3,6 +3,16 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [1.0.20](https://github.com/hyperi-io/dfe-docker/compare/v1.0.19...v1.0.20) (2026-12-29)
+
+### Bug Fixes
+
+* **ci:** let hyperi-ci check run the static checks ([a947a8b](https://github.com/hyperi-io/dfe-docker/commit/a947a8bb0bc053d026e6fc3be0b69f13fcb3ba76))
+* **dev:** start the live console on a Node image without corepack ([9cbece8](https://github.com/hyperi-io/dfe-docker/commit/9cbece8964ddd513c788ebe13f6005c7daa46795))
+* protect upgrades, the demo and the stack lock on failure ([e0a8282](https://github.com/hyperi-io/dfe-docker/commit/e0a82822a906c00a89e5811a4111fa198cacf127))
+* resume interrupted upgrades and check release images ([65444bb](https://github.com/hyperi-io/dfe-docker/commit/65444bbd42d4786f71f8cc3bee353aa35a6fc7d9))
+* **update:** narrow what holds a box on its stack ([2e977aa](https://github.com/hyperi-io/dfe-docker/commit/2e977aabf0fc72c0f6648f6ee9af1a896c070e3f))
+
 ## [1.0.19](https://github.com/hyperi-io/dfe-docker/compare/v1.0.18...v1.0.19) (2026-12-24)
 
 ### Bug Fixes
