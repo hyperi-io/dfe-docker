@@ -83,14 +83,14 @@ PARKED_PROFILE = "off"
 OVERLAY = Path(".tmp") / "docker-compose.image.yml"
 # The files the last copy of the tree installed, one to a line
 INSTALLED_LIST = Path(".tmp") / "installed-files"
+# Where an upgrade keeps the files it may replace until it finishes
+KEPT_DIR = ".dfe-upgrade-kept"
 # What init writes beside the tree, so a failed upgrade puts it back too
 _WRITTEN_BY_INIT = (
     Path(".env"),
+    Path(".tmp"),
     Path("env"),
     Path("access-summary.md"),
-    PROFILE_MK.relative_to(REPO_ROOT),
-    OVERLAY,
-    INSTALLED_LIST,
     Path(stack.UPDATE_PENDING_NAME),
 )
 # The COMPOSE_FILE separator, also set in .env for Windows
@@ -402,6 +402,25 @@ def _join_stack() -> dict[str, str]:
     return {**os.environ, "CLICKHOUSE_URL": in_stack_clickhouse(settings=settings)}
 
 
+def _kill_tree(*, pid: int) -> None:
+    """SIGKILL a process and everything it started, stopping each first so it starts no more."""
+    found = [pid]
+    for parent in found:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(parent, signal.SIGSTOP)
+        for stat_file in Path("/proc").glob("[0-9]*/stat"):
+            try:
+                # The command name before the last ")" may hold spaces
+                fields = stat_file.read_text(encoding="utf-8").rpartition(")")[2]
+            except OSError:
+                continue
+            if int(fields.split()[1]) == parent:
+                found.append(int(stat_file.parent.name))
+    for each in found:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(each, signal.SIGKILL)
+
+
 def _make(
     *, args: Sequence[str], capture: bool = False, env: Mapping[str, str] | None = None
 ) -> str:
@@ -544,12 +563,17 @@ def _run_copy(*, argv: Sequence[str], image: str, target: Path) -> int:
     """Run the folder's own copy of this script, returning its exit code."""
     home = tempfile.mkdtemp(prefix="dfe-home-")
     try:
-        return subprocess.run(
+        with subprocess.Popen(
             [sys.executable, str(target / "scripts" / Path(__file__).name), *argv],
-            check=False,
             cwd=target,
             env={**os.environ, "HOME": home, PHASE_KEY: WORK_PHASE, IMAGE_KEY: image},
-        ).returncode
+        ) as child:
+            try:
+                return child.wait()
+            except BaseException:
+                # make, compose and stack.py outlive a killed parent and write over a restore
+                _kill_tree(pid=child.pid)
+                raise
     finally:
         shutil.rmtree(home, ignore_errors=True)
 
@@ -610,32 +634,50 @@ def _tree_files(*, root: Path) -> list[Path]:
 
 def _upgrade(*, argv: Sequence[str], image: str, target: Path) -> int:
     """Copy the tree in and run it, putting the folder back as it was unless both succeed."""
-    with tempfile.TemporaryDirectory(prefix="dfe-upgrade-") as kept:
-        touched = _upgrade_paths(target=target)
-        saved = [name for name in touched if (target / name).is_file()]
-        stood = {parent for name in touched for parent in (target / name).parents}
-        stood = {parent for parent in stood if parent.is_dir()}
-        for name in saved:
-            (Path(kept) / name).parent.mkdir(exist_ok=True, parents=True)
-            shutil.copy2(target / name, Path(kept) / name)
-        code = 1
-        # `docker stop` sends SIGTERM, which skips `finally` unless it raises
-        previous = signal.signal(signal.SIGTERM, _exit_on_signal)
-        try:
-            _copy_tree(target=target)
-            code = _run_copy(argv=argv, image=image, target=target)
-        finally:
-            if code != 0:
-                # init mints new files under env/, which only a second look finds
-                for name in {*touched, *_upgrade_paths(target=target)} - set(saved):
-                    if (target / name).is_file():
-                        (target / name).unlink()
-                        _prune_emptied(keep=stood, path=target / name, target=target)
-                for name in saved:
-                    (target / name).parent.mkdir(exist_ok=True, parents=True)
-                    shutil.copy2(Path(kept) / name, target / name)
-                _say(msg="the upgrade did not finish, so the folder is as it was")
-            signal.signal(signal.SIGTERM, previous)
+    touched = _upgrade_paths(target=target)
+    # In the folder, so a killed run leaves them for the next one to restore from
+    kept = target / KEPT_DIR
+    if not (kept.is_dir()):
+        partial = kept.with_name(f"{kept.name}.partial")
+        shutil.rmtree(partial, ignore_errors=True)
+        partial.mkdir(mode=0o700)
+        for name in touched:
+            # The directories that stood are kept too, so a restore prunes only new ones
+            for parent in name.parents:
+                if (target / parent).is_dir():
+                    (partial / parent).mkdir(exist_ok=True, parents=True)
+            if (target / name).is_file():
+                (partial / name).parent.mkdir(exist_ok=True, parents=True)
+                shutil.copy2(target / name, partial / name)
+        partial.rename(kept)
+    saved = _tree_files(root=kept)
+    stood = {
+        target / path.relative_to(kept) for path in kept.rglob("*") if path.is_dir()
+    }
+    code = 1
+    # `docker stop` sends SIGTERM, which skips `finally` unless it raises
+    on_term = signal.signal(signal.SIGTERM, _exit_on_signal)
+    on_int = signal.getsignal(signal.SIGINT)
+    try:
+        _copy_tree(target=target)
+        code = _run_copy(argv=argv, image=image, target=target)
+    finally:
+        # A second Ctrl-C would leave the folder half restored
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        if code != 0:
+            # init mints new files under env/, which only a second look finds
+            for name in {*touched, *_upgrade_paths(target=target)} - set(saved):
+                if (target / name).is_file():
+                    (target / name).unlink()
+                    _prune_emptied(keep=stood, path=target / name, target=target)
+            for name in saved:
+                (target / name).parent.mkdir(exist_ok=True, parents=True)
+                shutil.copy2(kept / name, target / name)
+            _say(msg="the upgrade did not finish, so the folder is as it was")
+        shutil.rmtree(kept)
+        signal.signal(signal.SIGINT, on_int)
+        signal.signal(signal.SIGTERM, on_term)
     return code
 
 

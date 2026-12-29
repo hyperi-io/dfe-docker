@@ -21,13 +21,15 @@ make test-resilience E2E_TESTS="clickhouse-outage loader-outage-grpc"
 
 Opt-in: `make test-e2e` never runs these and rejects one listed in `E2E_TESTS`. An `outage:` test sends steady load and, once its first records land, stops the named service for `seconds`, starts it again in a `finally` and keeps sending for 30 s. It then asserts every other DFE service ran straight through (same pid, no restart, no die or OOM event), the receiver answered every request (a refusal such as 503 passes, silence fails), every accepted record landed and on Kafka every consumer group is back at zero lag. They stop services, so they never run in `make post` either.
 
-An outage's `method` is `stop` by default, a graceful stop that lets the service drain what it holds. `method: kill` sends SIGKILL and a crash gets no drain, so a record the service held in memory survives only if its acknowledgement was held until the next hop had it. The `*-kill-*` tests kill the loader, the receiver and the VRL transform on Kafka and the loader and receiver on direct gRPC. They pass only when every record answered 2xx lands, duplicates counted but allowed.
+### A kill gives a service no drain
 
-`archiver-kill-mid-roll` kills the archiver on Kafka and passes only when every accepted record is in an archived file. Where the killed service is the receiver itself, a request in flight while it is down may go unanswered but silence outside that window still fails.
+An outage's `method` is `stop` by default, a graceful stop that lets the service drain what it holds. `method: kill` sends SIGKILL and a crash gets no drain, so a record the service held in memory survives only if its acknowledgement was held until the next hop had it. The kill tests take down the loader, the receiver and the VRL transform on Kafka, and the loader and receiver on direct gRPC. Except for the `-acks-off` controls below, they pass only when every record answered 2xx lands, duplicates counted but allowed. `loader-kill-grpc-poison` also accepts a record ClickHouse rejects once it's in the loader's dead-letter queue. Where the killed service is the receiver itself, a request in flight while it is down may go unanswered but silence outside that window still fails.
 
-A `pause` freezes the next hop first, so the hop taken down dies holding what it took meanwhile. The `-sigterm-` tests stop the same hops gracefully. Four kills have an `-acks-off` control: the loader on gRPC and the receiver on gRPC, on Kafka and with disk spillover. The VRL transform, the archiver and the loader on Kafka have none.
+`archiver-kill-mid-roll` kills the archiver on Kafka and passes only when every accepted record is in an archived file.
 
-A control runs its kill with acknowledgements off on every hop to ClickHouse. With `loss: required` it fails when it loses nothing, because a control that can't lose proves nothing. `loss: unreliable` is for a hop that holds too little to lose every run, the receiver on gRPC, and reports a clean run as non-discriminating. The spillover control sets `loss: tolerated`, which only counts the loss: what it proves is that every record on the spool at the kill lands after the restart.
+A `pause` freezes the next hop first, so the hop taken down dies holding what it took meanwhile. The `-sigterm-` tests stop the same hops gracefully. Three kills have an `-acks-off` control: the loader on gRPC and the receiver on gRPC and on Kafka. `receiver-kill-spillover-acks-off` stands alone. The VRL transform, the archiver and the loader on Kafka have no control.
+
+A control runs its kill with acknowledgements off on every hop to ClickHouse. With `loss: required` it fails when it loses nothing, because a control that can't lose proves nothing. `loss: unreliable` is for a hop that holds too little to lose every run, the receiver on gRPC, and reports a clean run as non-discriminating. The spillover test sets `loss: tolerated`, which only counts the loss: what it proves is that every record on the spool at the kill lands after the restart.
 
 Other `outage:` keys read the receiver's disk spool (`spool`), rejected records and where they go (`poison`, `dead_letters`) and the archive (`archive`). The keys are listed in `tests/e2e/e2e-tests.yaml`.
 
@@ -65,7 +67,7 @@ Every step is a report row and a screenshot under `--shots-dir` (`.tmp/source`).
 | `make check-compose` | `docker compose config` on the registry, dev, `LIVE_UI=1`, `LIVE_ENGINE=1` and `LOCAL=` paths, against both Kafka backends, plus the CPU floor and dev-overlay coverage assertions |
 | `make check-hardfail` | asserts an unpinned checkout fails to resolve rather than pull `latest` |
 | `make check-dockerfile` | hadolint on `docker/dfe-rust-builder.Dockerfile` and `docker/dfe-docker.Dockerfile` |
-| `make check-docs` | asserts every relative link across the README and every page under `docs/` resolves |
+| `make check-docs` | asserts every relative link in the README, `docs/` and `examples/` resolves |
 | `make check-proxy` | `envoy --mode validate` on both proxy configs and their console TLS variants, on the Envoy the stack pins |
 | `make check-python` | `ruff check` and `ruff format --check` on `scripts/`, `ops/` and the demo packs |
 | `make check-tests` | `pytest scripts/tests` - unit tests over the helper scripts, including the SQL of the theatre tiles `verify.json` lists in `zero_ok`, run on the stack's ClickHouse image over seeded tracks |

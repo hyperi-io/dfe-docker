@@ -8,6 +8,7 @@
 
 """`init --upgrade` copies the image's tree over an install and runs the copy."""
 
+import shutil
 import signal
 import subprocess
 import sys
@@ -34,6 +35,15 @@ sys.exit(int(sys.argv[1]))
 _INIT_THAT_WAITS = _INIT_THAT_EXITS.replace(
     "sys.exit(int(sys.argv[1]))\n",
     "import time\nPath(sys.argv[1]).touch()\ntime.sleep(10)\n",
+)
+# A process of the copy's own, as make or stack.py is, which writes after the copy dies
+_LATE_WRITE_SECONDS = 1
+_INIT_WITH_A_LATE_WRITER = _INIT_THAT_WAITS.replace(
+    "Path(sys.argv[1]).touch()\n",
+    "import subprocess\n"
+    "subprocess.Popen([sys.executable, '-c', "
+    f'\'import time; time.sleep({_LATE_WRITE_SECONDS}); open(".env", "w").write("late")\'])\n'
+    "Path(sys.argv[1]).touch()\n",
 )
 _UPGRADE_PROCESS = """\
 import sys
@@ -136,9 +146,10 @@ def test_an_upgrade_is_whole_or_not_at_all(
     assert _REPLAY.format("v1") not in after
 
 
-def test_an_upgrade_stopped_by_sigterm_leaves_the_folder_as_it_was(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def _upgrade_until_init_waits(
+    *, init: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> tuple[subprocess.Popen, dict[str, str]]:
+    """Start an upgrade in its own process and return it, once `init` waits, with what the folder held before."""
     old, new, folder = tmp_path / "old", tmp_path / "new", tmp_path / "folder"
     ready = tmp_path / "ready"
     _write(files={"config/a.yaml": "old\n"}, root=old)
@@ -146,7 +157,7 @@ def test_an_upgrade_stopped_by_sigterm_leaves_the_folder_as_it_was(
         files={
             "config/a.yaml": "new\n",
             "config/new/b.yaml": "new\n",
-            "scripts/installer.py": _INIT_THAT_WAITS,
+            "scripts/installer.py": init,
         },
         root=new,
     )
@@ -159,15 +170,88 @@ def test_an_upgrade_stopped_by_sigterm_leaves_the_folder_as_it_was(
     upgrade = subprocess.Popen(
         [sys.executable, "-c", _UPGRADE_PROCESS, scripts, new, folder, ready]
     )
+    deadline = time.monotonic() + 30
+    while not ready.exists() and upgrade.poll() is None:
+        assert time.monotonic() < deadline, "the upgrade never reached init"
+        time.sleep(0.05)
+    return upgrade, before
+
+
+@pytest.mark.parametrize(
+    "init",
+    [
+        pytest.param(_INIT_THAT_WAITS, id="init-waits"),
+        pytest.param(_INIT_WITH_A_LATE_WRITER, id="a-grandchild-writes-late"),
+    ],
+)
+def test_an_upgrade_stopped_by_sigterm_leaves_the_folder_as_it_was(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, init: str
+) -> None:
+    upgrade, before = _upgrade_until_init_waits(
+        init=init, monkeypatch=monkeypatch, tmp_path=tmp_path
+    )
     try:
-        deadline = time.monotonic() + 30
-        while not ready.exists() and upgrade.poll() is None:
-            assert time.monotonic() < deadline, "the upgrade never reached init"
-            time.sleep(0.05)
         upgrade.send_signal(signal.SIGTERM)
         code = upgrade.wait(timeout=30)
     finally:
         upgrade.kill()
 
     assert code == 128 + signal.SIGTERM
+    time.sleep(_LATE_WRITE_SECONDS * 2)
+    assert _held(root=tmp_path / "folder") == before
+
+
+def test_a_killed_upgrade_keeps_what_it_replaced_until_one_finishes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    upgrade, before = _upgrade_until_init_waits(
+        init=_INIT_THAT_WAITS, monkeypatch=monkeypatch, tmp_path=tmp_path
+    )
+    upgrade.kill()
+    upgrade.wait(timeout=30)
+    folder, new = tmp_path / "folder", tmp_path / "new"
+    assert _held(root=folder) != before
+    monkeypatch.setattr(installer, "REPO_ROOT", new)
+    _write(files={"scripts/installer.py": _INIT_THAT_EXITS}, root=new)
+
+    assert installer._upgrade(argv=["1"], image="image", target=folder) == 1
+
+    assert _held(root=folder) == before
+
+
+def test_a_second_ctrl_c_does_not_cut_the_restore_short(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    old, new, folder = tmp_path / "old", tmp_path / "new", tmp_path / "folder"
+    _write(files={"config/a.yaml": "old\n", "config/b.yaml": "old\n"}, root=old)
+    _write(
+        files={
+            "config/a.yaml": "new\n",
+            "config/b.yaml": "new\n",
+            "scripts/installer.py": _INIT_THAT_EXITS,
+        },
+        root=new,
+    )
+    folder.mkdir()
+    monkeypatch.setattr(installer, "REPO_ROOT", old)
+    installer._copy_tree(target=folder)
+    before = _held(root=folder)
+    monkeypatch.setattr(installer, "REPO_ROOT", new)
+    copy = shutil.copy2
+
+    def copy_then_ctrl_c(source: Path, destination: Path) -> None:
+        copy(source, destination)
+        if installer.KEPT_DIR in Path(source).parts:
+            signal.raise_signal(signal.SIGINT)
+
+    monkeypatch.setattr(installer.shutil, "copy2", copy_then_ctrl_c)
+
+    try:
+        code = installer._upgrade(argv=["1"], image="image", target=folder)
+    except KeyboardInterrupt:
+        pytest.fail("Ctrl-C stopped the restore")
+
+    assert code == 1
+
+    monkeypatch.undo()
     assert _held(root=folder) == before

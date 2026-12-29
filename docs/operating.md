@@ -411,24 +411,20 @@ Reservations are omitted: outside Swarm only memory maps and a floor that half-a
 
 ### `DFE_SERVICE_CPUS` has a floor of 2.0, and it is not about speed
 
-Below 2.0 a scalo service with its one worker thread held by its Kafka loop did not slow down. Its health endpoints stopped answering while the pipeline carried on moving data.
-
-
-Tokio sizes its worker pool from `available_parallelism()`, which reads the cgroup CPU quota and floors it, so any ceiling under 2.0 leaves a scalo service with exactly **one** worker thread. A service with its Kafka loop on that thread never scheduled the HTTP server carrying `/readyz`, `/livez` and `/metrics`: it accepted the connection and then answered nothing at all.
+Tokio sizes its worker pool from `available_parallelism()`, which reads the cgroup CPU quota and floors it, so any ceiling under 2.0 leaves a scalo service with exactly **one** worker thread. A service whose Kafka loop holds that thread never schedules the HTTP server carrying `/readyz`, `/livez` and `/metrics`: it accepts the connection and answers nothing, while the pipeline carries on moving data.
 
 The symptom on dfe-archiver at a 1.5 ceiling is a healthcheck that times out
 forever while events archive normally. `TOKIO_WORKER_THREADS=4` at that same
 ceiling restores the endpoints, which is how you tell worker-thread starvation
 from a shortage of CPU.
 
-`make check-compose` rejects any value under 2.0 on a service whose healthcheck asks `/livez` or `/readyz`, so you can't ship this by accident. scalo-rs polls Kafka on tokio's blocking pool (`src/transport/kafka/mod.rs` in scalo-rs) and nobody has tested whether an image built on it still needs the floor, so keep it.
-
+`make check-compose` rejects any value under 2.0 on a service whose healthcheck asks `/livez` or `/readyz`, so you can't ship this by accident.
 ### ClickHouse memory: merges leave room for inserts
 
-ClickHouse refuses inserts and queries with code 241 (`MEMORY_LIMIT_EXCEEDED`) at its server limit. On the demo packs the cause was background merges of wide tables, which hold a write buffer per column. `config/clickhouse/merge-memory.xml` sets these:
+ClickHouse refuses inserts and queries with code 241 (`MEMORY_LIMIT_EXCEEDED`) at its server limit. Background merges of wide tables can reach that limit, since a merge holds a write buffer per column. `config/clickhouse/merge-memory.xml` sets these:
 
 - `max_server_memory_usage_to_ram_ratio` 0.75 sets the server limit. Memory ClickHouse doesn't track then stays inside the container, so a merge gets a 241 rather than the kernel's OOM kill and a restart loop.
-- `merges_mutations_memory_usage_soft_limit` caps the memory running merges may hold at 512 MiB. Past it no new merge starts. The ratio setting is gone, because the soft limit overrides it: with the ratio at 0.25 the server still logged 512 MiB, not 768 MiB.
+- `merges_mutations_memory_usage_soft_limit` caps the memory running merges may hold at 512 MiB. Past it no new merge starts. `merges_mutations_memory_usage_to_ram_ratio` isn't set, because this limit overrides it.
 - `max_compress_block_size` is the write buffer per column. At 64 KiB every merge and insert of a wide table needs less memory.
 
 `config/clickhouse/system-logs.xml` keeps `metric_log` and `asynchronous_metric_log` for one day, because the shipped dashboards read them. It keeps `part_log`, `query_views_log` and `text_log` for seven days and `query_log` for 30, and removes four system logs nothing reads.

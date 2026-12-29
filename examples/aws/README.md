@@ -68,7 +68,7 @@ docker exec dfe-clickhouse clickhouse-client --query "
 
 For CloudWatch Logs, count ``dfe.`aws-cloudwatch-logs` `` instead. That is one row per CloudTrail event, or per log event, in the hour before the first poll. A quiet account gives fewer, and a log group with no events in that hour gives none.
 
-A refused key shows up in `docker logs dfe-fetcher` as an `AccessDeniedException` naming the action and the resource, and that poll's window is tried again on the next one.
+A rejected key shows up in `docker logs dfe-fetcher` as an `AccessDeniedException` naming the action and the resource, and that poll's window is tried again on the next one.
 
 To tear it down, delete the source you made, `aws-cloudtrail` or `aws-cloudwatch-logs`:
 

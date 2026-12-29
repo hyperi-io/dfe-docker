@@ -25,9 +25,9 @@ A tree with uncommitted changes to tracked files is refused rather than pulled o
 
 Each stack's signed manifest carries `dfe-upgrade-graph.json`, an edge into every stack from each one its `stack.previous` names. The tick reads the newest stack's graph, picks the route with the fewest pre-release stops and then the fewest hops, as `dfe-stack route` does, and applies its first edge only. So a gap of two stacks takes two ticks. The log lists every edge as TESTED, where an upgrade gate ran it, or DECLARED, and a DECLARED edge is taken with a `warning:` line.
 
-Without `DFE_UPDATE_ALLOW_PRERELEASE=1` every stop is a release or a re-cut such as `2.2.2-fix.1`. A withdrawn stack can start a route but is never a stop or a target, so the tick aims at the newest stack the newest graph doesn't list as withdrawn. No route, or an applied version the graph doesn't list, logs one `refusing` line and exits 0 with nothing changed. Only a box with no `.env` pin, no state file and no unfinished install takes the target directly. A failed first install walks its route from the stack it started.
+Without `DFE_UPDATE_ALLOW_PRERELEASE=1` every stop is a release or a re-cut such as `2.2.2-fix.1`. A withdrawn stack can start a route but is never a stop or a target, so the tick aims at the newest stack the newest graph doesn't list as withdrawn. No route, or an applied version the graph doesn't list, logs one `refusing` line and changes nothing. It exits 0, or 1 while an update is unfinished. Only a box with no `.env` pin, no state file and no unfinished install takes the target directly. A failed first install walks its route from the stack it started.
 
-Before leaving a stack the tick runs `make post DFE_POST_INGEST_ONLY=1`, which checks that events sent in come back out, that the broker is running and its licence reports no violation, so a broker that is down holds the upgrade, and that no secret is left for a restack to break (`DFE_UPDATE_WIPE_STATE=1` drops what its wipe clears, and `DFE_POST_ENABLED=false` skips the events check alone). A failure still fast-forwards the checkout, then exits non-zero with the stack unchanged. `DFE_UPDATE_REQUIRE_PROOF=1` also waits for `.dfe-proof-passed` to name the applied stack. That wait exits 0, so a proof the update starts with `OnSuccess=` runs again.
+Before leaving a stack the tick runs `make post DFE_POST_INGEST_ONLY=1`, which checks that events sent in come back out, that a Redpanda broker is running and its licence reports no violation (with `KAFKA_BACKEND=apache` only the events check sees a dead broker), so a broker that is down holds the upgrade, and that no secret is left for a restack to break (`DFE_UPDATE_WIPE_STATE=1` drops what its wipe clears, and `DFE_POST_ENABLED=false` skips the events check alone). A failure still fast-forwards the checkout, then exits non-zero with the stack unchanged. `DFE_UPDATE_REQUIRE_PROOF=1` also waits for `.dfe-proof-passed` to name the applied stack. That wait exits 0, so a proof the update starts with `OnSuccess=` runs again.
 
 ## A failed update
 
@@ -35,9 +35,9 @@ Just before `make stack`, the first step that changes what the box runs, the tic
 
 The next tick tries again at once. After a second failure it waits 2 hours, then 4, 8 and 16, then tries daily. A tick inside the wait changes nothing and says when the next try is due. A retry skips the health check, which the box passed before the first try and can't pass half updated. A different next stack starts the count again.
 
-Every route starts from the last stack the box finished, never from the one that failed. So once the failed stack is withdrawn, the box moves on when a newer stack declares an edge from the finished one. An update never goes back: no hop goes below the last stack the box started, which may have changed the data. With no route every tick exits non-zero until you settle it by hand.
+Every route starts from the last stack the box finished, never from the one that failed, except after a failed first install, which starts from the stack it tried. So once the failed stack is withdrawn, the box moves on when a newer stack declares an edge from the finished one. An update never goes back: no hop goes below the last stack the box started, which may have changed the data. With no route every tick exits non-zero until you settle it by hand.
 
-A `make stack` by hand that moves the pin writes the same file, so an upgrade that never starts isn't counted as applied.
+A `make stack VERSION=X.Y.Z` by hand that moves the pin writes the same file, so an upgrade that never starts isn't counted as applied. `VERSION=latest` and `VERSION=rc` write none, and a file already there changes only for a higher version.
 
 With `DFE_POST_ENABLED=false` the tick starts the new stack and can't test it, so the file stays and the tick exits non-zero. Later ticks don't restart it. Switch the self test on for the next tick to run it again and settle it.
 
@@ -51,7 +51,7 @@ A `make ci` by hand holds the stack lock, so no tick runs over it.
 
 The journal line names the demo container, its age and the version that waits. The next tick tries again. Run `make demo-stop` to release the update.
 
-While the pack streams the checkout and the pins aren't changed. No proof starts. `make demo` is rejected while an update, a proof or `make ci` has the stack lock. `make proof` runs no step while a pack streams.
+While a pack holds an update the tick changes neither the checkout nor the pins. A box already on the newest stack still fast-forwards its checkout. No proof starts. `make demo` is rejected while an update, a proof or `make ci` has the stack lock. `make proof` runs no step while a pack streams.
 
 A pack started during an image pull fails the update before the stack stops. A failed container listing fails the update.
 

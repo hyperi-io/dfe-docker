@@ -69,7 +69,7 @@ Already running a collector? Add the `otlp_http` exporter from [otel-collector.y
 
 ## Tear it down
 
-The table and its rows stay until `make clean`, and so does the `meta/checkout` schema.
+The table stays until `make clean`, as does the `meta/checkout` schema, and its rows until they pass the retention period.
 
 ```bash
 docker rm -f evaluate-otelcol

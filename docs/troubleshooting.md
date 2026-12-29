@@ -19,7 +19,7 @@ Start with the state of the stack, then the [known issues](known-issues.md), the
 
 `docker compose ps` (or `make ps`) is the first call. It shows which containers exist and their health. `make down` tears down every profile, so a switch of profile leaves no stray holding the old ports. `make ps` warns about a per-source container left by a deleted source, which `make apply` removes.
 
-Health endpoints, straight from the host. The DFE apps serve `/livez`, `/readyz` and `/metrics`, except `dfe-hunt-runner`, which has no listener, and `dfe-hyperdx`, which serves `/health`. A probe left on a retired `/health*` path reads as a service that never came up.
+Health endpoints, straight from the host. The DFE apps serve `/livez`, `/readyz` and `/metrics`, except `dfe-hunt-runner`, which has no listener, and `dfe-hyperdx`, which serves `/health`. A probe left on `/healthz` or `/health/*` reads as a service that never came up, except on dfe-ui, which answers 200 and reads as healthy.
 
 ```bash
 curl -sf http://localhost:9091/readyz     # loader ready?
@@ -27,10 +27,10 @@ curl -sf http://localhost:8003/readyz     # engine ready?
 curl -sf http://localhost:13133/          # collector healthy? (otel profile only)
 ```
 
-These bind `127.0.0.1` by default, so curl them from the box. The full port table, which path each HEALTHCHECK uses, what waits on it and dfe-ui's 200-on-unknown-paths trap are in [observability.md](observability.md).
+These bind `127.0.0.1` by default, so curl them from the box. The health port table, which path each HEALTHCHECK uses, what waits on it and dfe-ui's 200-on-unknown-paths trap are in [observability.md](observability.md). Every published port is in [operating.md](operating.md#port-exposure-is-split-by-audience).
 
-If the stack sets `DFE_CONTAINER_PREFIX` (a second stack on the same host), every
-raw `docker exec` / `docker inspect` / `docker logs` below needs that prefix on
+If the stack sets `DFE_CONTAINER_PREFIX` (a second stack on the same host), any
+raw `docker exec`, `docker inspect` or `docker logs` needs that prefix on
 the name -- `docker exec accept-dfe-clickhouse ...`. `docker compose` calls take
 the service key and are unaffected. `ServiceName` in the `otel_logs` query below is the container name, so it takes the prefix too.
 
@@ -41,7 +41,7 @@ docker compose exec clickhouse sh -c 'clickhouse-client --password "$CLICKHOUSE_
   "SELECT Timestamp, Body FROM dfe.otel_logs WHERE ServiceName = '"'"'dfe-loader'"'"' ORDER BY Timestamp DESC LIMIT 50"'
 ```
 
-dfe-hyperdx logs there. ClickHouse, the broker and the proxies keep `json-file`. To put every service back on it, set `DFE_CONTAINER_LOGS_ENABLED=false` and run `make ci`, or `make dev` on a stack built from source. Either recreates the containers.
+dfe-hyperdx logs there. ClickHouse, the broker and the proxies keep the Docker daemon's default log driver. To put every service back on it, set `DFE_CONTAINER_LOGS_ENABLED=false` in `.env` and run `make ci`, or on a stack built from source the `make dev` command you started it with. Either takes the stack down first, which removes the `make demo` pack and its archived files, then recreates the containers.
 
 ## Events are accepted but nothing lands
 
@@ -129,7 +129,7 @@ flowchart LR
   classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
 ```
 
-*Figure 1. L4 Detail -- Loader and schema checks. The no arrows are where to look next.* Up: [L2 Services - DFE Compose stack](architecture.md#events-arrive-two-ways-and-leave-one).
+*Figure 1. L4 Detail -- Loader and schema checks. The no arrows are where to look next.* Up: [L2 Services -- DFE Compose stack](architecture.md).
 
 **Loader health first.** `curl -sf http://localhost:9091/readyz`. A loader that
 can't reach ClickHouse is the single most common cause, and readiness is what
@@ -225,7 +225,7 @@ flowchart LR
   classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
 ```
 
-*Figure 2. L4 Detail -- Topic and dead-letter checks. Read them is the end where events were accepted and not delivered.* Up: [L2 Services - DFE Compose stack](architecture.md#events-arrive-two-ways-and-leave-one).
+*Figure 2. L4 Detail -- Topic and dead-letter checks. Read them is the end where events were accepted and not delivered.* Up: [L2 Services -- DFE Compose stack](architecture.md).
 
 **Then the topic.** On a Kafka profile, do not check that the topic exists - check what the loader actually SUBSCRIBED to. Those are different questions and the gap between them is where this hides: the loader logs the topic set it resolved and a topic can exist, be produced to and still not be in it.
 
@@ -269,7 +269,7 @@ Three ways that arrangement fails:
 
 ## Dead letters are undelivered events
 
-Files under `/var/spool/dfe/dlq` mean events were accepted and then could not be delivered. They are evidence, not noise: read them to see what was rejected and why. On a gRPC profile, where there is no broker, the loader writes its own dead letters there, under `dlq/loader/`. On a Kafka profile it writes them to the `dfe_loader_dlq` topic, which Kafbat on `:8081` shows and to that file only when the broker doesn't take them.
+Files under `/var/spool/dfe/dlq` mean events were accepted and then could not be delivered. Read them to see what was rejected and why. On a gRPC profile, where there is no broker, the loader writes its own dead letters there, under `dlq/loader/`. On a Kafka profile it writes them to the `dfe_loader_dlq` topic, which Kafbat shows on `:8081` where enabled. It writes to that directory only when the broker doesn't take them.
 
 ```bash
 docker compose exec dfe-loader ls -la /var/spool/dfe/dlq/loader
@@ -279,7 +279,7 @@ A row ClickHouse rejects with no working DLQ to take it is lost. The loader logs
 
 ## An app stops at a one-shot
 
-`service "config-check-dfe-loader" didn't complete successfully: exit 1` means the loader's config failed its own check and the loader was never started. `docker compose logs config-check-dfe-loader` shows the app's error. Fix the config, then run `make apply SERVICES=dfe-loader`, adding `DEV=1` on a `make dev` stack so the local build stays. It runs the check again first.
+`service "config-check-dfe-loader" didn't complete successfully: exit 1` means the loader's config failed its own check and the loader was never started. `docker compose logs config-check-dfe-loader` shows the app's error. Fix the config, then run `make ci` again, or the `make dev` command you started with. The failed start also left dfe-receiver and dfe-fetcher unstarted and `make apply SERVICES=dfe-loader` starts the loader alone.
 
 dfe-receiver mounts `.secrets/ingest/bearer-tokens` from the `dfe-engine-config` volume as a subpath, which Docker rejects when the path doesn't exist. The `bearer-tokens-init` one-shot creates it first, as uid 1000 and owner-only like the engine's other secrets. It is a directory mount so the engine's token rewrites reach the running receiver.
 

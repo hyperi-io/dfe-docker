@@ -161,7 +161,10 @@ def run_step(name: str, argv: list[str], env: dict[str, str]) -> bool:
     """Run one make step from the checkout and report its outcome and duration."""
     log(f"START {name}: {' '.join(argv)}")
     started = time.monotonic()
-    result = subprocess.run(argv, cwd=PROJECT_DIR, env=env, check=False)
+    # The step inherits the stack lock, so killing the proof frees nothing while it runs
+    result = subprocess.run(
+        argv, check=False, close_fds=False, cwd=PROJECT_DIR, env=env
+    )
     minutes = (time.monotonic() - started) / 60
     outcome = "PASS" if result.returncode == 0 else f"FAIL (exit {result.returncode})"
     log(f"{outcome} {name} in {minutes:.1f} min")
@@ -420,7 +423,7 @@ def main() -> int:
     if problem is not None:
         log(f"FAIL {problem}")
         return 1
-    with _stack_lock.stack_lock(directory=PROJECT_DIR) as held:
+    with _stack_lock.stack_lock(directory=PROJECT_DIR, inherit=True) as held:
         if not held:
             log(
                 "FAIL another proof or an update tick holds "

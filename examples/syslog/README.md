@@ -70,7 +70,7 @@ docker exec dfe-clickhouse clickhouse-client --query "
 
 ## Tear it down
 
-The table and its rows stay until `make clean`.
+The table stays until `make clean` and its rows until they pass the retention period. Leave out the first command if `make sources` created the source.
 
 ```bash
 dfe sources delete --yes syslog

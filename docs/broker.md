@@ -24,7 +24,7 @@ If it doesn't come back clean, `KAFKA_BACKEND=apache` selects Apache Kafka (Apac
 
 A new Redpanda cluster starts on a 30-day trial licence with two Enterprise features on by default, continuous partition balancing and continuous core balancing. If either is still on when the trial lapses, the broker keeps its data but refuses upgrades to new feature releases.
 
-The `kafka-redpanda-config` one-shot runs on every start, after the broker is healthy. It runs `redpanda/configure.sh`, which sets `partition_autobalancing_mode` to `node_add` and `core_balancing_continuous` to `false`, then exits 1 if `rpk cluster license info` still lists any Enterprise feature. POST runs the same licence check, so `make up`, `make dev` and `make ci` fail on a broker that has one on. The [update daemon](../ops/daemon-update/README.md#walking-the-upgrade-graph) reads the licence before it leaves a stack, so a broker that isn't running holds the upgrade.
+The `kafka-redpanda-config` one-shot runs on every start, after the broker is healthy. It runs `redpanda/configure.sh`, which sets `partition_autobalancing_mode` to `node_add` and `core_balancing_continuous` to `false`, then exits 1 if `rpk cluster license info` still lists any Enterprise feature. POST runs the same licence check, so `make up`, `make dev` and `make ci` fail on a broker that has one on. The [update daemon](../ops/daemon-update/README.md#walking-the-upgrade-graph) reads the licence before it leaves a stack, so a Redpanda broker that isn't running holds the upgrade. It skips that read when `DFE_UPDATE_WIPE_STATE=1` is about to wipe the broker's volume, which it can't do to one bound under `DFE_DATA_ROOT`.
 
 A running stack picks the fix up at its next `make up`, because the one-shot applies it to the existing cluster. To apply it now, without a restart:
 
@@ -34,7 +34,7 @@ docker compose exec kafka-redpanda rpk cluster config set core_balancing_continu
 docker compose exec kafka-redpanda rpk cluster license info
 ```
 
-The broker and ClickHouse share the docker data disk and every source and route adds a topic, so a cap on each partition can't bound the total. The same one-shot sets two floors instead:
+The broker and ClickHouse share the docker data disk and every source and route adds a topic, so a cap on each partition can't bound the total. The same one-shot sets a free-disk floor as well as the cap:
 
 | Setting | Default | What it does |
 |---|---|---|
@@ -49,6 +49,6 @@ With a Redpanda Enterprise licence (beta and untested against a paid licence), s
 
 The default broker runs `--mode=dev-container --smp=1` with `REDPANDA_MEMORY=1G`: Redpanda's own developer mode, with relaxed fsync on one core. It is not a production configuration.
 
-For a small-environment deploy, set `REDPANDA_MODE=production` with real `REDPANDA_SMP` and `REDPANDA_MEMORY` values and raise `DFE_BROKER_MEMORY` above `REDPANDA_MEMORY` by more than the host's reserve, described next, or the broker starts with less than you asked for.
+For a small-environment deploy, set `REDPANDA_MODE=production` with real `REDPANDA_SMP` and `REDPANDA_MEMORY` values and set `DFE_BROKER_MEMORY` to at least `REDPANDA_MEMORY` plus the host's reserve (described next). Below that the broker starts with less than you asked for.
 
 Redpanda subtracts the host's `vm.min_free_kbytes` from the container limit before it checks `--memory`, so the usable figure is lower than the limit you set and varies by host. A 92 GiB host reserving 1.84 GiB left the 2560M default 675M against a 1G request. `redpanda/start.sh` reads both at start and passes the smaller of `REDPANDA_MEMORY` and what the limit leaves, with a WARN naming the `DFE_BROKER_MEMORY` that restores the full amount. Under 512M it will not start and names the value that would fit. Check a host with `sysctl vm.min_free_kbytes`.

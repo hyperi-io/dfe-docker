@@ -57,11 +57,11 @@ That is one row per audit record in the week before the first poll. Each one car
 
 Sign-ins and provisioning are separate feeds, each a source of its own. Swap `entra_directory_audits` for `entra_signins` or `entra_provisioning` in the service name and the schema name, and pick a new source name.
 
-A refused secret or a missing consent shows up in `docker logs dfe-fetcher` with Microsoft's own error message, and that poll's window is tried again on the next one.
+A rejected secret or a missing consent shows up in `docker logs dfe-fetcher` with Microsoft's own error message, and that poll's window is tried again on the next one.
 
 ## Tear it down
 
-The table and its rows stay until `make clean`. Delete the source:
+The table stays until `make clean` and its rows until they pass the retention period. Delete the source:
 
 ```bash
 dfe sources delete --yes entra-directory-audits

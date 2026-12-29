@@ -154,6 +154,71 @@ def test_files_from_before_the_demo_made_a_source_stay(
     assert kept == [True, True, False, True]
 
 
+@pytest.mark.parametrize(
+    ("action", "given"),
+    [
+        pytest.param("prune", {"max_age_seconds": 0, "max_bytes": 10**9}, id="age"),
+        pytest.param("prune", {"max_age_seconds": 10**9, "max_bytes": 0}, id="cap"),
+        pytest.param("purge", {}, id="purge"),
+        pytest.param("purge", {"since": {"a": 0.0}}, id="creation-time"),
+        pytest.param("show", {"limit": 3}, id="show"),
+    ],
+)
+def test_a_file_the_archiver_rolls_away_mid_sweep_is_skipped(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, action: str, given: dict
+) -> None:
+    rolled = _object(tmp_path, "a_land/1.jsonl", age_minutes=10)
+    _object(tmp_path, "a_land/2.jsonl", age_minutes=5)
+    listed = archive.objects
+
+    def _listed_then_rolled(**asked) -> list:
+        found = listed(**asked)
+        rolled.unlink(missing_ok=True)
+        return found
+
+    monkeypatch.setattr(archive, "objects", _listed_then_rolled)
+    if action == "prune":
+        given = given | {"now": NOW}
+
+    result = getattr(archive, action)(root=tmp_path, sources=["a"], **given)
+
+    if action == "show":
+        assert result[-1].startswith("first line of the newest")
+    else:
+        assert result == 1
+        assert not (tmp_path / "a_land" / "2.jsonl").exists()
+
+
+class _Stopped(Exception):
+    """Ends the pruner's loop, which otherwise runs until its container goes."""
+
+
+@pytest.mark.parametrize(("interval", "sweeps"), [("1", 2), ("0", 1)])
+def test_one_failed_sweep_ends_only_a_pruner_with_no_interval(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, interval: str, sweeps: int
+) -> None:
+    ran = []
+
+    def _prune(**_asked) -> int:
+        ran.append(True)
+        if len(ran) == 1:
+            raise PermissionError("the file is busy")
+        return 0
+
+    def _sleep(_seconds: float) -> None:
+        if len(ran) == 2:
+            raise _Stopped
+
+    monkeypatch.setattr(archive, "prune", _prune)
+    monkeypatch.setattr(archive.time, "sleep", _sleep)
+    stopped = _Stopped if interval != "0" else PermissionError
+
+    with pytest.raises(stopped):
+        archive.main(["prune", "--root", str(tmp_path), "--interval-minutes", interval])
+
+    assert len(ran) == sweeps
+
+
 def test_show_names_the_newest_objects_and_a_sample_line(tmp_path: Path) -> None:
     for index in range(5):
         path = _object(
@@ -1198,6 +1263,63 @@ class TestRemovePack:
         deleted = {p.split("/")[1] for m, p in engine.asked if m == "DELETE"}
         assert not deleted & set(demo.NAMED_KINDS)
         assert record.exists() is kept
+
+    @pytest.mark.parametrize(
+        ("store", "lookup", "stays"),
+        [
+            pytest.param("another-stack", None, False, id="another-stack"),
+            pytest.param("this-stack", 401, True, id="lookup-refused"),
+            pytest.param("this-stack", 500, True, id="lookup-5xx"),
+        ],
+    )
+    def test_a_deleted_source_is_purged_only_once_the_engine_says_it_is_gone(
+        self,
+        engine: _Engine,
+        record: Path,
+        stack: list[list[str]],
+        store: str,
+        lookup: int | None,
+        stays: bool,
+    ) -> None:
+        record.parent.mkdir()
+        record.write_text(
+            json.dumps(
+                {
+                    "created": {"purge": ["fortinet"]},
+                    "since": {"fortinet": "1"},
+                    "store": store,
+                }
+            ),
+            encoding="utf-8",
+        )
+        if lookup is not None:
+            engine.faults["GET", "/sources/fortinet"] = lookup
+
+        demo._remove_pack(args=ARGS)
+
+        assert not [
+            args for args in stack if {"purge", demo.CURSOR_REMOVER} & set(args)
+        ]
+        assert record.exists() is stays
+
+    @pytest.mark.usefixtures("stack")
+    def test_the_removal_hands_make_no_value_it_read_from_dotenv(
+        self, engine: _Engine, monkeypatch: pytest.MonkeyPatch, record: Path
+    ) -> None:
+        key = "DFE_TEST_DOTENV_VALUE"
+        monkeypatch.delenv(key, raising=False)
+        monkeypatch.setattr(
+            demo, "_load_dotenv", lambda: monkeypatch.setenv(key, "from .env")
+        )
+        handed: list[dict[str, str]] = []
+        monkeypatch.setattr(
+            demo, "_apply", lambda *, environ, **_: handed.append(environ)
+        )
+        _install(engine=engine)
+
+        demo._remove_pack(args=ARGS)
+
+        assert [key in environ for environ in handed] == [False]
 
     @pytest.mark.usefixtures("stack")
     def test_a_name_recorded_on_another_stack_is_taken(

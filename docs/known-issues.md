@@ -112,7 +112,7 @@ flowchart LR
   classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
 ```
 
-*Figure 1. L4 Detail -- Loader topic choice. Reads main_load is the trap when no transform reads `main_land`.* Up: [L2 Services - DFE Compose stack](architecture.md#events-arrive-two-ways-and-leave-one).
+*Figure 1. L4 Detail -- Loader topic choice. Reads main_load is the trap when no transform reads `main_land`.* Up: [L2 Services -- DFE Compose stack](architecture.md).
 
 `config/loader/kafka.yaml` names no topics, so the loader auto-discovers every topic ending in `_land` or `_load` (its `routing.topic_suffixes` default). scalo drops `<base>_land` from the subscription whenever `<base>_load` exists. `dfe-engine` creates the bootstrap topic set `dfe-schemas` declares, which is `main_land` and the five DLQ topics, so `main_load` exists only once a transform first produces to it.
 
@@ -120,13 +120,13 @@ Once a transform runs, the loader therefore reads `main_land` until that first w
 
 **Do not close this gap by adding `main_load` to the bootstrap topic set.** The loader auto-discovers topics and scalo suppresses `<base>_land` whenever `<base>_load` exists, on the reasoning that a `_load` topic means a transform has produced the loadable form. Creating `main_load` on every Kafka profile therefore drops `main_land` from the subscription of every loader not running a transform, which is most of them. The symptom is maximally misleading: ingest returns 200, the receiver produces to `main_land`, the topic shows a rising high watermark and no rows reach ClickHouse.
 
-Reverting the change doesn't restore a broker that has the topic. `kafka-apache-data` and `kafka-redpanda-data` outlive the containers, so the topic persists and keeps suppressing `main_land` on every later run. `rpk topic list` in the broker container shows whether it is there.
+Reverting the change doesn't restore a broker that has the topic. `kafka-apache-data` and `kafka-redpanda-data` outlive the containers, so the topic persists and keeps suppressing `main_land` on every later run. `rpk topic list` in the Redpanda container shows whether it is there, as `kafka-topics.sh --list` does in the Apache one.
 
-Deleting a topic also deletes what the loader has not read. With the loader running, list its offsets and delete only when every `main_load` row shows a `LAG` of 0 or a `LOG-END-OFFSET` of 0:
+Deleting a topic also deletes what the loader has not read. Stop whatever writes `main_load` first. Then, with the loader running, list its offsets and delete only when every `main_load` row shows a `LAG` of 0 or a `LOG-END-OFFSET` of 0:
 
 ```bash
 docker compose exec kafka-redpanda rpk group list -X brokers=kafka:9092
-docker compose exec kafka-redpanda rpk group describe <group> -X brokers=kafka:9092
+docker compose exec kafka-redpanda rpk group describe GROUP -X brokers=kafka:9092   # GROUP: a name the list shows
 ```
 
 ```bash
@@ -136,6 +136,7 @@ docker compose exec kafka-redpanda rpk topic delete main_load -X brokers=kafka:9
 On `KAFKA_BACKEND=apache`:
 
 ```bash
+docker compose exec kafka-apache /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list
 docker compose exec kafka-apache /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server kafka:9092 --describe --all-groups
 ```
 

@@ -1583,7 +1583,7 @@ class TestDemoHold:
 
         assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 1
 
-        assert "demo-stop" not in ran
+        assert "demo-clear" not in ran
         assert applied == []
 
     def test_a_demo_that_starts_during_the_refresh_holds_the_update(
@@ -1601,7 +1601,7 @@ class TestDemoHold:
 
         assert _main(dry_run=False, monkeypatch=monkeypatch, repo=repo) == 1
 
-        assert "demo-stop" not in ran
+        assert "demo-clear" not in ran
         assert applied == []
 
     def test_a_held_update_starts_no_proof(

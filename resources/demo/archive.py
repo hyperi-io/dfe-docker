@@ -15,18 +15,29 @@ Standard library only.
 """
 
 import argparse
+import errno
 import os
+import stat
 import sys
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 LAND_SUFFIX = "_land"
 SAMPLE_CHARS = 200
 
 
+class Stored(NamedTuple):
+    """One file as a listing saw it."""
+
+    modified: float
+    path: Path
+    size: int
+
+
 def objects(
     *, root: Path, sources: list[str], written_since: float = 0.0
-) -> list[Path]:
+) -> list[Stored]:
     """Every file under root, or under the named sources' directories, modified since `written_since`, oldest first."""
     bases = [root / f"{name}{LAND_SUFFIX}" for name in sources] if sources else [root]
     found = []
@@ -35,11 +46,12 @@ def objects(
             for path in base.rglob("*"):
                 # The archiver rolls files away while this scans, so one that has gone is skipped
                 try:
-                    if path.is_file() and path.stat().st_mtime >= written_since:
-                        found.append((path.stat().st_mtime, path))
+                    info = path.stat()
                 except FileNotFoundError:
                     continue
-    return [path for _, path in sorted(found)]
+                if stat.S_ISREG(info.st_mode) and info.st_mtime >= written_since:
+                    found.append(Stored(info.st_mtime, path, info.st_size))
+    return sorted(found)
 
 
 def born(*, path: Path) -> float:
@@ -50,21 +62,46 @@ def born(*, path: Path) -> float:
     return found.stx_btime
 
 
+def _born_since(*, path: Path, when: float) -> bool:
+    try:
+        return born(path=path) >= when
+    except FileNotFoundError:
+        return False
+
+
 def made_since(
     *, root: Path, since: dict[str, float] | None, sources: list[str]
-) -> list[Path]:
+) -> list[Stored]:
     """Each named source's files created since its time, oldest first, or all of them when no times are given. A source with no time has none."""
     if since is None:
         return objects(root=root, sources=sources)
     # The archiver appends to a file it opened earlier, so only its creation time says whose it is
     found = [
-        path
+        stored
         for name in sources
         if name in since
-        for path in objects(root=root, sources=[name])
-        if born(path=path) >= since[name]
+        for stored in objects(root=root, sources=[name])
+        if _born_since(path=stored.path, when=since[name])
     ]
-    return sorted(found, key=lambda path: path.stat().st_mtime)
+    return sorted(found)
+
+
+def _delete(*, path: Path) -> bool:
+    """Delete the file, and say whether it was still there."""
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _remove_if_empty(*, directory: Path) -> None:
+    try:
+        directory.rmdir()
+    except OSError as error:
+        # It holds files, or it has gone already
+        if error.errno not in (errno.ENOTEMPTY, errno.ENOENT):
+            raise
 
 
 def empty_directories(*, root: Path, sources: list[str]) -> None:
@@ -74,8 +111,7 @@ def empty_directories(*, root: Path, sources: list[str]) -> None:
         for directory in sorted(
             (path for path in base.rglob("*") if path.is_dir()), reverse=True
         ):
-            if not any(directory.iterdir()):
-                directory.rmdir()
+            _remove_if_empty(directory=directory)
 
 
 def prune(
@@ -89,18 +125,18 @@ def prune(
 ) -> int:
     """Delete the named sources' files older than the age, then the oldest until the rest fit the cap, and return how many went."""
     removed = 0
-    for path in made_since(root=root, since=since, sources=sources):
-        if now - path.stat().st_mtime > max_age_seconds:
-            path.unlink()
-            removed += 1
-    kept = made_since(root=root, since=since, sources=sources)
-    total = sum(path.stat().st_size for path in kept)
-    for path in kept:
+    kept = []
+    for stored in made_since(root=root, since=since, sources=sources):
+        if now - stored.modified > max_age_seconds:
+            removed += _delete(path=stored.path)
+        else:
+            kept.append(stored)
+    total = sum(stored.size for stored in kept)
+    for stored in kept:
         if total <= max_bytes:
             break
-        total -= path.stat().st_size
-        path.unlink()
-        removed += 1
+        total -= stored.size
+        removed += _delete(path=stored.path)
     empty_directories(root=root, sources=sources)
     return removed
 
@@ -110,14 +146,13 @@ def purge(
 ) -> int:
     """Delete the named sources' files created since their times, then each directory left empty, and return how many files went."""
     found = made_since(root=root, since=since, sources=sources) if sources else []
-    for path in found:
-        path.unlink()
+    removed = 0
+    for stored in found:
+        removed += _delete(path=stored.path)
     empty_directories(root=root, sources=sources)
     for name in sources:
-        base = root / f"{name}{LAND_SUFFIX}"
-        if base.is_dir() and not any(base.iterdir()):
-            base.rmdir()
-    return len(found)
+        _remove_if_empty(directory=root / f"{name}{LAND_SUFFIX}")
+    return removed
 
 
 def sample(*, path: Path) -> str:
@@ -141,11 +176,11 @@ def show(*, limit: int, root: Path, sources: list[str]) -> list[str]:
     """Lines naming the newest few objects with their size, then a sample of the newest."""
     found = objects(root=root, sources=sources)
     lines = [
-        f"{path.relative_to(root)}  {path.stat().st_size} bytes"
-        for path in found[-limit:]
+        f"{stored.path.relative_to(root)}  {stored.size} bytes"
+        for stored in found[-limit:]
     ]
     if found:
-        lines.append(f"first line of the newest: {sample(path=found[-1])}")
+        lines.append(f"first line of the newest: {sample(path=found[-1].path)}")
     return lines
 
 
@@ -188,15 +223,22 @@ def main(argv: list[str] | None = None) -> int:
     else:
         # With an interval this is the demo's pruner, which runs until its container is removed
         while True:
-            removed = prune(
-                max_age_seconds=args.max_age_minutes * 60,
-                max_bytes=int(args.max_megabytes * 1024 * 1024),
-                now=time.time(),
-                root=args.root,
-                since=since,
-                sources=sources,
-            )
-            print(f"pruned {removed} file(s)", flush=True)
+            try:
+                removed = prune(
+                    max_age_seconds=args.max_age_minutes * 60,
+                    max_bytes=int(args.max_megabytes * 1024 * 1024),
+                    now=time.time(),
+                    root=args.root,
+                    since=since,
+                    sources=sources,
+                )
+            except OSError as error:
+                if args.interval_minutes <= 0:
+                    raise
+                # The container is `--rm`, so ending on one failed sweep would leave nothing pruning
+                print(error, file=sys.stderr, flush=True)
+            else:
+                print(f"pruned {removed} file(s)", flush=True)
             if args.interval_minutes <= 0:
                 break
             time.sleep(args.interval_minutes * 60)

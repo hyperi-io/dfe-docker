@@ -14,9 +14,9 @@ testing. Each takes this lock for its whole run, so only one of them touches the
 stack at a time.
 
 The lock is ``flock(2)`` on a file in the checkout. The kernel drops it when the
-holder's descriptor closes, so a crashed or killed holder never leaves it stuck,
-and it needs no PID bookkeeping. The descriptor is not inheritable, so the
-``make`` and ``docker`` children a holder spawns never keep it alive.
+descriptor closes, so it never stays stuck and needs no PID bookkeeping. The
+command this module runs inherits the descriptor, so killing the wrapper frees
+nothing while that command is still changing the stack.
 
 Linux and macOS only (``fcntl``); the callers already are.
 """
@@ -36,7 +36,7 @@ HELD_ENV = "DFE_STACK_LOCK_HELD"
 
 
 @contextlib.contextmanager
-def stack_lock(*, directory: Path) -> Iterator[bool]:
+def stack_lock(*, directory: Path, inherit: bool = False) -> Iterator[bool]:
     """Hold the checkout's stack lock; yield False at once when someone else does.
 
     The file opens read-only (creating it when absent): ``flock`` needs no write
@@ -45,6 +45,7 @@ def stack_lock(*, directory: Path) -> Iterator[bool]:
 
     Args:
         directory: The dfe-docker checkout the lock file lives in.
+        inherit: Let a child run with ``close_fds=False`` hold the lock too.
 
     Yields:
         True while this process holds the lock, False when another holder has it.
@@ -56,6 +57,7 @@ def stack_lock(*, directory: Path) -> Iterator[bool]:
         except BlockingIOError:
             yield False
             return
+        os.set_inheritable(descriptor, inherit)
         before = os.environ.get(HELD_ENV)
         os.environ[HELD_ENV] = "1"
         try:
@@ -71,7 +73,8 @@ def stack_lock(*, directory: Path) -> Iterator[bool]:
 
 def main() -> int:
     """Run the command in the arguments under the checkout's stack lock."""
-    with stack_lock(directory=Path(__file__).resolve().parent.parent) as held:
+    checkout = Path(__file__).resolve().parent.parent
+    with stack_lock(directory=checkout, inherit=True) as held:
         if not (held):
             print(
                 f"error: a proof, an update, `make demo` or another `make ci` holds {LOCK_FILENAME}, so nothing was run",
@@ -80,7 +83,7 @@ def main() -> int:
             return 1
         # Ctrl-C reaches the command too, and the lock is held until it has stopped
         signal.signal(signal.SIGINT, lambda *_: None)
-        return subprocess.run(sys.argv[1:], check=False).returncode
+        return subprocess.run(sys.argv[1:], check=False, close_fds=False).returncode
 
 
 if __name__ == "__main__":
