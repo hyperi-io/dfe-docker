@@ -1174,7 +1174,8 @@ def _create_unheld_account(*, base: str, body: dict, session: Session) -> None:
 def _create(*, base: str, body: dict, published: bool = False, token: str) -> dict:
     """Create one source from its file and record it, then return the reply."""
     name = body["source"]
-    since = str(time.time()) if body.get("archive") else ""
+    # The archiver takes every source's topic, whatever its file says of `archive`
+    since = str(time.time()) if ARCHIVER_SERVICE in _resolved_services() else ""
     looked_up = functools.partial(
         _record_if_made,
         base=base,
@@ -2027,6 +2028,15 @@ def _clean_up_deleted(*, args: argparse.Namespace, base: str, token: str) -> boo
         return False
     archive = _archive_storage()
     cleaned = True
+    if archive is not None and _read_record()["since"]:
+        # It writes the batch it holds as it stops, which a purge would otherwise miss
+        restarted = _docker(args=["restart", _container(service=ARCHIVER_SERVICE)])
+        if restarted.returncode != 0:
+            _print(
+                msg=f"WARNING {ARCHIVER_SERVICE!r} did not restart, so it may still "
+                f"write archived files: {restarted.stderr.strip()}"
+            )
+            return False
     for name in _recorded()["purge"]:
         since = _read_record()["since"].get(name)
         status, _ = _api_get_json(token=token, url=_source_url(base=base, name=name))

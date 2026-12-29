@@ -2855,6 +2855,18 @@ class TestMake:
         assert "nothing was run" in result.stderr
         assert not (make_checkout / "ran").exists()
 
+    def test_a_run_of_an_updater_from_before_the_mark_goes_through(
+        self, make_checkout: Path
+    ) -> None:
+        with _stack_lock.stack_lock(directory=make_checkout) as held:
+            assert held
+            os.environ.pop(_stack_lock.HELD_ENV)
+            args = ["ci", f"{stack.UPDATE_RUNNING_ENV}=1"]
+            result = _run_make(args=args, cwd=make_checkout)
+
+        assert "nothing was run" not in result.stderr
+        assert (make_checkout / "ran").exists()
+
     def test_the_updaters_runs_keep_its_record(self, tmp_path: Path) -> None:
         makefile = tmp_path / "Makefile"
         makefile.write_text(

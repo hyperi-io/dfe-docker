@@ -649,7 +649,9 @@ def stack(engine: _Engine, monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     monkeypatch.setattr(demo, "_load_dotenv", nothing)
     monkeypatch.setattr(demo, "_load_env_file", nothing)
     monkeypatch.setattr(
-        demo, "_resolved_services", lambda: [demo.HYPERDX_SERVICE, "dfe-engine"]
+        demo,
+        "_resolved_services",
+        lambda: [demo.ARCHIVER_SERVICE, demo.HYPERDX_SERVICE, "dfe-engine"],
     )
     monkeypatch.setattr(demo, "_session", session)
     return commands
@@ -947,20 +949,25 @@ class TestRecord:
 
 class TestRemovePack:
     @pytest.mark.parametrize(
-        ("archived", "purged"),
+        ("archived", "archiver_runs", "purged"),
         [
-            pytest.param(True, ["fortinet"], id="archived"),
-            pytest.param(False, [], id="never-archived"),
+            pytest.param(True, True, ["fortinet"], id="archived"),
+            pytest.param(False, True, ["fortinet"], id="its-file-says-no-archive"),
+            pytest.param(False, False, [], id="no-archiver"),
         ],
     )
     def test_deletes_what_it_created_and_leaves_the_rest(
         self,
         engine: _Engine,
+        monkeypatch: pytest.MonkeyPatch,
         record: Path,
         stack: list[list[str]],
         archived: bool,
+        archiver_runs: bool,
         purged: list,
     ) -> None:
+        if not archiver_runs:
+            monkeypatch.setattr(demo, "_resolved_services", lambda: ["dfe-engine"])
         theirs = {
             "/dashboards/mine": {"id": "mine", "name": "demo-mine"},
             "/hunts/mine": {},
@@ -993,6 +1000,9 @@ class TestRemovePack:
         assert [args[args.index("--sources") + 1] for args in purges] == purged
         floors = [args[args.index("--since") + 1] for args in purges]
         assert [floor.split("=")[0] for floor in floors] == purged
+        restart = ["restart", demo.ARCHIVER_SERVICE]
+        assert (restart in stack) is bool(purged)
+        assert not purged or stack.index(restart) < stack.index(purges[0])
 
     @pytest.mark.parametrize(
         ("owner", "removed", "code"),
@@ -1200,7 +1210,7 @@ class TestRemovePack:
             demo._refuse_taken(base=engine.url, sources=["fortinet"], token="t")
         assert demo._recorded()["dashboards"]
 
-    @pytest.mark.parametrize("failing", ["cursors", "purge", "no-engine"])
+    @pytest.mark.parametrize("failing", ["cursors", "purge", "restart", "no-engine"])
     def test_what_stays_fails_the_removal_until_a_later_run_clears_it(
         self,
         engine: _Engine,
@@ -1214,7 +1224,7 @@ class TestRemovePack:
 
         def broken(*, args: list[str], **given: object):
             done = working(args=args, **given)
-            word = "purge" if failing == "purge" else demo.CURSOR_REMOVER
+            word = demo.CURSOR_REMOVER if failing == "cursors" else failing
             done.returncode = 1 if word in args else 0
             return done
 

@@ -24,7 +24,7 @@ _INIT_THAT_EXITS = """\
 import sys
 from pathlib import Path
 
-for name in (".env", "env/engine.env", "env/minted.env", ".tmp/profile.mk", "access-summary.md"):
+for name in (".env", ".dfe-update-pending", "env/engine.env", "env/minted.env", ".tmp/profile.mk", "access-summary.md"):
     Path(name).parent.mkdir(exist_ok=True)
     Path(name).write_text("new\\n", encoding="utf-8")
 sys.exit(int(sys.argv[1]))

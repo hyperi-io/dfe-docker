@@ -60,9 +60,11 @@ The same image runs the rest, in the same folder:
 | Command | What it does |
 |---|---|
 | `login` | Prints the access summary. With `docker run -t` it prints the admin password as well |
-| `init --upgrade` | Copies the tree again and re-pins the stack, keeping every secret and setting. `--stack X.Y.Z` names the stack. Plain `init` rejects a folder that holds an install |
+| `init --upgrade` | Copies the tree again and re-pins the stack, keeping every secret and setting. `--stack X.Y.Z` names the stack. Run the folder's own `demo-stop` first if its demo came from v1.0.19 or older, as [deploying.md](deploying.md#what-an-upgrade-keeps) says. Plain `init` rejects a folder that holds an install |
 | `apply` | Rewrites the compose settings after an edit to `.env` or after the console adds or deletes a source. Run `docker compose up -d --remove-orphans` after it |
 | `certs` | Mints the console certificate `DFE_PROXY_TLS=true` needs |
+
+An upgrade you stop puts the folder back as it was. One that was killed is finished by running it again.
 
 Edit settings above the `## BEGIN dfe-docker` block in `.env`. `apply` rewrites the block and `--upgrade` replaces `config/`. `docker compose --profile '*' down` stops everything and `-v` deletes the data.
 

@@ -526,10 +526,10 @@ dev-build: ## Build local DFE images from source (no start; honours LOCAL). Clon
 
 # A registry stack runs no local image, so the record of the last dev build goes, or `make apply` would put an instance back on it.
 # Pull before down, so a failed pull leaves the running stack up.
-# A hand run takes the stack lock, so no update tick or proof runs over it. A holder's own run already has it.
+# A hand run takes the stack lock, so no update tick or proof runs over it. A holder's own run already has it, and an updater from an older release says so with DFE_UPDATE_RUNNING alone.
 .PHONY: ci
 ci: env-files storage-dirs  ## Pull and start infra and registry DFE images. Prints no credentials -- run `make creds` for those
-ifeq ($(strip $(STACK_IS_DOWN)$(DFE_STACK_LOCK_HELD)),)
+ifeq ($(strip $(STACK_IS_DOWN)$(DFE_STACK_LOCK_HELD)$(DFE_UPDATE_RUNNING)),)
 	@python3 scripts/_stack_lock.py $(MAKE) --no-print-directory ci
 else ifeq ($(STACK_IS_DOWN),)
 	@rm -f $(LOCAL_OVERLAY)

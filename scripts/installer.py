@@ -91,6 +91,7 @@ _WRITTEN_BY_INIT = (
     PROFILE_MK.relative_to(REPO_ROOT),
     OVERLAY,
     INSTALLED_LIST,
+    Path(stack.UPDATE_PENDING_NAME),
 )
 # The COMPOSE_FILE separator, also set in .env for Windows
 PATH_SEPARATOR = ":"
