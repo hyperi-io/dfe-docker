@@ -42,7 +42,7 @@ The loader usually takes up to a minute to start writing to a new table, so give
 docker run -d --name evaluate-otelcol --network container:dfe-receiver \
   -v "$PWD/examples/otlp/otel-collector.yaml:/etc/otelcol-contrib/config.yaml:ro" \
   -v "$PWD/examples/otlp/checkout.txt:/samples/checkout.log:ro" \
-  otel/opentelemetry-collector-contrib:0.164.0@sha256:340c9ca6a36617084c6661bdc4f0fe92b7cda5a805d61673ec8db375fddc522b
+  otel/opentelemetry-collector-contrib:0.167.0@sha256:f563e1c93442c64c14b6922c9ec92ef611b74af509987e17014e685d64f2b8d0
 ```
 
 Give it about a minute, then:

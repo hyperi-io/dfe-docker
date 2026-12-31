@@ -36,8 +36,8 @@ Plain syslog has no handshake to authenticate at, so the receiver refuses to sta
 Now send four lines. Each sender runs in a throwaway container on the receiver's network, so `127.0.0.1:514` is the receiver.
 
 ```bash
-LOGGER=debian:13-slim@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad
-NETCAT=busybox:1.37.0@sha256:bdf57e528e45e4433820e045b29b4597825a1c9e38353532d90a01445013f82e
+LOGGER=debian:13-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+NETCAT=busybox:1.38.0@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5
 
 docker run --rm --network container:dfe-receiver "$LOGGER" \
   logger --server 127.0.0.1 --port 514 --tcp --tag evaluate "hello from logger over TCP"

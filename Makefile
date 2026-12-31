@@ -719,7 +719,7 @@ check-docs: ## Assert every relative link in the docs set still resolves
 
 # Gates on error severity, as hyperi-ci's hadolint step does, so warnings print
 # without failing. The version tracks tools.hadolint in hyperi-ci's config/versions.yaml.
-HADOLINT_IMAGE := hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d
+HADOLINT_IMAGE := hadolint/hadolint:v2.17.0@sha256:fcfb13bca1f605f3eb57d6afe57feb3451d1d4cbdfee1d3bdeeb3e7275b0f569
 
 .PHONY: check-dockerfile
 check-dockerfile: ## Lint the dev builder and dfe-docker image Dockerfiles (hadolint gates on error severity)
@@ -837,7 +837,7 @@ DEMO_CONTAINER := $(PROXY_PROJECT)-demo-syslog-stream
 # Keeps the archive to its retention and size cap while the demo runs, one per compose project
 DEMO_PRUNER := $(PROXY_PROJECT)-demo-archive-prune
 # The generator is standard-library Python and dfe-transform-elastic's image has none, so it runs here, pinned like the hadolint image above
-DEMO_PYTHON_IMAGE := python:3.15-slim-trixie@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e
+DEMO_PYTHON_IMAGE := python:3.15-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a
 
 # On a clone with no stack this is the whole path: make up, then the stream. A running stack is left as it is and a profile with no dfe-transform-elastic is refused before anything starts. The stream runs under a bare python3: demo.py reads its Sources through the engine's PyYAML and drives docker, make and git
 .PHONY: demo

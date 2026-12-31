@@ -43,7 +43,7 @@ The loader usually takes up to a minute to start writing to a new table, so give
 docker run -d --name evaluate-fluent-bit --network container:dfe-receiver \
   -v "$PWD/examples/fluent-bit/fluent-bit.yaml:/fluent-bit/etc/fluent-bit.yaml:ro" \
   -v "$PWD/examples/fluent-bit/inventory.txt:/samples/inventory.log:ro" \
-  fluent/fluent-bit:5.1.5@sha256:2740f387f6e68fab66d28e4fa6a853387b9cab6ffb4cb78958f69bba4eb0e7b4 \
+  fluent/fluent-bit:5.2.2@sha256:eea52a2acac36efb36a1c19b14adce3b739ac2fe75aaa1a2cb6947a314db4caa \
   -c /fluent-bit/etc/fluent-bit.yaml
 ```
 
